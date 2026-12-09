@@ -1,0 +1,57 @@
+import json
+from collections.abc import Sequence
+from importlib.resources import files
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from nl2sql_bench.report.load import QuestionKey, Record, Run, is_scored, question_key, run_labels
+
+_DATA_MARKER = "__NLB_REPORT_DATA__"
+_RESULT_FIELDS = (
+    "id", "question", "difficulty", "db_host", "gold_sql", "pred_sql", "mismatch_reason", "error",
+    "llm_calls", "tool_calls", "tool_calls_by_name", "trace_path",
+)
+_METRIC_FIELDS = (
+    "benchmark_index", "ex", "ex_ci_95", "valid_sql_rate", "latency_ms", "total_tokens", "mismatch_reasons",
+)
+
+
+def _question(row: Record) -> Record:
+    fields = {key: row[key] for key in _RESULT_FIELDS if key in row}
+    fields["ex"] = row["ex"] if is_scored(row) else None
+    for key in ("gold_exec", "pred_exec"):
+        execution = row.get(key)
+        if isinstance(execution, dict) and execution.get("error"):
+            fields[f"{key}_error"] = execution["error"]
+    return fields
+
+
+def _run_data(run: Run, label: str, question_indices: dict[QuestionKey, int]) -> Record:
+    return {
+        **run.meta,
+        "system_config": run.system_config,
+        "label": label,
+        "overall": {key: run.overall.get(key) for key in _METRIC_FIELDS},
+        "by_difficulty": {name: metrics.get("ex") for name, metrics in run.by_difficulty.items()},
+        "results": [
+            {**_question(row), "question_index": question_indices.setdefault(question_key(row), len(question_indices))}
+            for row in run.results.values()
+        ],
+    }
+
+
+def build_dashboard(runs: Sequence[Run], out: str | Path) -> Path:
+    """Publish a self-contained dashboard with inert, inline run data."""
+    indices: dict[QuestionKey, int] = {}
+    payload = {"runs": [_run_data(run, label, indices) for run, label in zip(runs, run_labels(runs), strict=True)]}
+    data = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    # Prevent the HTML parser from leaving or changing state inside the JSON script.
+    data = data.replace("</", "<\\/").replace("<!--", "\\u003c!--")
+    template = files("nl2sql_bench.report").joinpath("template.html").read_text(encoding="utf-8")
+    output = Path(out)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output.parent) as temp_dir:
+        staged = Path(temp_dir) / output.name
+        staged.write_text(template.replace(_DATA_MARKER, data, 1), encoding="utf-8")
+        staged.replace(output)
+    return output

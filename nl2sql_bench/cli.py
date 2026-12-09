@@ -10,6 +10,9 @@ from nl2sql_bench.dataset import load_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
 from nl2sql_bench.pipeline.evaluate import evaluate
 from nl2sql_bench.pipeline.generate import generate
+from nl2sql_bench.report.dashboard import build_dashboard
+from nl2sql_bench.report.export import export_runs
+from nl2sql_bench.report.load import load_runs
 from nl2sql_bench.systems.base import open_system_mcp
 
 
@@ -141,6 +144,20 @@ def _mcp_tools(config_path: str, system_name: str) -> int:
     return 0
 
 
+def _report(args: argparse.Namespace) -> int:
+    try:
+        runs = load_runs(args.runs)
+        paths = [build_dashboard(runs, args.out)] if args.command == "report" else export_runs(
+            runs, args.format, args.out,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"{args.command.capitalize()} failed. {exc}", file=sys.stderr)
+        return 1
+    for path in paths:
+        print(f"Wrote {path}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.command == "validate":
@@ -152,8 +169,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "mcp-tools":
         return _mcp_tools(args.config, args.system)
 
-    print("not implemented yet")
-    return 2
+    return _report(args)
 
 
 if __name__ == "__main__":

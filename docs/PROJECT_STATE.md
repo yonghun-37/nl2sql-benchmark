@@ -10,8 +10,5 @@ NL2SQL 시스템을 ClickHouse 골든셋으로 평가하고 결과를 파일로 
 - `nlb evaluate`는 외부 예측 파일을 골든셋과 대조해 `results.jsonl`과 `summary.json`을 생성한다. 요약은 전체·난이도별·호스트별 지표와 재현성 메타데이터를 담는다. `nlb validate --exec`는 gold SQL 실행 실패를 문항 ID별로 표시한다. [티켓 03 구현 기록](specs/evaluate-metrics/result.md)
 - `nlb generate`는 LiteLLM을 통해 `llm_only` 예측을 생성한다. 문항 필터, 동시성 제한, 타임아웃, 이어하기를 지원하며 예측, 트레이스, 실행 메타데이터를 `runs/`에 저장한다. `nlb run`은 생성한 문항 범위를 이어서 채점한다. [티켓 04 구현 기록](specs/llm-generate/result.md)
 - `llm_mcp`는 OpenMetadata 세션을 실행당 하나 열고 여러 문항에서 공유한다. 필터링된 도구로 메타데이터를 조회하고 `submit_sql`로 최종 쿼리를 받는다. `nlb mcp-tools`에서 노출되는 MCP 도구를 확인할 수 있다. [티켓 05 구현 기록](specs/mcp-system/result.md)
+- `nlb report`는 채점이 끝난 실행을 한국어 오프라인 HTML 대시보드로 비교한다. `nlb export`는 결과를 CSV, XLSX, JSONL로 내보낸다. [티켓 06 구현 기록](specs/report-dashboard/result.md)
 - 로컬 검증 명령과 구현 세부 사항은 [티켓 01 구현 기록](specs/project-skeleton/result.md)에 있다.
-
-## 다음 작업
-
-- CSV/XLSX 내보내기와 오프라인 HTML 대시보드를 구현한다. [티켓 06](../tasks/06-report-dashboard.md)

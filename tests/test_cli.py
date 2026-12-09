@@ -125,6 +125,10 @@ def test_evaluate_cli_writes_summary_for_external_predictions(
         ["export", "--runs", "runs/sample", "--format", "jsonl", "--out", "reports/raw.jsonl"],
     ],
 )
-def test_unimplemented_commands(args: list[str], capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(args) == 2
-    assert capsys.readouterr().out == "not implemented yet\n"
+def test_reporting_commands_require_evaluated_runs(
+    args: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert main(args) == 1
+    assert "summary.json" in capsys.readouterr().err
+    assert not Path("reports").exists()

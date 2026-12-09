@@ -9,7 +9,7 @@ description = "File-based benchmark for natural-language-to-SQL systems"
 requires-python = ">=3.12"
 dependencies = [
     "PyYAML>=6.0", "clickhouse-connect>=1.14", "sqlglot>=26", "openai>=2,<3",
-    "httpx>=0.27,<1", "mcp>=1.30,<2",
+    "httpx>=0.27,<1", "mcp>=1.30,<2", "openpyxl>=3.1,<4",
 ]
 
 [project.optional-dependencies]
@@ -20,6 +20,9 @@ nlb = "nl2sql_bench.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["nl2sql_bench*"]
+
+[tool.setuptools.package-data]
+"nl2sql_bench.report" = ["template.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

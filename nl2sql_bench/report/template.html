@@ -1,0 +1,602 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NL2SQL 벤치마크 대시보드</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #f2f6fb;
+      --surface: #ffffff;
+      --muted-surface: #f5f8fc;
+      --ink: #172743;
+      --muted: #465976;
+      --line: #d8e2ef;
+      --blue: #204ba1;
+      --good: #175f4e;
+      --good-bg: #def4eb;
+      --bad: #9a3528;
+      --bad-bg: #fce9e5;
+      --mono: ui-monospace, "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
+      font-family: system-ui, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; background: var(--paper); color: var(--ink); line-height: 1.5; }
+    .wrap { width: min(100% - 2rem, 92rem); margin-inline: auto; }
+    header { border-top: .35rem solid var(--blue); background: var(--surface); border-bottom: 1px solid var(--line); }
+    header .wrap { padding-block: clamp(1.4rem, 4vw, 3rem); }
+    h1, h2, h3, p { margin: 0; }
+    h1 { font-size: clamp(1.65rem, 4vw, 2.75rem); line-height: 1.15; letter-spacing: -.04em; }
+    h2 { font-size: 1.23rem; letter-spacing: -.025em; }
+    h3 { font-size: .95rem; }
+    .meta, .hint { color: var(--muted); font-size: .87rem; }
+    .meta { margin-top: .65rem; }
+    main { display: grid; gap: 1.2rem; padding-block: 1.25rem 3rem; }
+    .panel { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: .65rem; }
+    .panel-title { padding: 1rem 1.15rem .85rem; }
+    .panel-title .hint { margin-top: .2rem; }
+    .table-scroll, .chart-scroll { overflow: auto; }
+    .table-scroll { border-top: 1px solid var(--line); }
+    table { border-collapse: collapse; width: 100%; font-size: .875rem; font-variant-numeric: tabular-nums; }
+    th, td { padding: .65rem .85rem; text-align: left; border-bottom: 1px solid var(--line); }
+    thead th { background: var(--muted-surface); color: var(--muted); font-size: .8rem; }
+    tbody tr:last-child > * { border-bottom: 0; }
+    tbody tr:hover { background: var(--muted-surface); }
+    .numeric { text-align: right; white-space: nowrap; }
+    .run { min-width: 9rem; overflow-wrap: anywhere; }
+    .date { white-space: nowrap; }
+    .secondary { display: block; color: var(--muted); font-size: .8rem; font-weight: 400; }
+    .settings { margin-top: .25rem; color: var(--muted); font-size: .78rem; font-weight: 400; }
+    .settings summary { cursor: pointer; }
+    .settings pre { max-width: 16rem; max-height: 14rem; overflow: auto; white-space: pre-wrap; }
+    .hash, .qid { font: .82rem var(--mono); }
+    .hash { display: inline-block; max-width: 14ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #leaderboard tr:first-child th[scope="row"], .index { color: var(--blue); }
+    .charts { display: grid; gap: 1.2rem; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .chart-scroll { max-height: 34rem; margin: 0 .5rem .5rem; }
+    svg { display: block; width: 100%; min-width: 28rem; height: auto; }
+    .axis { fill: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+    .chart-label { fill: var(--ink); font-size: 14px; font-weight: 650; }
+    .gridline { stroke: var(--line); }
+    .legend { display: flex; flex-wrap: wrap; gap: .3rem 1rem; padding: .2rem 1.15rem .95rem; margin: 0; list-style: none; }
+    .legend li { display: inline-flex; align-items: center; gap: .4rem; overflow-wrap: anywhere; font-size: .8rem; }
+    .swatch { flex: 0 0 .65rem; height: .65rem; border-radius: .15rem; }
+    .filters { display: flex; flex-wrap: wrap; gap: .7rem; padding: 0 1.15rem 1rem; }
+    .filters label { display: grid; flex: 1 1 9rem; gap: .2rem; font-size: .82rem; color: var(--muted); min-width: 0; }
+    select, button { font: inherit; color: var(--ink); cursor: pointer; }
+    select, .button {
+      min-height: 2.75rem; min-width: 0; max-width: 100%; border: 1px solid #a9bdd8;
+      border-radius: .35rem; background: var(--surface); padding: .35rem .65rem;
+    }
+    .button:hover:not(:disabled), select:hover { border-color: var(--blue); }
+    button:disabled { opacity: .53; cursor: default; }
+    :focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+    .matrix-label { min-width: 11rem; max-width: clamp(13rem, 25vw, 25rem); }
+    #matrix-scroll { max-height: min(65vh, 37rem); }
+    #matrix-head th { position: sticky; top: 0; z-index: 1; }
+    .question-preview { overflow-wrap: anywhere; font-weight: 500; }
+    .run-result { text-align: center; }
+    .status {
+      min-height: 2.75rem; min-width: 4.3rem; padding: .3rem .55rem; border: 1px solid transparent;
+      border-radius: .35rem; font-size: .8rem; font-weight: 650;
+    }
+    .status:hover { border-color: currentColor; }
+    .correct { background: var(--good-bg); color: var(--good); }
+    .wrong { background: var(--bad-bg); color: var(--bad); }
+    .unscored { background: #e8eef6; color: var(--muted); }
+    .pager { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem; padding: .7rem 1.15rem; border-top: 1px solid var(--line); }
+    .pager .hint { margin-right: auto; }
+    dialog {
+      width: min(70rem, 100% - 1.5rem); max-height: calc(100% - 1.5rem); padding: 0; overflow: auto;
+      background: var(--surface); border: 1px solid var(--line); border-radius: .7rem; color: var(--ink);
+    }
+    dialog::backdrop { background: rgb(21 38 66 / 55%); }
+    .detail-head {
+      position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between;
+      gap: 1rem; padding: .8rem 1.15rem; border-bottom: 1px solid var(--line); background: var(--surface);
+    }
+    .detail-head h2 { overflow-wrap: anywhere; }
+    #detail-content { padding: 1rem 1.15rem; display: grid; gap: 1rem; }
+    .detail-question, dd { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .sql-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .7rem; }
+    .sql { margin: .3rem 0 0; padding: .75rem; border: 1px solid var(--line); border-radius: .35rem;
+      background: var(--muted-surface); max-height: 24rem; overflow: auto; font: .85rem/1.55 var(--mono); }
+    .changed { display: inline-block; min-width: 100%; }
+    .sql-gold .changed { background: var(--bad-bg); }
+    .sql-pred .changed { background: var(--good-bg); }
+    dl { display: grid; grid-template-columns: minmax(6rem, max-content) minmax(0, 1fr); gap: .45rem 1rem; margin: 0; font-size: .9rem; }
+    dt { color: var(--muted); }
+    dd { margin: 0; }
+    @media (max-width: 55rem) { .charts { grid-template-columns: 1fr; } }
+    @media (max-width: 38rem) {
+      .wrap { width: calc(100% - 1rem); }
+      .sql-pair { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <h1>NL2SQL 벤치마크 대시보드</h1>
+      <p class="meta" id="overview"></p>
+    </div>
+  </header>
+  <main class="wrap">
+    <noscript>대시보드를 보려면 브라우저에서 JavaScript를 사용 설정하세요.</noscript>
+    <section class="panel" aria-labelledby="leaderboard-title">
+      <div class="panel-title">
+        <h2 id="leaderboard-title">리더보드</h2>
+        <p class="hint">Benchmark Index 순 · EX 괄호 안은 Wilson 95% 신뢰구간</p>
+      </div>
+      <div class="table-scroll" role="region" aria-labelledby="leaderboard-title" tabindex="0">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">순위</th><th scope="col">시스템 / 실행</th>
+              <th scope="col" class="numeric">Benchmark Index</th>
+              <th scope="col" class="numeric">실행 정확도 (EX)</th>
+              <th scope="col" class="numeric">유효 SQL</th>
+              <th scope="col" class="numeric">지연 p50 / p90 (ms)</th>
+              <th scope="col" class="numeric">평균 토큰</th>
+              <th scope="col">프롬프트 해시</th><th scope="col">실행 날짜</th>
+            </tr>
+          </thead>
+          <tbody id="leaderboard"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <div class="charts">
+      <section class="panel" aria-labelledby="difficulty-title">
+        <div class="panel-title">
+          <h2 id="difficulty-title">난이도별 실행 정확도</h2>
+        </div>
+        <ul class="legend" id="difficulty-legend" aria-label="실행 범례"></ul>
+        <div class="chart-scroll" role="region" aria-labelledby="difficulty-title" tabindex="0">
+          <svg id="difficulty-chart" role="img" aria-labelledby="difficulty-title" aria-describedby="difficulty-description">
+            <desc id="difficulty-description"></desc>
+          </svg>
+        </div>
+      </section>
+      <section class="panel" aria-labelledby="mismatch-title">
+        <div class="panel-title">
+          <h2 id="mismatch-title">실행별 오류 유형 분포</h2>
+        </div>
+        <ul class="legend" id="mismatch-legend" aria-label="오류 유형 범례"></ul>
+        <div class="chart-scroll" role="region" aria-labelledby="mismatch-title" tabindex="0">
+          <svg id="mismatch-chart" role="img" aria-labelledby="mismatch-title" aria-describedby="mismatch-description">
+            <desc id="mismatch-description"></desc>
+          </svg>
+        </div>
+      </section>
+    </div>
+
+    <section class="panel" aria-labelledby="matrix-title">
+      <div class="panel-title">
+        <h2 id="matrix-title">문항 매트릭스</h2>
+        <p class="hint">정답 여부를 누르면 SQL 비교와 실행 상세를 볼 수 있습니다.</p>
+      </div>
+      <div class="filters">
+        <label>난이도 <select id="filter-difficulty"><option value="">전체</option></select></label>
+        <label>DB 호스트 <select id="filter-host"><option value="">전체</option></select></label>
+        <label>시스템 <select id="filter-system"><option value="">전체</option></select></label>
+        <label>정답 여부
+          <select id="filter-outcome">
+            <option value="">전체</option><option value="correct">정답 포함</option><option value="wrong">오답 포함</option>
+          </select>
+        </label>
+        <label>실행 간 비교 <select id="filter-comparison"></select></label>
+      </div>
+      <div class="table-scroll" id="matrix-scroll" role="region" aria-labelledby="matrix-title" tabindex="0">
+        <table>
+          <thead><tr id="matrix-head"></tr></thead>
+          <tbody id="matrix-body"></tbody>
+        </table>
+      </div>
+      <div class="pager">
+        <p class="hint" id="pagination" role="status"></p>
+        <button class="button" id="previous" type="button">이전</button>
+        <button class="button" id="next" type="button">다음</button>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="question-detail" aria-labelledby="detail-title">
+    <div class="detail-head">
+      <h2 id="detail-title">문항 상세</h2>
+      <form method="dialog"><button type="submit" class="button" autofocus>닫기</button></form>
+    </div>
+    <div id="detail-content"></div>
+  </dialog>
+
+  <script id="report-data" type="application/json">__NLB_REPORT_DATA__</script>
+  <script>
+    const byId = id => document.getElementById(id);
+    const {runs} = JSON.parse(byId("report-data").textContent);
+    const number = new Intl.NumberFormat("ko-KR", {maximumFractionDigits: 1});
+    const date = new Intl.DateTimeFormat("ko-KR", {dateStyle: "medium", timeZone: "UTC"});
+    const palette = ["#2454ac", "#078075", "#a7520a", "#8544a2", "#b8375c",
+      "#306a90", "#617b25", "#946000", "#6c63ad", "#9c415a"];
+    const reasons = new Map([
+      ["pred_error", "예측 SQL 오류"], ["gold_error", "정답 SQL 오류"], ["row_count", "행 수 불일치"],
+      ["values", "값 불일치"], ["column_count", "열 수 불일치"], ["order", "순서 불일치"],
+      ["timeout", "시간 초과"], ["no_sql", "SQL 없음"]
+    ]);
+    const outcomes = {correct: "정답", wrong: "오답", unscored: "채점 제외"};
+    const showNumber = value => Number.isFinite(value) ? number.format(value) : "—";
+    const percent = value => Number.isFinite(value) ? showNumber(value * 100) + "%" : "—";
+    const reasonLabel = value => reasons.get(value) ?? value;
+    const shorten = (value, length) => value.length > length ? value.slice(0, length - 1) + "…" : value;
+    const runColor = index => palette[index % palette.length];
+
+    function element(tag, text, className) {
+      const node = document.createElement(tag);
+      if (text != null) node.textContent = text;
+      if (className) node.className = className;
+      return node;
+    }
+
+    function heading(text, scope, className) {
+      const node = element("th", text, className);
+      node.scope = scope;
+      return node;
+    }
+
+    function renderLeaderboard() {
+      const ranked = [...runs].sort((a, b) =>
+        (b.overall.benchmark_index ?? -Infinity) - (a.overall.benchmark_index ?? -Infinity)
+      );
+      for (const [index, run] of ranked.entries()) {
+        const metrics = run.overall;
+        const row = element("tr");
+        const name = heading(run.system ?? run.run_id, "row", "run");
+        if (run.system && run.system !== run.run_id) name.append(element("span", run.run_id, "secondary"));
+        if (run.model && run.model !== run.system) name.append(element("span", run.model, "secondary"));
+        if (run.system_config) {
+          const settings = element("details", null, "settings");
+          const snapshot = element("pre", JSON.stringify(run.system_config, null, 2));
+          snapshot.tabIndex = 0;
+          settings.append(element("summary", "시스템 설정"), snapshot);
+          name.append(settings);
+        }
+        const accuracy = element("td", percent(metrics.ex), "numeric");
+        if (Array.isArray(metrics.ex_ci_95)) {
+          accuracy.append(element("span", "(" + metrics.ex_ci_95.map(percent).join("–") + ")", "secondary"));
+        }
+        const latency = [metrics.latency_ms?.p50, metrics.latency_ms?.p90].map(showNumber).join(" / ");
+        const hash = element("code", run.prompt_hash ?? "—", "hash");
+        if (run.prompt_hash) hash.title = run.prompt_hash;
+        const hashCell = element("td");
+        hashCell.append(hash);
+        const timestamp = run.started_at ?? run.finished_at;
+        const parsed = timestamp && Date.parse(timestamp);
+        const dateCell = element("td", Number.isFinite(parsed) ? date.format(parsed) : timestamp ?? "—", "date");
+        if (timestamp) dateCell.title = timestamp;
+        row.append(
+          element("td", metrics.benchmark_index == null ? "—" : index + 1), name,
+          element("td", showNumber(metrics.benchmark_index), "numeric index"), accuracy,
+          element("td", percent(metrics.valid_sql_rate), "numeric"),
+          element("td", latency, "numeric"),
+          element("td", showNumber(metrics.total_tokens?.mean), "numeric"),
+          hashCell, dateCell
+        );
+        byId("leaderboard").append(row);
+      }
+    }
+
+    const svgNamespace = byId("difficulty-chart").namespaceURI;
+    const plotWidth = 496;
+    const plotStart = 18;
+    function svg(parent, tag, attrs, text) {
+      const node = document.createElementNS(svgNamespace, tag);
+      for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+      if (text != null) node.textContent = text;
+      parent.append(node);
+      return node;
+    }
+
+    function legend(id, name, color) {
+      const swatch = element("span", null, "swatch");
+      swatch.style.backgroundColor = color;
+      swatch.setAttribute("aria-hidden", "true");
+      const item = element("li");
+      item.append(swatch, document.createTextNode(name));
+      byId(id).append(item);
+    }
+
+    function axis(chart, height, ticks) {
+      chart.setAttribute("viewBox", "0 0 590 " + height);
+      for (const [index, tick] of ticks.entries()) {
+        const x = plotStart + index * plotWidth / (ticks.length - 1);
+        svg(chart, "line", {x1: x, x2: x, y1: 28, y2: height - 8, class: "gridline"});
+        svg(chart, "text", {x, y: 20, "text-anchor": index ? "middle" : "start", class: "axis"}, tick);
+      }
+    }
+
+    function renderDifficulty() {
+      const chart = byId("difficulty-chart");
+      const difficulties = [...new Set(runs.flatMap(run => Object.keys(run.by_difficulty)))].sort();
+      const description = byId("difficulty-description");
+      if (!difficulties.length) {
+        chart.setAttribute("viewBox", "0 0 590 50");
+        description.textContent = "난이도별 채점 결과가 없습니다.";
+        svg(chart, "text", {x: plotStart, y: 28, class: "axis"}, description.textContent);
+        return;
+      }
+      runs.forEach((run, index) => legend("difficulty-legend", run.label, runColor(index)));
+      const groupHeight = 34 + runs.length * 21;
+      axis(chart, 38 + difficulties.length * groupHeight, ["0%", "25%", "50%", "75%", "100%"]);
+      const summaries = [];
+      difficulties.forEach((difficulty, group) => {
+        const y = 42 + group * groupHeight;
+        const label = svg(chart, "text", {x: plotStart, y: y + 13, class: "chart-label"}, shorten(difficulty, 48));
+        svg(label, "title", {}, difficulty);
+        const values = runs.map((run, index) => {
+          const value = run.by_difficulty[difficulty];
+          const width = Number.isFinite(value) ? Math.min(Math.max(value, 0), 1) * plotWidth : 0;
+          const top = y + 21 + index * 21;
+          const bar = svg(chart, "rect", {x: plotStart, y: top, width: Math.max(width, 2), height: 13,
+            rx: 2, fill: Number.isFinite(value) ? runColor(index) : "#d8e2ef"});
+          svg(bar, "title", {}, run.label + " · " + percent(value));
+          svg(chart, "text", {x: plotStart + width + 6, y: top + 11, class: "axis"}, percent(value));
+          return run.label + " " + percent(value);
+        });
+        summaries.push(difficulty + " (" + values.join(", ") + ")");
+      });
+      description.textContent = summaries.join(". ");
+    }
+
+    function renderMismatches() {
+      const chart = byId("mismatch-chart");
+      const description = byId("mismatch-description");
+      const counts = runs.map(run => new Map(Object.entries(run.overall.mismatch_reasons ?? {}).filter(
+        ([, value]) => Number.isFinite(value) && value > 0
+      )));
+      const reasonNames = [...new Set(counts.flatMap(group => [...group.keys()]))].sort();
+      if (!reasonNames.length) {
+        chart.setAttribute("viewBox", "0 0 590 50");
+        description.textContent = "기록된 오류가 없습니다.";
+        svg(chart, "text", {x: plotStart, y: 28, class: "axis"}, description.textContent);
+        return;
+      }
+      const totals = counts.map(group => [...group.values()].reduce((a, b) => a + b, 0));
+      const maximum = Math.max(...totals);
+      const step = Math.ceil(maximum / 4);
+      const maxTick = step * 4;
+      const summaries = [];
+      reasonNames.forEach((name, index) => legend("mismatch-legend", reasonLabel(name), runColor(index)));
+      axis(chart, 39 + runs.length * 47, [0, step, 2 * step, 3 * step, maxTick].map(showNumber));
+      runs.forEach((run, index) => {
+        const y = 41 + index * 47;
+        const label = svg(chart, "text", {x: plotStart, y: y + 11, class: "chart-label"}, shorten(run.label, 48));
+        svg(label, "title", {}, run.label);
+        let x = plotStart;
+        const parts = [];
+        reasonNames.forEach((reason, reasonIndex) => {
+          const count = counts[index].get(reason);
+          if (!count) return;
+          const width = count / maxTick * plotWidth;
+          const bar = svg(chart, "rect", {x, y: y + 17, width, height: 16, fill: runColor(reasonIndex)});
+          const text = reasonLabel(reason) + " " + showNumber(count) + "건";
+          svg(bar, "title", {}, run.label + " · " + text);
+          parts.push(text);
+          x += width;
+        });
+        svg(chart, "text", {x: x + 6, y: y + 30, class: "axis"}, showNumber(totals[index]) + "건");
+        summaries.push(run.label + " (" + (parts.join(", ") || "0건") + ")");
+      });
+      description.textContent = summaries.join(". ");
+    }
+
+    const questions = new Map();
+    const difficulties = new Set();
+    const hosts = new Set();
+    for (const [index, run] of runs.entries()) {
+      for (const row of run.results) {
+        if (!questions.has(row.question_index)) questions.set(row.question_index, Array(runs.length).fill(null));
+        questions.get(row.question_index)[index] = row;
+        if (row.difficulty) difficulties.add(row.difficulty);
+        if (row.db_host) hosts.add(row.db_host);
+      }
+    }
+
+    function option(value, text = value) {
+      const item = element("option", text);
+      item.value = value;
+      return item;
+    }
+
+    const difficultyFilter = byId("filter-difficulty");
+    const hostFilter = byId("filter-host");
+    const systemFilter = byId("filter-system");
+    const outcomeFilter = byId("filter-outcome");
+    const comparisonFilter = byId("filter-comparison");
+    const systemName = run => run.system ?? run.run_id;
+    const fillOptions = (control, values) => control.append(...[...values].sort().map(value => option(value)));
+    fillOptions(difficultyFilter, difficulties);
+    fillOptions(hostFilter, hosts);
+    fillOptions(systemFilter, new Set(runs.map(systemName)));
+
+    const pageSize = 50;
+    let page = 0;
+    let columns;
+    let visible;
+
+    function outcome(row) {
+      if (row.ex === true) return "correct";
+      if (row.ex === false) return "wrong";
+      return "unscored";
+    }
+
+    function renderMatrix() {
+      byId("matrix-scroll").scrollTop = 0;
+      byId("matrix-head").replaceChildren(
+        heading("문항", "col", "matrix-label"),
+        ...columns.map(index => heading(runs[index].label, "col", "run run-result"))
+      );
+      const body = byId("matrix-body");
+      body.replaceChildren();
+      for (const cells of visible.slice(page * pageSize, (page + 1) * pageSize)) {
+        const first = cells.find(Boolean);
+        const row = element("tr");
+        const question = heading(null, "row", "matrix-label");
+        question.append(
+          element("span", first.id, "qid"),
+          element("span", shorten(first.question ?? "", 100), "secondary question-preview"),
+          element("span", [first.difficulty, first.db_host].filter(Boolean).join(" · "), "secondary")
+        );
+        row.append(question);
+        cells.forEach((result, index) => {
+          const cell = element("td", result ? null : "—", "run-result");
+          if (result) {
+            const status = outcome(result);
+            const run = runs[columns[index]];
+            const button = element("button", outcomes[status], "status " + status);
+            button.type = "button";
+            button.setAttribute("aria-label", [result.id, run.label, outcomes[status]].join(" · "));
+            button.addEventListener("click", () => showDetail(result, run.label));
+            cell.append(button);
+          } else {
+            cell.setAttribute("aria-label", "결과 없음");
+          }
+          row.append(cell);
+        });
+        body.append(row);
+      }
+      const total = visible.length;
+      if (!total) {
+        const row = element("tr");
+        const cell = element("td", "필터 조건에 맞는 문항이 없습니다.");
+        cell.colSpan = columns.length + 1;
+        row.append(cell);
+        body.append(row);
+      }
+      const last = Math.min((page + 1) * pageSize, total);
+      const first = total ? page * pageSize + 1 : 0;
+      byId("pagination").textContent = showNumber(first) + "–" + showNumber(last) + " / " + showNumber(total) + "문항";
+      byId("previous").disabled = page === 0;
+      byId("next").disabled = last === total;
+    }
+
+    function filterMatrix() {
+      const selected = comparisonFilter.value;
+      columns = runs.flatMap((run, index) => !systemFilter.value || systemFilter.value === systemName(run) ? [index] : []);
+      comparisonFilter.replaceChildren(
+        option("", "전체"), option("all-wrong", "모든 실행 오답"),
+        ...columns.map(index => option("only:" + index, runs[index].label + "만 정답"))
+      );
+      if ([...comparisonFilter.options].some(item => item.value === selected)) comparisonFilter.value = selected;
+      const comparison = comparisonFilter.value;
+      const only = comparison.startsWith("only:") ? columns.indexOf(Number(comparison.slice(5))) : -1;
+      const difficulty = difficultyFilter.value;
+      const host = hostFilter.value;
+      const result = outcomeFilter.value;
+      visible = [];
+      for (const rows of questions.values()) {
+        const cells = columns.map(index => {
+          const row = rows[index];
+          return row && (!difficulty || row.difficulty === difficulty) && (!host || row.db_host === host) ? row : null;
+        });
+        if (!cells.some(Boolean)) continue;
+        if (result && !cells.some(row => row && outcome(row) === result)) continue;
+        if (comparison === "all-wrong" && !cells.every(row => row?.ex === false)) continue;
+        if (only >= 0 && !cells.every((row, index) => row?.ex === (index === only))) continue;
+        visible.push(cells);
+      }
+      page = 0;
+      renderMatrix();
+    }
+
+    function changedLines(gold, predicted) {
+      let start = 0;
+      let endGold = gold.length;
+      let endPredicted = predicted.length;
+      while (start < endGold && start < endPredicted && gold[start] === predicted[start]) start++;
+      while (start < endGold && start < endPredicted && gold[endGold - 1] === predicted[endPredicted - 1]) {
+        endGold--;
+        endPredicted--;
+      }
+      const removed = new Set();
+      const added = new Set();
+      for (let index = start; index < endGold; index++) removed.add(index);
+      for (let index = start; index < endPredicted; index++) added.add(index);
+
+      // Compare the longest common subsequence on demand, with bounded memory and work.
+      const height = endGold - start + 1;
+      const width = endPredicted - start + 1;
+      if (height === 1 || width === 1 || height * width > 120000) return [removed, added];
+      const lengths = new Uint32Array(height * width);
+      for (let i = height - 2; i >= 0; i--) {
+        for (let j = width - 2; j >= 0; j--) {
+          const offset = i * width + j;
+          lengths[offset] = gold[start + i] === predicted[start + j] ? 1 + lengths[offset + width + 1] :
+            Math.max(lengths[offset + width], lengths[offset + 1]);
+        }
+      }
+      for (let i = 0, j = 0; i < height - 1 && j < width - 1;) {
+        const offset = i * width + j;
+        if (gold[start + i] === predicted[start + j]) {
+          removed.delete(start + i++);
+          added.delete(start + j++);
+        } else if (lengths[offset + width] >= lengths[offset + 1]) {
+          i++;
+        } else {
+          j++;
+        }
+      }
+      return [removed, added];
+    }
+
+    function sqlPanel(title, className, lines, changed) {
+      const panel = element("section", null, className);
+      const pre = element("pre", lines.length ? null : "없음", "sql");
+      pre.tabIndex = 0;
+      pre.setAttribute("aria-label", title);
+      const content = document.createDocumentFragment();
+      lines.forEach((line, index) => {
+        content.append(changed.has(index) ? element("span", line || " ", "changed") : document.createTextNode(line));
+        if (index + 1 < lines.length) content.append(document.createTextNode("\n"));
+      });
+      pre.append(content);
+      panel.append(element("h3", title), pre);
+      return panel;
+    }
+
+    function showDetail(row, runLabel) {
+      byId("detail-title").textContent = row.id + " · " + runLabel;
+      const gold = row.gold_sql ? row.gold_sql.split(/\r?\n/) : [];
+      const predicted = row.pred_sql ? row.pred_sql.split(/\r?\n/) : [];
+      const [removed, added] = changedLines(gold, predicted);
+      const queries = element("div", null, "sql-pair");
+      queries.append(sqlPanel("정답 SQL", "sql-gold", gold, removed), sqlPanel("예측 SQL", "sql-pred", predicted, added));
+      const fields = element("dl");
+      const addField = (label, value) => fields.append(element("dt", label), element("dd", value ?? "—"));
+      addField("채점 결과", outcomes[outcome(row)]);
+      addField("불일치 사유", row.mismatch_reason ? reasonLabel(row.mismatch_reason) + " (" + row.mismatch_reason + ")" : "없음");
+      if (row.error) addField("생성 오류", row.error);
+      if (row.gold_exec_error) addField("정답 SQL 오류", row.gold_exec_error);
+      if (row.pred_exec_error) addField("예측 SQL 오류", row.pred_exec_error);
+      addField("LLM 호출", showNumber(row.llm_calls));
+      addField("도구 호출", showNumber(row.tool_calls));
+      if (row.tool_calls_by_name && Object.keys(row.tool_calls_by_name).length) {
+        addField("도구별 호출", Object.entries(row.tool_calls_by_name).map(([tool, count]) => tool + " " + showNumber(count) + "회").join("\n"));
+      }
+      if (row.trace_path) addField("트레이스 파일", row.trace_path);
+      byId("detail-content").replaceChildren(element("p", row.question ?? "—", "detail-question"), queries, fields);
+      byId("question-detail").showModal();
+    }
+
+    byId("overview").textContent = "평가 실행 " + showNumber(runs.length) + "건 · 문항 " + showNumber(questions.size) + "개";
+    for (const control of [difficultyFilter, hostFilter, systemFilter, outcomeFilter, comparisonFilter]) {
+      control.addEventListener("change", filterMatrix);
+    }
+    byId("previous").addEventListener("click", () => { page--; renderMatrix(); });
+    byId("next").addEventListener("click", () => { page++; renderMatrix(); });
+    renderLeaderboard();
+    renderDifficulty();
+    renderMismatches();
+    filterMatrix();
+  </script>
+</body>
+</html>
