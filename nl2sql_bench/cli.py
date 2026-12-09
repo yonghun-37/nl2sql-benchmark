@@ -5,14 +5,17 @@ from collections.abc import Sequence
 
 from nl2sql_bench.config import ConfigError, load_config
 from nl2sql_bench.dataset import load_dataset
+from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
+from nl2sql_bench.pipeline.evaluate import evaluate
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="nlb", description="Benchmark NL2SQL systems")
     commands = parser.add_subparsers(dest="command", required=True)
 
-    validate = commands.add_parser("validate", help="Check the golden dataset schema")
+    validate = commands.add_parser("validate", help="Check the golden dataset")
     validate.add_argument("--config", required=True)
+    validate.add_argument("--exec", dest="execute", action="store_true", help="Execute every gold SQL query")
 
     generate = commands.add_parser("generate", help="Generate SQL predictions")
     generate.add_argument("--config", required=True)
@@ -43,7 +46,7 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _validate(config_path: str) -> int:
+def _validate(config_path: str, execute: bool) -> int:
     try:
         config = load_config(config_path)
         items, errors = load_dataset(config.dataset.path, config.dataset.field_map)
@@ -61,13 +64,45 @@ def _validate(config_path: str) -> int:
     print(f"Errors: {len(errors)}")
     for error in errors:
         print(f"  {error}", file=sys.stderr)
-    return 1 if errors else 0
+    failures = 0
+    if execute:
+        try:
+            executor = ClickHouseExecutor(config.clickhouse)
+        except (OSError, ValueError) as exc:
+            print(f"Validation failed. {exc}", file=sys.stderr)
+            return 1
+        for item in items:
+            try:
+                result = executor.execute(item.db_host, item.gold_sql)
+            except ConfigError as exc:
+                error = str(exc)
+            else:
+                if result.ok:
+                    continue
+                error = result.error or "Gold SQL execution failed"
+            failures += 1
+            print(f"  {item.id}: {error}", file=sys.stderr)
+        print(f"Gold execution failures: {failures}")
+    return 1 if errors or failures else 0
+
+
+def _evaluate(config_path: str, run_dir: str) -> int:
+    try:
+        config = load_config(config_path)
+        evaluate(config, run_dir, ClickHouseExecutor(config.clickhouse))
+    except (OSError, ValueError) as exc:
+        print(f"Evaluation failed. {exc}", file=sys.stderr)
+        return 1
+    print(f"Wrote results.jsonl and summary.json to {run_dir}")
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.command == "validate":
-        return _validate(args.config)
+        return _validate(args.config, args.execute)
+    if args.command == "evaluate":
+        return _evaluate(args.config, args.run)
 
     print("not implemented yet")
     return 2

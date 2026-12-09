@@ -1,8 +1,12 @@
+from json import loads
 from pathlib import Path
 
 import pytest
 
 from nl2sql_bench.cli import main
+from nl2sql_bench.config import ClickHouseConfig, ConfigError
+from nl2sql_bench.types import ExecResult
+from tests.fakes import FakeExecutor
 
 
 def test_validate_example_without_service_credentials(
@@ -57,11 +61,67 @@ def test_validate_reports_counts_and_errors(
     assert "line 2: invalid JSON" in stderr
 
 
+@pytest.mark.parametrize("profile_error", [False, True])
+def test_validate_exec_reports_each_gold_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    profile_error: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("config.yaml").write_text("dataset: {path: golden.jsonl}\n")
+    Path("golden.jsonl").write_text(
+        '{"id":"bad","question":"Missing?","gold_sql":"SELECT missing","db_host":"a","difficulty":"easy"}\n'
+        '{"id":"ok","question":"One?","gold_sql":"SELECT 1","db_host":"a","difficulty":"easy"}\n'
+    )
+    calls: list[tuple[str, str]] = []
+
+    class RecordingExecutor(FakeExecutor):
+        def execute(self, host: str, sql: str) -> ExecResult:
+            calls.append((host, sql))
+            if profile_error and sql == "SELECT missing":
+                raise ConfigError("missing host profile credentials")
+            return super().execute(host, sql)
+
+    def make_executor(config: ClickHouseConfig) -> FakeExecutor:
+        return RecordingExecutor({
+            "SELECT missing": ExecResult(False, error="unknown column"),
+            "SELECT 1": ExecResult(True),
+        })
+
+    monkeypatch.setattr("nl2sql_bench.cli.ClickHouseExecutor", make_executor, raising=False)
+    assert main(["validate", "--config", "config.yaml", "--exec"]) == 1
+    assert calls == [("a", "SELECT missing"), ("a", "SELECT 1")]
+    output = capsys.readouterr()
+    assert "Gold execution failures: 1" in output.out
+    expected_error = "missing host profile credentials" if profile_error else "unknown column"
+    assert f"bad: {expected_error}" in output.err
+
+
+def test_evaluate_cli_writes_summary_for_external_predictions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("config.yaml").write_text("dataset: {path: golden.jsonl}\n")
+    Path("golden.jsonl").write_text(
+        '{"id":"q1","question":"One?","gold_sql":"SELECT 1","db_host":"a","difficulty":"easy"}\n'
+    )
+    run_dir = Path("runs/external")
+    run_dir.mkdir(parents=True)
+    (run_dir / "predictions.jsonl").write_text('{"id":"q1","pred_sql":"SELECT 1"}\n')
+
+    def make_executor(config: ClickHouseConfig) -> FakeExecutor:
+        return FakeExecutor({"SELECT 1": ExecResult(True, ("answer",), ((1,),))})
+
+    monkeypatch.setattr("nl2sql_bench.cli.ClickHouseExecutor", make_executor, raising=False)
+    assert main(["evaluate", "--config", "config.yaml", "--run", str(run_dir)]) == 0
+    summary = loads((run_dir / "summary.json").read_text())
+    assert summary["meta"]["run_id"] == "external"
+    assert summary["metrics"]["overall"]["ex"] == 1
+
+
 @pytest.mark.parametrize(
     "args",
     [
         ["generate", "--config", "c.yaml", "--system", "sample", "--limit", "2", "--ids", "q1,q2"],
-        ["evaluate", "--config", "c.yaml", "--run", "runs/sample"],
         ["run", "--config", "c.yaml", "--system", "sample"],
         ["report", "--runs", "runs/one", "runs/two", "--out", "reports/dashboard.html"],
         ["export", "--runs", "runs/sample", "--format", "jsonl", "--out", "reports/raw.jsonl"],

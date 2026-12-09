@@ -19,12 +19,20 @@ def _normalize(value: object, digits: int | None) -> Hashable:
     if isinstance(value, Decimal):
         if value.is_nan():
             return _SpecialValue.NAN
-        value = float(value)
+        if not value.is_finite():
+            return value
+        if value == value.to_integral_value():
+            return int(value)
+        return value if digits is None else Decimal(format(value, f".{digits}g"))
     if isinstance(value, float):
         if isnan(value):
             return _SpecialValue.NAN
-        if digits is None or not isfinite(value):
+        if not isfinite(value):
             return value
+        if value.is_integer():
+            return int(value)
+        if digits is None:
+            return Decimal(str(value))
         return Decimal(format(value, f".{digits}g"))
     if isinstance(value, date):
         return value.isoformat()

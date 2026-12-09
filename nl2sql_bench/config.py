@@ -129,7 +129,7 @@ class Config:
 
     def masked_dump(self) -> dict[str, Any]:
         """Return a copy suitable for writing to benchmark metadata."""
-        return _mask_secrets(asdict(self))
+        return mask_secrets(asdict(self))
 
 
 def _read_dotenv(path: Path) -> dict[str, str]:
@@ -180,16 +180,17 @@ def _substitute_env(value: Any, variables: dict[str, str]) -> Any:
     return value
 
 
-def _mask_secrets(value: Any) -> Any:
+def mask_secrets(value: Any) -> Any:
+    """Copy serialized metadata with credential fields redacted."""
     if isinstance(value, dict):
         return {
             key: "***"
             if isinstance(key, str) and key.lower() in _SECRET_FIELDS
-            else _mask_secrets(item)
+            else mask_secrets(item)
             for key, item in value.items()
         }
     if isinstance(value, list):
-        return [_mask_secrets(item) for item in value]
+        return [mask_secrets(item) for item in value]
     if isinstance(value, _UnresolvedEnv):
         return str(value)
     return value
