@@ -1,0 +1,87 @@
+import os
+from pathlib import Path
+
+import pytest
+
+from nl2sql_bench.config import ConfigError, load_config
+
+
+def test_env_substitution_and_dotenv_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NLB_TEST_ROOT", "other: # directory")
+    monkeypatch.delenv("NLB_TEST_DATASET", raising=False)
+    Path(".env").write_text(
+        "# local defaults\nNLB_TEST_ROOT=ignored\n\nexport NLB_TEST_DATASET='gold #1' # comment\n",
+        encoding="utf-8",
+    )
+    path = Path("config.yaml")
+    path.write_text(
+        "dataset:\n  path: ${NLB_TEST_ROOT}/${NLB_TEST_DATASET}.jsonl\n", encoding="utf-8"
+    )
+
+    config = load_config(path)
+
+    assert config.dataset.path == "other: # directory/gold #1.jsonl"
+    assert "NLB_TEST_DATASET" not in os.environ
+    with pytest.raises(ConfigError, match="Missing environment variable NLB_TEST_DATASET"):
+        load_config(path, env_file=None)
+
+
+def test_masked_dump_covers_default_and_nested_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NLB_TEST_API_KEY", 'fake-key: [#] "quoted"')
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        """
+dataset: {path: golden.jsonl, split: test}
+clickhouse:
+  default: {username: bench, password: fake-default, port: 9000}
+  hosts:
+    "192.0.2.10": {database: sample, password: fake-override}
+systems:
+  - name: sample
+    type: llm_mcp
+    llm: {provider: openai_compat, model: sample, api_key: "${NLB_TEST_API_KEY}"}
+    mcp:
+      url: "https://metadata.example.test/mcp"
+      token: fake-token
+      tool_allowlist: [get_table]
+      tool_denylist: [execute_query]
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(path, env_file=None)
+    masked = config.masked_dump()
+
+    assert masked["clickhouse"]["default"]["password"] == "***"
+    assert masked["clickhouse"]["hosts"]["192.0.2.10"]["password"] == "***"
+    assert masked["systems"][0]["llm"]["api_key"] == "***"
+    assert masked["systems"][0]["mcp"]["token"] == "***"
+    assert masked["systems"][0]["llm"]["model"] == "sample"
+    assert masked["systems"][0]["mcp"]["tool_allowlist"] == ["get_table"]
+    assert masked["systems"][0]["mcp"]["tool_denylist"] == ["execute_query"]
+    assert config.dataset.split == "test"
+    assert config.systems[0].llm.api_key == 'fake-key: [#] "quoted"'
+
+    override = config.clickhouse.profile_for("192.0.2.10")
+    assert (override.database, override.password, override.port, override.username) == (
+        "sample",
+        "fake-override",
+        9000,
+        "bench",
+    )
+    assert config.clickhouse.profile_for("192.0.2.11").password == "fake-default"
+
+
+def test_invalid_yaml_error_excludes_source_values(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text("dataset: {path: golden.jsonl, password: fake-private [}\n", encoding="utf-8")
+
+    with pytest.raises(ConfigError, match="Invalid YAML on line 1") as error:
+        load_config(path, env_file=None)
+
+    assert "fake-private" not in str(error.value)

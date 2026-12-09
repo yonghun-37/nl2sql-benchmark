@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nl2sql_bench"
+version = "0.1.0"
+description = "File-based benchmark for natural-language-to-SQL systems"
+requires-python = ">=3.12"
+dependencies = ["PyYAML>=6.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+nlb = "nl2sql_bench.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["nl2sql_bench*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not integration'"
+markers = ["integration: requires an external service"]
