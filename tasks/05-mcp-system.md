@@ -1,0 +1,9 @@
+# 05 — MCP client + llm_mcp system (OpenMetadata)
+
+Scope (DESIGN.md §5.2, §5.3):
+- `mcp_client.py`: wrapper around the official `mcp` SDK, streamable HTTP transport, `Authorization: Bearer <token>` header (OpenMetadata JWT / bot token). One session per run (shared across concurrent items; if SDK sessions are not safe for concurrency, use a small pool sized to `concurrency`). `list_tools()` → `ToolSpec`s; `call_tool(name, args)` → text (concatenate text content parts; non-text parts summarized). Connection errors surface clearly with the URL (never the token).
+- Tool filtering: `mcp.tool_allowlist` (if set, only these) and `mcp.tool_denylist`. Additionally a built-in deny rule: hide any tool whose name or description suggests executing queries / mutating data (patterns: `execute`, `run_query`, `sql_query`, `create`, `update`, `delete`, `patch`, `write`). Log hidden tools in run_meta.json. Solver must never get DB execution capability.
+- `systems/llm_mcp.py`: tool loop up to `max_steps`. Tools = filtered MCP tools + built-in `submit_sql(sql: str)`. Stop when `submit_sql` is called (record that SQL). If the model replies with text and no tool call: extract SQL from a ```sql block if present and finish; otherwise append a short reminder to call `submit_sql` (at most twice). Reaching `max_steps` → status `no_sql`. Tool errors are returned to the model as tool results (not raised). Count `llm_calls`, `tool_calls`, per-tool counts, tokens.
+- `prompts/llm_mcp.md`: instructs to explore OpenMetadata (search tables, read column descriptions/sample-free metadata), target ClickHouse dialect, then call `submit_sql` exactly once. Mention `{db_host}` context if useful.
+- CLI: `nlb mcp-tools --config --system NAME` lists tools as exposed after filtering (for checking the OpenMetadata server before a run).
+- Tests with a fake MCP client + FakeLLM: submit flow, text-with-sql fallback, reminder flow, max_steps, tool error, deny filtering, trace content.

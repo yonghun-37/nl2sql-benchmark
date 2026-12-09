@@ -1,0 +1,12 @@
+# 04 — LLM adapter, llm_only system, generate pipeline
+
+Scope (DESIGN.md §5.1, §5.2, §5.3, §5.4, §3.2, §7):
+- `llm/base.py`: provider-neutral types: `Message(role, content, tool_calls, tool_call_id)`, `ToolSpec(name, description, json_schema)`, `ToolCall(id, name, arguments: dict)`, `LLMResponse(message, usage{input_tokens, output_tokens}, raw_finish_reason)`. `LLMClient` protocol: `async chat(messages, tools=None) -> LLMResponse`.
+- `llm/openai_compat.py`: `openai.AsyncOpenAI(base_url, api_key)` against the LiteLLM proxy; model = LiteLLM alias; pass `temperature` and any extra params from config (`llm.extra: dict`, e.g. `max_tokens`, `seed`). Retry with exponential backoff only on 429/5xx/connection errors (max 5). Malformed tool-call JSON → keep raw string in arguments under `_raw` instead of crashing.
+- `systems/base.py`: `NL2SQLSystem` protocol + `build_system(SystemConfig)` factory. Systems receive only `GoldenItem.question` and `GoldenItem.db_host`/`difficulty` metadata needed for prompt templating — never `gold_sql`, never ClickHouse credentials (add a test asserting the system cannot see `gold_sql`: pass a stripped `Question` object, not `GoldenItem`).
+- `systems/llm_only.py`: prompt file rendered with `{question}` (and optional `{schema}` from `system.schema_file`); extract SQL from response: fenced ```sql block, else whole text trimmed; empty → status `no_sql`.
+- `sql_extract.py`: shared SQL extraction helper (used by 05 too).
+- `pipeline/generate.py`: asyncio, `concurrency` semaphore, per-item timeout (`system.item_timeout_s`, default 300) → status `timeout`; exceptions → status `error` with message (one bad item must not stop the run). `--resume` skips ids already present in predictions.jsonl. Append-and-flush per item (crash-safe). `traces/<id>.json` with all messages/tool calls/usage (tool results truncated to `trace.max_chars`, default 20000). `run_meta.json` at start: run_id (default `<system>-<YYYYmmdd-HHMMSS>`), system name, masked system config, prompt file sha256, dataset hash, filters used. evaluate (ticket 03) should read prompt hash from run_meta.json if present — wire that.
+- CLI: `nlb generate` and `nlb run` (= generate then evaluate) with `--system --run-id --resume --limit --difficulty --ids`.
+- `prompts/llm_only.md`: Korean+English neutral prompt for ClickHouse SQL generation, answer only a ```sql block.
+- Tests with a `FakeLLM` (scripted responses): extraction, resume, timeout, error isolation, trace written, secrets not in trace/run_meta.
