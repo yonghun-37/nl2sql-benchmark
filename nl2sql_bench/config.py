@@ -1,16 +1,18 @@
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 import yaml
 
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-_SECRET_FIELDS = {"password", "api_key", "token"}
+_SECRET_FIELDS = {"password", "api_key", "token", "access_token", "authorization"}
+_URL_FIELDS = {"base_url", "url"}
 
 
 class ConfigError(ValueError):
@@ -99,6 +101,7 @@ class LLMConfig:
     base_url: str | None = None
     api_key: str | None = field(default=None, repr=False)
     temperature: float | None = None
+    extra: dict[str, Any] = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -117,6 +120,13 @@ class SystemConfig:
     prompt: str | None = None
     mcp: MCPConfig | None = None
     max_steps: int = 15
+    schema_file: str | None = None
+    item_timeout_s: float = 300
+
+
+@dataclass
+class TraceConfig:
+    max_chars: int = 20_000
 
 
 @dataclass
@@ -126,10 +136,12 @@ class Config:
     scoring: ScoringConfig = field(default_factory=ScoringConfig)
     systems: list[SystemConfig] = field(default_factory=list)
     concurrency: int = 4
+    trace: TraceConfig = field(default_factory=TraceConfig)
 
     def masked_dump(self) -> dict[str, Any]:
         """Return a copy suitable for writing to benchmark metadata."""
-        return mask_secrets(asdict(self))
+        values = asdict(self)
+        return mask_secrets(values, redact=secret_pattern(values))
 
 
 def _read_dotenv(path: Path) -> dict[str, str]:
@@ -180,19 +192,66 @@ def _substitute_env(value: Any, variables: dict[str, str]) -> Any:
     return value
 
 
-def mask_secrets(value: Any) -> Any:
+def _secret_values(value: object) -> Iterator[str]:
+    """Yield resolved credentials that may also appear in free-form text."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            field_name = key.lower() if isinstance(key, str) else ""
+            if isinstance(item, str) and not isinstance(item, _UnresolvedEnv):
+                if field_name in _SECRET_FIELDS and item:
+                    yield item
+                elif field_name in _URL_FIELDS:
+                    try:
+                        url = urlsplit(item)
+                    except ValueError:
+                        continue
+                    if url.password:
+                        yield url.password
+                        yield unquote(url.password)
+                    for name, token in parse_qsl(url.query):
+                        if name.lower() in _SECRET_FIELDS and token:
+                            yield token
+            else:
+                yield from _secret_values(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _secret_values(item)
+
+
+def secret_pattern(value: object) -> re.Pattern[str] | None:
+    secrets = sorted(set(_secret_values(value)), key=len, reverse=True)
+    return re.compile("|".join(map(re.escape, secrets))) if secrets else None
+
+
+def _mask_url(value: str) -> str:
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        return "***"
+    query = parse_qsl(url.query, keep_blank_values=True)
+    if not url.username and not url.password and not any(key.lower() in _SECRET_FIELDS for key, _ in query):
+        return value
+    masked_query = urlencode([(key, "***" if key.lower() in _SECRET_FIELDS else item) for key, item in query])
+    return urlunsplit(url._replace(netloc=url.netloc.rsplit("@", 1)[-1], query=masked_query))
+
+
+def mask_secrets(value: Any, *, redact: re.Pattern[str] | None = None) -> Any:
     """Copy serialized metadata with credential fields redacted."""
     if isinstance(value, dict):
-        return {
-            key: "***"
-            if isinstance(key, str) and key.lower() in _SECRET_FIELDS
-            else mask_secrets(item)
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [mask_secrets(item) for item in value]
-    if isinstance(value, _UnresolvedEnv):
-        return str(value)
+        masked = {}
+        for key, item in value.items():
+            field_name = key.lower() if isinstance(key, str) else ""
+            if field_name in _SECRET_FIELDS:
+                masked[key] = "***"
+            else:
+                if field_name in _URL_FIELDS and isinstance(item, str):
+                    item = _mask_url(item)
+                masked[key] = mask_secrets(item, redact=redact)
+        return masked
+    if isinstance(value, (list, tuple)):
+        return [mask_secrets(item, redact=redact) for item in value]
+    if isinstance(value, str):
+        return redact.sub("***", value) if redact else str(value)
     return value
 
 
@@ -240,12 +299,14 @@ def load_config(path: str | Path, *, env_file: str | Path | None = ".env") -> Co
         dataset = DatasetConfig(**sections.pop("dataset"))
         clickhouse = _load_clickhouse(**sections.pop("clickhouse", {}))
         scoring = ScoringConfig(**sections.pop("scoring", {}))
+        trace = TraceConfig(**sections.pop("trace", {}))
         system_sections = sections.pop("systems", [])
         if not isinstance(system_sections, list):
             raise ConfigError("systems must be a list")
         systems = [_load_system(**system) for system in system_sections]
         return Config(
-            dataset=dataset, clickhouse=clickhouse, scoring=scoring, systems=systems, **sections
+            dataset=dataset, clickhouse=clickhouse, scoring=scoring, systems=systems, trace=trace,
+            **sections,
         )
     except TypeError:
         raise ConfigError(f"Invalid config structure in {path}") from None

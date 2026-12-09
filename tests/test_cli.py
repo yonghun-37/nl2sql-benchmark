@@ -121,8 +121,6 @@ def test_evaluate_cli_writes_summary_for_external_predictions(
 @pytest.mark.parametrize(
     "args",
     [
-        ["generate", "--config", "c.yaml", "--system", "sample", "--limit", "2", "--ids", "q1,q2"],
-        ["run", "--config", "c.yaml", "--system", "sample"],
         ["report", "--runs", "runs/one", "runs/two", "--out", "reports/dashboard.html"],
         ["export", "--runs", "runs/sample", "--format", "jsonl", "--out", "reports/raw.jsonl"],
     ],

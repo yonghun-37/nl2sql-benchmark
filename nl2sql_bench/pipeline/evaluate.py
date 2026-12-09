@@ -12,7 +12,7 @@ from threading import Lock
 from typing import Any, NoReturn
 
 from nl2sql_bench.config import Config, ScoringConfig, mask_secrets, require_resolved
-from nl2sql_bench.dataset import dataset_hash, load_dataset
+from nl2sql_bench.dataset import dataset_hash, filter_items, load_dataset
 from nl2sql_bench.executor.clickhouse import Executor
 from nl2sql_bench.scoring.compare import compare
 from nl2sql_bench.scoring.metrics import compute_metrics
@@ -135,7 +135,7 @@ def _git_commit() -> str | None:
 
 def _package_versions() -> dict[str, str]:
     versions: dict[str, str] = {}
-    for package in ("nl2sql_bench", "clickhouse-connect", "sqlglot", "PyYAML"):
+    for package in ("nl2sql_bench", "clickhouse-connect", "sqlglot", "PyYAML", "openai"):
         try:
             versions[package] = version(package)
         except PackageNotFoundError:
@@ -155,6 +155,41 @@ def _prompt_hash(run_dir: Path, metadata: dict[str, str]) -> str | None:
             except FileNotFoundError:
                 continue
     return None
+
+
+def _read_run_meta(run_dir: Path) -> _Record:
+    try:
+        metadata = json.loads((run_dir / "run_meta.json").read_text(encoding="utf-8"), parse_constant=_reject_constant)
+    except FileNotFoundError:
+        return {}
+    except (ValueError, RecursionError):
+        raise EvaluationError("run_meta.json is not valid JSON") from None
+    if not isinstance(metadata, dict):
+        raise EvaluationError("run_meta.json must be a JSON object")
+    for field in _META_FIELDS:
+        value = metadata.get(field)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise EvaluationError(f"run_meta.json: {field} must be a non-empty string")
+    return metadata
+
+
+def _generated_items(items: list[GoldenItem], run_meta: _Record) -> list[GoldenItem]:
+    if "filters" not in run_meta:
+        return items
+    resumed = run_meta.get("resume_filters", [])
+    if not isinstance(resumed, list):
+        raise EvaluationError("run_meta.json: resume_filters must be a list")
+    selected_ids: set[str] = set()
+    for filters in [run_meta["filters"], *resumed]:
+        if not isinstance(filters, dict):
+            raise EvaluationError("run_meta.json: filters must be an object")
+        limit, difficulty, ids = (filters.get(key) for key in ("limit", "difficulty", "ids"))
+        if (limit is not None and (type(limit) is not int or limit < 0)
+            or difficulty is not None and not isinstance(difficulty, str)
+            or ids is not None and (not isinstance(ids, list) or any(not isinstance(item, str) for item in ids))):
+            raise EvaluationError("run_meta.json: invalid generation filters")
+        selected_ids.update(item.id for item in filter_items(items, limit=limit, difficulty=difficulty, ids=ids))
+    return [item for item in items if item.id in selected_ids]
 
 
 def _write_outputs(run_dir: Path, results: list[_Record], summary: _Record) -> None:
@@ -200,6 +235,8 @@ def evaluate(config: Config, run: str | Path, executor: Executor) -> _Record:
 
     run_dir = Path(run)
     predictions, metadata = _read_predictions(run_dir / "predictions.jsonl")
+    run_meta = _read_run_meta(run_dir)
+    metadata.update({field: run_meta[field] for field in _META_FIELDS if run_meta.get(field) is not None})
     run_id = metadata.get("run_id") or run_dir.resolve().name
     system = metadata.get("system")
     model = metadata.get("model") or next((entry.llm.model for entry in config.systems if entry.name == system), None)
@@ -208,6 +245,11 @@ def evaluate(config: Config, run: str | Path, executor: Executor) -> _Record:
     if errors:
         raise EvaluationError(f"Golden dataset has {len(errors)} error(s). {errors[0]}")
     golden_hash = dataset_hash(config.dataset.path)
+    if run_meta.get("dataset_hash") not in (None, golden_hash):
+        raise EvaluationError("Golden dataset differs from the dataset recorded at generation")
+    if run_meta.get("dataset_field_map") not in (None, config.dataset.field_map):
+        raise EvaluationError("Dataset field mapping differs from the mapping recorded at generation")
+    items = _generated_items(items, run_meta)
 
     remaining = Counter((item.db_host, item.gold_sql) for item in items)
     cache: dict[tuple[str, str], Future[ExecResult]] = {}
@@ -240,6 +282,8 @@ def evaluate(config: Config, run: str | Path, executor: Executor) -> _Record:
             "dataset_hash": golden_hash, "prompt_hash": prompt_hash, "git_commit": _git_commit(),
             "package_versions": _package_versions(), "started_at": started_at.isoformat(),
             "finished_at": datetime.now(UTC).isoformat(),
+            **{field: mask_secrets(run_meta[field]) for field in ("system_config", "schema_hash", "filters", "resume_filters")
+               if field in run_meta},
         },
         "metrics": compute_metrics(results, weights),
     }

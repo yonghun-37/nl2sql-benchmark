@@ -1,4 +1,5 @@
 import argparse
+import asyncio
 import sys
 from collections import Counter
 from collections.abc import Sequence
@@ -7,6 +8,7 @@ from nl2sql_bench.config import ConfigError, load_config
 from nl2sql_bench.dataset import load_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
 from nl2sql_bench.pipeline.evaluate import evaluate
+from nl2sql_bench.pipeline.generate import generate
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -17,22 +19,19 @@ def _build_parser() -> argparse.ArgumentParser:
     validate.add_argument("--config", required=True)
     validate.add_argument("--exec", dest="execute", action="store_true", help="Execute every gold SQL query")
 
-    generate = commands.add_parser("generate", help="Generate SQL predictions")
-    generate.add_argument("--config", required=True)
-    generate.add_argument("--system", required=True)
-    generate.add_argument("--run-id")
-    generate.add_argument("--resume", action="store_true")
-    generate.add_argument("--limit", type=int)
-    generate.add_argument("--difficulty")
-    generate.add_argument("--ids", help="Comma-separated question IDs")
+    for command, help_text in (("generate", "Generate SQL predictions"), ("run", "Generate and score SQL predictions")):
+        generate_command = commands.add_parser(command, help=help_text)
+        generate_command.add_argument("--config", required=True)
+        generate_command.add_argument("--system", required=True)
+        generate_command.add_argument("--run-id")
+        generate_command.add_argument("--resume", action="store_true")
+        generate_command.add_argument("--limit", type=int)
+        generate_command.add_argument("--difficulty")
+        generate_command.add_argument("--ids", help="Comma-separated question IDs")
 
     evaluate = commands.add_parser("evaluate", help="Score SQL predictions")
     evaluate.add_argument("--config", required=True)
     evaluate.add_argument("--run", required=True)
-
-    run = commands.add_parser("run", help="Generate and score SQL predictions")
-    run.add_argument("--config", required=True)
-    run.add_argument("--system", required=True)
 
     report = commands.add_parser("report", help="Build an offline HTML dashboard")
     report.add_argument("--runs", nargs="+", required=True)
@@ -97,12 +96,32 @@ def _evaluate(config_path: str, run_dir: str) -> int:
     return 0
 
 
+def _generate(args: argparse.Namespace) -> int:
+    try:
+        config = load_config(args.config)
+        ids = [item_id.strip() for item_id in args.ids.split(",") if item_id.strip()] if args.ids is not None else None
+        run_dir = asyncio.run(generate(
+            config, args.system, run_id=args.run_id, resume=args.resume, limit=args.limit,
+            difficulty=args.difficulty, ids=ids,
+        ))
+    except (OSError, ValueError) as exc:
+        print(f"Generation failed. {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Wrote predictions.jsonl to {run_dir}")
+    if args.command == "run":
+        return _evaluate(args.config, str(run_dir))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.command == "validate":
         return _validate(args.config, args.execute)
     if args.command == "evaluate":
         return _evaluate(args.config, args.run)
+    if args.command in ("generate", "run"):
+        return _generate(args)
 
     print("not implemented yet")
     return 2
