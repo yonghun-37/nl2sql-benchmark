@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict
@@ -16,6 +17,7 @@ from urllib.parse import quote
 from nl2sql_bench.config import Config, mask_secrets, require_resolved, secret_pattern
 from nl2sql_bench.dataset import dataset_hash, filter_items, load_dataset
 from nl2sql_bench.systems.base import NL2SQLSystem, build_system
+from nl2sql_bench.systems.llm_mcp import LLMMCPSystem
 from nl2sql_bench.types import GenerationTrace, GoldenItem, Prediction, Question
 
 
@@ -80,15 +82,22 @@ def _save_run_meta(path: Path, metadata: dict[str, Any], resume: bool) -> None:
     if resume and path.exists():
         current = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(current, dict) or any(
-            current.get(key) != metadata[key] for key in metadata.keys() - {"filters"}
+            current.get(key) != metadata[key]
+            for key in metadata.keys() - {"filters", "hidden_tools", "mcp_tools_hash"}
         ):
             raise GenerationError("Run metadata differs from the current system, prompt, schema, or dataset")
+        if current.get("mcp_tools_hash") != metadata.get("mcp_tools_hash"):
+            raise GenerationError("MCP tool catalog differs from the catalog recorded at generation")
         filters = metadata["filters"]
         previous = current.get("resume_filters", [])
-        if filters == current.get("filters") or filters in previous:
+        updated = current.copy()
+        if filters != current.get("filters") and filters not in previous:
+            updated["resume_filters"] = [*previous, filters]
+        if "hidden_tools" in metadata:
+            updated["hidden_tools"] = sorted(set(current.get("hidden_tools", [])) | set(metadata["hidden_tools"]))
+        if updated == current:
             return
-        current["resume_filters"] = [*previous, filters]
-        metadata = current
+        metadata = updated
     _write_json(path, metadata)
 
 
@@ -155,6 +164,9 @@ async def generate(
             "dataset_field_map": config.dataset.field_map,
             "filters": {"limit": limit, "difficulty": difficulty, "ids": list(ids) if ids is not None else None},
         }
+        if isinstance(system, LLMMCPSystem):
+            metadata["hidden_tools"] = mask_secrets(system.hidden_tools, redact=redact)
+            metadata["mcp_tools_hash"] = system.mcp_tools_hash
         try:
             run_dir.mkdir(parents=True, exist_ok=resume)
         except FileExistsError:
@@ -184,6 +196,10 @@ async def _generate_pending(
                 filename = "!" + hashlib.sha256(filename.encode("ascii")).hexdigest()
             trace_path = Path("traces") / f"{filename}.json"
             trace_record = mask_secrets(asdict(trace), redact=redact)
+            counts: Counter[str] = Counter()
+            for name, count in trace.tool_calls_by_name.items():
+                counts[mask_secrets(name, redact=redact)] += count
+            trace_record["tool_calls_by_name"] = dict(counts)
             for original, message in zip(trace.messages, trace_record["messages"], strict=True):
                 message["role"] = original.role
                 if original.role == "tool" and message["content"] is not None:
@@ -201,6 +217,8 @@ async def _generate_pending(
                 "latency_ms": latency_ms, "llm_calls": trace.llm_calls, "tool_calls": trace.tool_calls,
                 **asdict(trace.usage), "trace_path": trace_path.as_posix(),
             }
+            if counts:
+                record["tool_calls_by_name"] = dict(counts)
             output.write((json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n").encode(
                 "utf-8", errors="backslashreplace",
             ))

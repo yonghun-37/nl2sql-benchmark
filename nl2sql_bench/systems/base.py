@@ -4,7 +4,10 @@ from pathlib import Path
 from typing import Protocol
 
 from nl2sql_bench.config import ConfigError, SystemConfig, require_resolved
+from nl2sql_bench.llm.base import ToolSpec
 from nl2sql_bench.llm.openai_compat import OpenAICompatClient
+from nl2sql_bench.mcp_client import MCPClient, filter_tools, open_mcp
+from nl2sql_bench.systems.llm_mcp import LLMMCPSystem
 from nl2sql_bench.systems.llm_only import LLMOnlySystem
 from nl2sql_bench.types import GenerationTrace, Prediction, Question
 
@@ -18,14 +21,38 @@ class NL2SQLSystem(Protocol):
 
 
 @asynccontextmanager
+async def open_system_mcp(config: SystemConfig) -> AsyncIterator[tuple[MCPClient, list[ToolSpec], list[str]]]:
+    require_resolved(config.type)
+    if config.type != "llm_mcp" or config.mcp is None:
+        raise ConfigError("The system must be llm_mcp and have an mcp configuration")
+    async with open_mcp(config.mcp) as mcp:
+        tools, hidden = filter_tools(await mcp.list_tools(), config.mcp)
+        yield mcp, tools, hidden
+
+
+@asynccontextmanager
 async def build_system(config: SystemConfig) -> AsyncIterator[NL2SQLSystem]:
     """Open a configured generation system for one run."""
-    require_resolved((config.type, config.llm.provider, config.prompt, config.schema_file))
-    if config.type != "llm_only":
+    require_resolved((config.type, config.llm.provider, config.prompt))
+    if config.type not in ("llm_only", "llm_mcp"):
         raise ConfigError(f"Unsupported system type {config.type}")
     if config.llm.provider != "openai_compat":
         raise ConfigError(f"Unsupported LLM provider {config.llm.provider}")
-    prompt = Path(config.prompt or "prompts/llm_only.md").read_bytes().decode("utf-8")
-    schema = Path(config.schema_file).read_bytes().decode("utf-8") if config.schema_file else None
+    prompt = Path(config.prompt or f"prompts/{config.type}.md").read_bytes().decode("utf-8")
+    if config.type == "llm_only":
+        require_resolved(config.schema_file)
+        schema = Path(config.schema_file).read_bytes().decode("utf-8") if config.schema_file else None
+        async with OpenAICompatClient(config.llm) as llm:
+            yield LLMOnlySystem(config.name, llm, prompt, schema)
+        return
+
+    require_resolved(config.max_steps)
+    try:
+        max_steps = int(str(config.max_steps))
+    except ValueError:
+        raise ConfigError("system.max_steps must be a positive integer") from None
+    if max_steps <= 0:
+        raise ConfigError("system.max_steps must be a positive integer")
     async with OpenAICompatClient(config.llm) as llm:
-        yield LLMOnlySystem(config.name, llm, prompt, schema)
+        async with open_system_mcp(config) as (mcp, tools, hidden):
+            yield LLMMCPSystem(config.name, llm, mcp, prompt, tools, max_steps=max_steps, hidden_tools=hidden)

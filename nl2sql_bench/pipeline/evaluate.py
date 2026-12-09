@@ -135,7 +135,7 @@ def _git_commit() -> str | None:
 
 def _package_versions() -> dict[str, str]:
     versions: dict[str, str] = {}
-    for package in ("nl2sql_bench", "clickhouse-connect", "sqlglot", "PyYAML", "openai"):
+    for package in ("nl2sql_bench", "clickhouse-connect", "sqlglot", "PyYAML", "openai", "mcp"):
         try:
             versions[package] = version(package)
         except PackageNotFoundError:
@@ -282,8 +282,11 @@ def evaluate(config: Config, run: str | Path, executor: Executor) -> _Record:
             "dataset_hash": golden_hash, "prompt_hash": prompt_hash, "git_commit": _git_commit(),
             "package_versions": _package_versions(), "started_at": started_at.isoformat(),
             "finished_at": datetime.now(UTC).isoformat(),
-            **{field: mask_secrets(run_meta[field]) for field in ("system_config", "schema_hash", "filters", "resume_filters")
-               if field in run_meta},
+            **{
+                field: mask_secrets(run_meta[field])
+                for field in ("system_config", "schema_hash", "mcp_tools_hash", "filters", "resume_filters")
+                if field in run_meta
+            },
         },
         "metrics": compute_metrics(results, weights),
     }

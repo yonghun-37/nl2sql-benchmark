@@ -3,12 +3,14 @@ import asyncio
 import sys
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import asdict
 
-from nl2sql_bench.config import ConfigError, load_config
+from nl2sql_bench.config import ConfigError, SystemConfig, load_config, mask_secrets, secret_pattern
 from nl2sql_bench.dataset import load_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
 from nl2sql_bench.pipeline.evaluate import evaluate
 from nl2sql_bench.pipeline.generate import generate
+from nl2sql_bench.systems.base import open_system_mcp
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -32,6 +34,10 @@ def _build_parser() -> argparse.ArgumentParser:
     evaluate = commands.add_parser("evaluate", help="Score SQL predictions")
     evaluate.add_argument("--config", required=True)
     evaluate.add_argument("--run", required=True)
+
+    mcp_tools = commands.add_parser("mcp-tools", help="List the OpenMetadata tools exposed to a system")
+    mcp_tools.add_argument("--config", required=True)
+    mcp_tools.add_argument("--system", required=True)
 
     report = commands.add_parser("report", help="Build an offline HTML dashboard")
     report.add_argument("--runs", nargs="+", required=True)
@@ -114,6 +120,27 @@ def _generate(args: argparse.Namespace) -> int:
     return 0
 
 
+async def _mcp_tool_names(system: SystemConfig) -> list[str]:
+    async with open_system_mcp(system) as (_, tools, _):
+        return [tool.name for tool in tools]
+
+
+def _mcp_tools(config_path: str, system_name: str) -> int:
+    try:
+        config = load_config(config_path)
+        systems = [system for system in config.systems if system.name == system_name]
+        if len(systems) != 1:
+            raise ConfigError(f"Expected one configured system named {system_name}")
+        tools = asyncio.run(_mcp_tool_names(systems[0]))
+    except (OSError, ValueError) as exc:
+        print(f"MCP tool inspection failed. {exc}", file=sys.stderr)
+        return 1
+    redact = secret_pattern(asdict(config))
+    for name in mask_secrets(tools, redact=redact):
+        print(name)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.command == "validate":
@@ -122,6 +149,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _evaluate(args.config, args.run)
     if args.command in ("generate", "run"):
         return _generate(args)
+    if args.command == "mcp-tools":
+        return _mcp_tools(args.config, args.system)
 
     print("not implemented yet")
     return 2

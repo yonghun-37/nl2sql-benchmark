@@ -15,10 +15,13 @@ systems:
   - name: gpt-x+om
     type: llm_mcp
     llm: {provider: openai_compat, base_url: "${LITELLM_BASE_URL}", api_key: "${LITELLM_API_KEY}", model: gpt-x, temperature: 0}
-    mcp: {url: "${OM_MCP_URL}", token: "${OM_TOKEN}"}
+    mcp:
+      url: "${OM_MCP_URL}"
+      token: "${OM_TOKEN}"
+      tool_allowlist: [search_metadata, get_entity_details, get_entity_lineage]
+      # Optional tool_denylist entries further restrict the tool set.
     prompt: prompts/llm_mcp.md
     max_steps: 15
-    # Control exposed tools with mcp.tool_allowlist and mcp.tool_denylist.
   - name: gpt-x-only
     type: llm_only
     llm: {provider: openai_compat, base_url: "${LITELLM_BASE_URL}", api_key: "${LITELLM_API_KEY}", model: gpt-x}
