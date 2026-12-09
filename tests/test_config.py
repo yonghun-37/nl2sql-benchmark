@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from nl2sql_bench.config import ConfigError, load_config
+from nl2sql_bench.config import ConfigError, load_config, require_resolved
 
 
 def test_env_substitution_and_dotenv_precedence(
@@ -25,8 +25,36 @@ def test_env_substitution_and_dotenv_precedence(
 
     assert config.dataset.path == "other: # directory/gold #1.jsonl"
     assert "NLB_TEST_DATASET" not in os.environ
+    unresolved = load_config(path, env_file=None)
+    assert unresolved.dataset.path == "other: # directory/${NLB_TEST_DATASET}.jsonl"
     with pytest.raises(ConfigError, match="Missing environment variable NLB_TEST_DATASET"):
-        load_config(path, env_file=None)
+        require_resolved(unresolved.dataset.path)
+
+
+def test_only_missing_references_are_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NLB_TEST_TOKEN", "literal-${NLB_TEST_LITERAL}")
+    monkeypatch.delenv("NLB_TEST_MCP_URL", raising=False)
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        """
+dataset: {path: golden.jsonl}
+systems:
+  - name: sample
+    type: llm_mcp
+    llm: {provider: openai_compat, model: sample, api_key: '${NLB_TEST_TOKEN}'}
+    mcp: {url: 'https://${NLB_TEST_MCP_URL}/mcp'}
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(path, env_file=None)
+
+    require_resolved(config.systems[0].llm)
+    assert config.masked_dump()["systems"][0]["mcp"]["url"] == "https://${NLB_TEST_MCP_URL}/mcp"
+    with pytest.raises(ConfigError, match="Missing environment variable NLB_TEST_MCP_URL"):
+        require_resolved(config.systems[0].mcp)
 
 
 def test_masked_dump_covers_default_and_nested_secrets(

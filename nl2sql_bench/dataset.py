@@ -4,6 +4,7 @@ from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
 from typing import NoReturn
 
+from nl2sql_bench.config import require_resolved
 from nl2sql_bench.types import GoldenItem
 
 
@@ -20,6 +21,8 @@ def load_dataset(
     """Return valid items and line-numbered errors from a UTF-8 JSONL file."""
     mapping = field_map or {}
     source_fields = {name: mapping.get(name, name) for name in _FIELDS}
+    require_resolved(path)
+    require_resolved(source_fields)
     mapped_keys = set(source_fields.values())
     id_key = source_fields["id"]
     items: list[GoldenItem] = []
@@ -84,5 +87,6 @@ def filter_items(
 
 def dataset_hash(path: str | Path) -> str:
     """Return the SHA-256 digest of the original file bytes."""
+    require_resolved(path)
     with Path(path).open("rb") as dataset:
         return hashlib.file_digest(dataset, "sha256").hexdigest()

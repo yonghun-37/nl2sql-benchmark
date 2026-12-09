@@ -1,6 +1,7 @@
 import os
 import re
-from dataclasses import asdict, dataclass, field, replace
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,35 @@ _SECRET_FIELDS = {"password", "api_key", "token"}
 
 class ConfigError(ValueError):
     """A configuration could not be loaded."""
+
+
+class _UnresolvedEnv(str):
+    missing: tuple[str, ...]
+
+    def __new__(cls, value: str, missing: tuple[str, ...]) -> "_UnresolvedEnv":
+        instance = super().__new__(cls, value)
+        instance.missing = missing
+        return instance
+
+    def __getnewargs__(self) -> tuple[str, tuple[str, ...]]:
+        return str(self), self.missing
+
+
+def require_resolved(value: object) -> None:
+    """Check the configuration values a consumer is about to use."""
+    if isinstance(value, _UnresolvedEnv):
+        variables = ", ".join(value.missing)
+        label = "variable" if len(value.missing) == 1 else "variables"
+        raise ConfigError(f"Missing environment {label} {variables}")
+    if is_dataclass(value) and not isinstance(value, type):
+        for attribute in fields(value):
+            require_resolved(getattr(value, attribute.name))
+    elif isinstance(value, Mapping):
+        for item in value.values():
+            require_resolved(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            require_resolved(item)
 
 
 @dataclass
@@ -131,15 +161,18 @@ def _read_dotenv(path: Path) -> dict[str, str]:
 
 
 def _substitute_env(value: Any, variables: dict[str, str]) -> Any:
-    def resolve(match: re.Match[str]) -> str:
-        name = match.group(1)
-        try:
-            return variables[name]
-        except KeyError:
-            raise ConfigError(f"Missing environment variable {name}") from None
-
     if isinstance(value, str):
-        return _ENV_REFERENCE.sub(resolve, value)
+        missing: dict[str, None] = {}
+
+        def resolve(match: re.Match[str]) -> str:
+            name = match.group(1)
+            if name in variables:
+                return variables[name]
+            missing[name] = None
+            return match.group(0)
+
+        substituted = _ENV_REFERENCE.sub(resolve, value)
+        return _UnresolvedEnv(substituted, tuple(missing)) if missing else substituted
     if isinstance(value, dict):
         return {key: _substitute_env(item, variables) for key, item in value.items()}
     if isinstance(value, list):
@@ -157,6 +190,8 @@ def _mask_secrets(value: Any) -> Any:
         }
     if isinstance(value, list):
         return [_mask_secrets(item) for item in value]
+    if isinstance(value, _UnresolvedEnv):
+        return str(value)
     return value
 
 
