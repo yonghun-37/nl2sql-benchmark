@@ -1,5 +1,6 @@
 .venv/
 .env
+configs/local*.yaml
 runs/
 reports/
 /data/*

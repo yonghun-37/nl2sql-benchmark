@@ -55,7 +55,7 @@ def runs(tmp_path: Path) -> tuple[Path, Path]:
     return first, second
 
 
-def export(runs: tuple[Path, Path], fmt: str, path: Path) -> int:
+def export(runs: tuple[Path, ...], fmt: str, path: Path) -> int:
     return main(["export", "--runs", *map(str, runs), "--format", fmt, "--out", str(path)])
 
 
@@ -197,6 +197,43 @@ def test_report_uses_inline_data_with_no_external_assets(runs: tuple[Path, Path]
     assert data["runs"][0]["system_config"]["llm"] == {"api_key": "***", "temperature": 0}
     assert data["runs"][0]["results"][0]["question"] == "<!--<script>질문</ScRiPt>"
     assert data["runs"][0]["results"][0]["tool_calls_by_name"] == {"search": 1}
+
+
+def test_difficulty_order_in_xlsx_and_dashboard(tmp_path: Path) -> None:
+    def rows(*names: str) -> list[dict[str, Any]]:
+        return [
+            {"id": name, "difficulty": name, "db_host": "db1", "ex": True,
+             "valid_sql": True, "em_norm": True, "mismatch_reason": None}
+            for name in names
+        ]
+
+    runs = (
+        write_run(tmp_path / "first", rows("zeta", "2", "easy", "alpha", "hard", "10"),
+                  {"difficulty_order": ["hard", "10", "2", "easy", "unused"]}),
+        write_run(tmp_path / "second", rows("hard", "medium", "easy"),
+                  {"config": {"scoring": {"difficulty_weights": {"easy": 1, "medium": 2, "hard": 3}}}}),
+        write_run(tmp_path / "third", rows("zeta", "beta"), {}),
+    )
+
+    report = tmp_path / "dashboard.html"
+    assert main(["report", "--runs", *map(str, runs), "--out", str(report)]) == 0
+    parser = ScriptParser()
+    parser.feed(report.read_text(encoding="utf-8"))
+    assert json.loads(parser.data)["difficulties"] == [
+        "hard", "10", "2", "easy", "medium", "alpha", "beta", "zeta",
+    ]
+
+    dest = tmp_path / "ordered.xlsx"
+    assert export(runs, "xlsx", dest) == 0
+    workbook = load_workbook(dest, read_only=True)
+    try:
+        assert [(row["run_id"], row["difficulty"]) for row in records(workbook["by_difficulty"].values)] == [
+            ("first", "hard"), ("first", "10"), ("first", "2"), ("first", "easy"),
+            ("first", "alpha"), ("first", "zeta"), ("second", "easy"), ("second", "medium"),
+            ("second", "hard"), ("third", "beta"), ("third", "zeta"),
+        ]
+    finally:
+        workbook.close()
 
 
 def test_invalid_run_reports_location_without_writing_output(

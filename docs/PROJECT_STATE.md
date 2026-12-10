@@ -1,6 +1,6 @@
 # 프로젝트 현황
 
-NL2SQL 시스템을 ClickHouse 골든셋으로 평가하고 결과를 파일로 남기는 벤치마크다. 전체 파이프라인과 채점 규칙은 [설계 문서](../DESIGN.md)에 정의되어 있다.
+NL2SQL 시스템을 ClickHouse 골든셋으로 평가하고 결과를 파일로 남기는 벤치마크다. [사내 PC 실행 가이드](../README.md)와 [설계 문서](../DESIGN.md)를 참고한다.
 
 ## 구현 완료
 
@@ -11,4 +11,5 @@ NL2SQL 시스템을 ClickHouse 골든셋으로 평가하고 결과를 파일로 
 - `nlb generate`는 LiteLLM을 통해 `llm_only` 예측을 생성한다. 문항 필터, 동시성 제한, 타임아웃, 이어하기를 지원하며 예측, 트레이스, 실행 메타데이터를 `runs/`에 저장한다. `nlb run`은 생성한 문항 범위를 이어서 채점한다. [티켓 04 구현 기록](specs/llm-generate/result.md)
 - `llm_mcp`는 OpenMetadata 세션을 실행당 하나 열고 여러 문항에서 공유한다. 필터링된 도구로 메타데이터를 조회하고 `submit_sql`로 최종 쿼리를 받는다. `nlb mcp-tools`에서 노출되는 MCP 도구를 확인할 수 있다. [티켓 05 구현 기록](specs/mcp-system/result.md)
 - `nlb report`는 채점이 끝난 실행을 한국어 오프라인 HTML 대시보드로 비교한다. `nlb export`는 결과를 CSV, XLSX, JSONL로 내보낸다. [티켓 06 구현 기록](specs/report-dashboard/result.md)
+- 난이도별 집계와 보고서는 설정에 지정된 순서를 따르며, `summary.json`에 해당 순서를 저장한다. [티켓 07 구현 기록](specs/report-dashboard/difficulty-order.md)
 - 로컬 검증 명령과 구현 세부 사항은 [티켓 01 구현 기록](specs/project-skeleton/result.md)에 있다.

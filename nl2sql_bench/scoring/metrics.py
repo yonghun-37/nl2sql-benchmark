@@ -1,5 +1,5 @@
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from math import sqrt
 from statistics import fmean
 from typing import Any
@@ -33,6 +33,13 @@ def _group(results: Sequence[_Result], field: str) -> dict[str, list[_Result]]:
     for row in results:
         groups[row[field]].append(row)
     return dict(sorted(groups.items()))
+
+
+def order_difficulties(difficulties: Iterable[str], configured_order: Iterable[str]) -> list[str]:
+    """Order observed difficulties by configuration, then by name."""
+    observed = set(difficulties)
+    configured = dict.fromkeys(configured_order)
+    return [name for name in configured if name in observed] + sorted(observed - configured.keys())
 
 
 def _summarize(results: Sequence[_Result], weights: Mapping[str, float]) -> dict[str, Any]:
@@ -81,10 +88,12 @@ def _summarize(results: Sequence[_Result], weights: Mapping[str, float]) -> dict
 
 def compute_metrics(results: Sequence[_Result], difficulty_weights: Mapping[str, float]) -> dict[str, Any]:
     """Summarize question results overall and within each difficulty and database host."""
+    difficulties = _group(results, "difficulty")
     return {
         "overall": _summarize(results, difficulty_weights),
         "by_difficulty": {
-            key: _summarize(rows, difficulty_weights) for key, rows in _group(results, "difficulty").items()
+            name: _summarize(difficulties[name], difficulty_weights)
+            for name in order_difficulties(difficulties, difficulty_weights)
         },
         "by_db_host": {
             key: _summarize(rows, difficulty_weights) for key, rows in _group(results, "db_host").items()

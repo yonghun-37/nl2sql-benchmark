@@ -1,0 +1,134 @@
+# NL2SQL Benchmark
+
+사내 골든셋으로 자연어 질문에서 생성한 SQL을 평가한다. ClickHouse에서 정답 SQL과 예측 SQL을 실행해 결과를 비교하고, 여러 모델의 점수를 오프라인 HTML 대시보드와 CSV·XLSX·JSONL 파일로 확인할 수 있다. [설계 문서](DESIGN.md)
+
+## 1. 사내 PC에 설치
+
+Python 3.12를 설치한 뒤 저장소 루트에서 실행한다. 이후 명령도 같은 디렉터리에서 실행한다.
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+```
+
+Windows PowerShell에서는 `py -3.12 -m venv .venv`로 가상환경을 만들고 `.\.venv\Scripts\Activate.ps1`로 활성화한다.
+
+사내 PC에서 인터넷에 접속할 수 없다면 같은 OS와 CPU 아키텍처의 인터넷 연결 PC에서 Python 3.12로 wheel을 내려받는다. 저장소 소스와 `wheelhouse/`를 사내 PC로 옮긴다.
+
+```bash
+python -m pip download --dest wheelhouse --only-binary=:all: . 'setuptools>=64' wheel
+```
+
+사내 PC에서 가상환경을 만들고 활성화한 뒤 로컬 wheel만 사용해 설치한다.
+
+```bash
+python -m pip install --no-index --find-links=wheelhouse -e .
+```
+
+## 2. 로컬 설정과 환경변수
+
+```bash
+cp configs/example.yaml configs/local.yaml
+```
+
+`configs/local.yaml`에서 `dataset.path`를 실제 UTF-8 JSONL 경로로 지정한다. `field_map`의 키는 벤치마크 필드명이고 값은 JSONL의 실제 필드명이다. 아래 예시의 `question_text`, `reference_sql`, `host`, `level`을 사용할 파일에 맞게 바꾼다. 문항 ID 필드가 있으면 `field_map.id`에 지정할 수 있다. 문항 ID가 없으면 줄 번호를 기반으로 생성한다.
+
+```yaml
+dataset:
+  path: data/company_golden.jsonl
+  field_map:
+    question: question_text
+    gold_sql: reference_sql
+    db_host: host
+    difficulty: level
+```
+
+`clickhouse.default`에 포트, 기본 데이터베이스, TLS 사용 여부를 맞춘다. 호스트별 설정이 다르면 골든셋의 `db_host` 값으로 `clickhouse.hosts`의 키를 지정하고 필요한 값만 덮어쓴다. 실행할 시스템의 `llm.model`에는 사내 LiteLLM에 등록된 모델 별칭을 입력한다. 아래 명령은 예제의 MCP 시스템 이름인 `gpt-x+om`을 사용한다.
+
+저장소 루트에 `.env`를 만들고 사내에서 발급받은 값으로 설정한다. YAML의 `${VAR}`가 해당 값을 참조하며, 셸 환경변수가 같은 이름의 `.env` 값보다 우선한다.
+
+| 변수 | 값 |
+| --- | --- |
+| `CH_USER` | 읽기 전용 ClickHouse 사용자 |
+| `CH_PASSWORD` | ClickHouse 비밀번호 |
+| `LITELLM_BASE_URL` | LiteLLM의 OpenAI 호환 API 기본 URL |
+| `LITELLM_API_KEY` | LiteLLM API 키 |
+| `OM_MCP_URL` | OpenMetadata의 Streamable HTTP MCP 엔드포인트 URL |
+| `OM_TOKEN` | OpenMetadata MCP 인증용 Bearer JWT |
+
+## 3. 첫 실행
+
+1. **골든셋 스키마 확인.** 필수 필드, ID 중복, 난이도와 호스트별 문항 수를 확인하고 오류가 난 줄을 수정한다.
+
+   ```bash
+   nlb validate --config configs/local.yaml
+   ```
+
+2. **정답 SQL 검증.** `--exec`로 전체 정답 SQL을 ClickHouse에서 실행한다. 실패한 문항 ID와 오류를 확인하고 SQL, 권한 또는 호스트 설정을 수정한 뒤 다시 실행한다.
+
+   ```bash
+   nlb validate --config configs/local.yaml --exec
+   ```
+
+3. **MCP 도구 확인.** 명령은 풀이 모델에 노출되는 MCP 도구를 출력한다. 필요한 메타데이터 조회 도구가 있고, 숨겨야 할 쿼리 실행 및 쓰기 도구가 목록에 없는지 확인한다. 사내 도구 이름에 맞춰 `mcp.tool_allowlist`와 `mcp.tool_denylist`를 설정한다. `llm_only` 시스템은 이 단계를 건너뛴다.
+
+   ```bash
+   nlb mcp-tools --config configs/local.yaml --system gpt-x+om
+   ```
+
+4. **5문항 시험 실행.** `runs/smoke-om/`의 `predictions.jsonl`, `results.jsonl`, `summary.json`에서 예측과 채점 결과를 확인한다.
+
+   ```bash
+   nlb run --config configs/local.yaml --system gpt-x+om --run-id smoke-om --limit 5
+   ```
+
+5. **전체 실행.** 새 실행 ID를 사용하고 `--limit`을 빼면 골든셋 전체를 평가한다.
+
+   ```bash
+   nlb run --config configs/local.yaml --system gpt-x+om --run-id full-om
+   ```
+
+6. **리포트 생성.** HTML 파일은 브라우저에서 바로 열 수 있다. 비교할 실행이 더 있으면 `--runs` 뒤에 채점이 끝난 실행 디렉터리를 추가한다.
+
+   ```bash
+   nlb report --runs runs/full-om --out reports/dashboard.html
+   nlb export --runs runs/full-om --format xlsx --out reports/raw.xlsx
+   ```
+
+## 4. 모델 비교
+
+비교할 LiteLLM 모델 별칭마다 `systems` 항목을 추가한다. 기존 시스템 항목을 복제하고 `name`과 `llm.model`만 바꿔 프롬프트, 도구, 생성 파라미터가 같도록 한다. 비교 실행 사이에 프롬프트 파일을 수정하지 않는다. 같은 골든셋과 채점 설정으로 각 시스템을 실행하고, 리더보드에서 프롬프트 해시가 같은지 확인한다.
+
+아래는 `gpt-x+om`을 복제해 `model-b+om`을 추가한 경우다. 두 실행에 사용할 ID는 기존 실행과 겹치지 않게 지정한다.
+
+```bash
+nlb run --config configs/local.yaml --system gpt-x+om --run-id compare-a
+nlb run --config configs/local.yaml --system model-b+om --run-id compare-b
+nlb report --runs runs/compare-a runs/compare-b --out reports/comparison.html
+```
+
+## 5. 채점 기준
+
+- **EX(실행 정확도)**는 채점 대상 중 예측 SQL과 정답 SQL의 실행 결과가 일치한 비율이다. 정답 SQL 실행에 실패한 문항은 EX 분모에서 제외하고 `gold_error`로 집계한다.
+- 컬럼 순서와 별칭은 무시한다. 기본값 `scoring.strict_order: auto`에서는 정답 SQL의 최상위 `ORDER BY`가 있을 때 행 순서를 비교하고, 그 외에는 행의 중복 횟수를 포함해 비교한다. `always`와 `never`로 행 순서 비교를 고정할 수 있다.
+- 부동소수점과 소수 값의 비교에는 `scoring.float_tol`을 상대·절대 허용 오차로 적용한다. 기본값은 `1e-6`이다.
+- **Benchmark Index**는 채점 대상이 있는 난이도 `d`의 EX를 가중 평균한 점수다. 공식은 `100 × Σ(w_d × EX_d) / Σ(w_d)`다. 기본 가중치는 `easy=1`, `medium=2`, `hard=3`이며 설정에 없는 난이도는 `1`을 사용한다.
+- 요약과 XLSX는 실행별 `scoring.difficulty_weights`의 키 순서를 따른다. 대시보드는 `--runs`에 지정한 순서대로 설정을 읽고 각 난이도가 처음 등장한 위치를 사용한다. 설정에 없는 난이도는 뒤에 이름순으로 표시한다.
+
+## 6. 보안 및 데이터 보관
+
+- 풀이 모델은 ClickHouse 접속정보나 쿼리 실행 도구를 받지 않는다. 정답 SQL 검증과 채점에서만 읽기 전용 ClickHouse 계정과 실행 시간 제한을 사용한다.
+- `data/`의 실제 골든셋, `runs/`, `reports/`, `.env`, `configs/local*.yaml`은 Git에 커밋하지 않는다. 결과와 트레이스에도 실제 질문, SQL, 도구 응답이 포함될 수 있으므로 사내 PC에 보관한다. 저장소에는 합성 샘플 `data/sample_golden.jsonl`만 둔다.
+
+## 명령 참조
+
+| 명령 | 주요 옵션 | 동작 |
+| --- | --- | --- |
+| `nlb validate` | `--config PATH` `[--exec]` | 골든셋 스키마를 검증한다. `--exec`를 지정하면 정답 SQL도 실행한다. |
+| `nlb mcp-tools` | `--config PATH --system NAME` | 해당 시스템에 노출되는 OpenMetadata 도구를 확인한다. |
+| `nlb generate` | `--config PATH --system NAME` `[--run-id ID]` `[--resume]` `[--limit N]` `[--difficulty LEVEL]` `[--ids ID1,ID2]` | SQL을 생성해 `runs/<id>/predictions.jsonl`에 저장한다. |
+| `nlb evaluate` | `--config PATH --run runs/<id>` | 기존 또는 외부에서 만든 예측 파일을 채점해 `results.jsonl`과 `summary.json`을 작성한다. |
+| `nlb run` | `--config PATH --system NAME` 및 `generate`와 동일한 선택 옵션 | 생성과 채점을 순서대로 실행한다. |
+| `nlb report` | `--runs DIR [DIR ...] --out PATH` | 채점된 실행을 비교하는 단일 HTML 대시보드를 만든다. |
+| `nlb export` | `--runs DIR [DIR ...] --format FORMAT --out PATH` | `xlsx`, `csv`, `jsonl` 중 지정한 형식으로 내보낸다. CSV는 `_results.csv`와 `_summary.csv`를 생성한다. |

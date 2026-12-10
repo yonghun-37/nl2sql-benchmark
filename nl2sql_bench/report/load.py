@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from nl2sql_bench.config import mask_secrets, secret_pattern
+from nl2sql_bench.scoring.metrics import order_difficulties
 
 type Record = dict[str, Any]
 type QuestionKey = tuple[str, str | None, str | None]
@@ -17,6 +18,7 @@ class Run:
     overall: Record
     by_difficulty: dict[str, Record]
     results: dict[str, Record]
+    difficulty_order: tuple[str, ...] = ()
 
     @property
     def run_id(self) -> str:
@@ -72,14 +74,28 @@ def _system_config(summary_meta: Record, run_meta: Record, name: str | None) -> 
     return None
 
 
+def _difficulty_order(summary_meta: Record) -> tuple[str, ...]:
+    order = summary_meta.get("difficulty_order")
+    if isinstance(order, list):
+        return tuple(name for name in order if isinstance(name, str))
+
+    config = summary_meta.get("config")
+    scoring = config.get("scoring") if isinstance(config, dict) else None
+    weights = scoring.get("difficulty_weights") if isinstance(scoring, dict) else None
+    return tuple(weights) if isinstance(weights, dict) else ()
+
+
 def _load_run(directory: Path) -> Run:
     summary_path = directory / "summary.json"
     summary = _parse(summary_path.read_bytes(), str(summary_path))
+    summary_meta = _object(summary.get("meta", {}), f"{summary_path}: meta")
+    difficulty_order = _difficulty_order(summary_meta)
     metrics = _object(summary.get("metrics"), f"{summary_path}: metrics")
     overall = _object(metrics.get("overall"), f"{summary_path}: metrics.overall")
     difficulties = _object(metrics.get("by_difficulty", {}), f"{summary_path}: metrics.by_difficulty")
     by_difficulty = {
-        name: _object(value, f"{summary_path}: metrics.by_difficulty") for name, value in difficulties.items()
+        name: _object(difficulties[name], f"{summary_path}: metrics.by_difficulty")
+        for name in order_difficulties(difficulties, difficulty_order)
     }
 
     meta_path = directory / "run_meta.json"
@@ -107,9 +123,9 @@ def _load_run(directory: Path) -> Run:
             results[item_id] = row
 
     first_row = next(iter(results.values()), {})
-    summary_meta = _object(summary.get("meta", {}), f"{summary_path}: meta")
     meta = _metadata(summary_meta, run_meta, first_row, default_id=directory.resolve().name)
-    return Run(meta, _system_config(summary_meta, run_meta, meta["system"]), overall, by_difficulty, results)
+    return Run(meta, _system_config(summary_meta, run_meta, meta["system"]), overall, by_difficulty, results,
+               difficulty_order)
 
 
 def load_runs(directories: Sequence[str | Path]) -> list[Run]:

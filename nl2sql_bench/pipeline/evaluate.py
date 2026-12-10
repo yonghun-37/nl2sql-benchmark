@@ -279,6 +279,7 @@ def evaluate(config: Config, run: str | Path, executor: Executor) -> _Record:
     summary = {
         "meta": {
             "run_id": run_id, "system": system, "model": model, "config": config.masked_dump(),
+            "difficulty_order": list(weights),
             "dataset_hash": golden_hash, "prompt_hash": prompt_hash, "git_commit": _git_commit(),
             "package_versions": _package_versions(), "started_at": started_at.isoformat(),
             "finished_at": datetime.now(UTC).isoformat(),

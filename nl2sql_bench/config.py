@@ -93,6 +93,10 @@ class ScoringConfig:
         default_factory=lambda: {"easy": 1, "medium": 2, "hard": 3}
     )
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.difficulty_weights, Mapping):
+            raise ConfigError("scoring.difficulty_weights must be a mapping")
+
 
 @dataclass
 class LLMConfig:

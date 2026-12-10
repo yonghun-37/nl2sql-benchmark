@@ -213,7 +213,7 @@
   <script id="report-data" type="application/json">__NLB_REPORT_DATA__</script>
   <script>
     const byId = id => document.getElementById(id);
-    const {runs} = JSON.parse(byId("report-data").textContent);
+    const {runs, difficulties: difficultyOrder} = JSON.parse(byId("report-data").textContent);
     const number = new Intl.NumberFormat("ko-KR", {maximumFractionDigits: 1});
     const date = new Intl.DateTimeFormat("ko-KR", {dateStyle: "medium", timeZone: "UTC"});
     const palette = ["#2454ac", "#078075", "#a7520a", "#8544a2", "#b8375c",
@@ -316,7 +316,8 @@
 
     function renderDifficulty() {
       const chart = byId("difficulty-chart");
-      const difficulties = [...new Set(runs.flatMap(run => Object.keys(run.by_difficulty)))].sort();
+      const available = new Set(runs.flatMap(run => Object.keys(run.by_difficulty)));
+      const difficulties = difficultyOrder.filter(name => available.has(name));
       const description = byId("difficulty-description");
       if (!difficulties.length) {
         chart.setAttribute("viewBox", "0 0 590 50");
@@ -413,10 +414,10 @@
     const outcomeFilter = byId("filter-outcome");
     const comparisonFilter = byId("filter-comparison");
     const systemName = run => run.system ?? run.run_id;
-    const fillOptions = (control, values) => control.append(...[...values].sort().map(value => option(value)));
-    fillOptions(difficultyFilter, difficulties);
-    fillOptions(hostFilter, hosts);
-    fillOptions(systemFilter, new Set(runs.map(systemName)));
+    const fillOptions = (control, values) => control.append(...values.map(value => option(value)));
+    fillOptions(difficultyFilter, difficultyOrder.filter(name => difficulties.has(name)));
+    fillOptions(hostFilter, [...hosts].sort());
+    fillOptions(systemFilter, [...new Set(runs.map(systemName))].sort());
 
     const pageSize = 50;
     let page = 0;

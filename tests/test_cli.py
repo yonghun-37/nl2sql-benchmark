@@ -20,6 +20,7 @@ def test_validate_example_without_service_credentials(
     assert main(["validate", "--config", "configs/example.yaml"]) == 0
     output = capsys.readouterr()
     assert "Valid items: 12" in output.out
+    assert "By difficulty\n  easy: 4\n  medium: 4\n  hard: 4\n" in output.out
     assert "Errors: 0" in output.out
     assert output.err == ""
 
@@ -33,6 +34,16 @@ def test_validate_reports_unresolved_dataset_path(
 
     assert main(["validate", "--config", "config.yaml"]) == 1
     assert "Missing environment variable NLB_TEST_GOLDEN_PATH" in capsys.readouterr().err
+
+
+def test_validate_reports_invalid_difficulty_weights(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    dataset = tmp_path / "golden.jsonl"
+    dataset.touch()
+    config = tmp_path / "config.yaml"
+    config.write_text(f"dataset: {{path: {dataset}}}\nscoring: {{difficulty_weights: null}}\n", encoding="utf-8")
+
+    assert main(["validate", "--config", str(config)]) == 1
+    assert "scoring.difficulty_weights must be a mapping" in capsys.readouterr().err
 
 
 def test_validate_reports_counts_and_errors(

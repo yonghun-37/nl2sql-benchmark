@@ -29,7 +29,7 @@ def test_evaluate_writes_results_and_exact_metrics(
     Path("config.yaml").write_text(
         "dataset: {path: golden.jsonl}\n"
         "clickhouse: {default: {password: synthetic-password}}\n"
-        "scoring: {difficulty_weights: {easy: 2, medium: 1, hard: 4}}\n"
+        "scoring: {difficulty_weights: {medium: 1, hard: 4, easy: 2, unseen: 5}}\n"
         "systems:\n"
         "  - name: baseline\n"
         "    type: llm_only\n"
@@ -106,6 +106,7 @@ def test_evaluate_writes_results_and_exact_metrics(
     meta = summary["meta"]
     assert (meta["run_id"], meta["system"], meta["model"]) == ("recorded-run", "baseline", "test-model")
     assert meta["config"]["clickhouse"]["default"]["password"] == "***"
+    assert meta["difficulty_order"] == ["medium", "hard", "easy", "unseen"]
     assert meta["dataset_hash"] == hashlib.sha256(dataset.read_bytes()).hexdigest()
     assert meta["prompt_hash"] == hashlib.sha256(prompt.read_bytes()).hexdigest()
     assert meta["started_at"] <= meta["finished_at"]
@@ -127,6 +128,7 @@ def test_evaluate_writes_results_and_exact_metrics(
     assert {key: group["ex"] for key, group in metrics["by_difficulty"].items()} == {
         "easy": 0.5, "expert": 0, "hard": 1, "medium": 0,
     }
+    assert list(metrics["by_difficulty"]) == ["medium", "hard", "easy", "expert"]
     assert metrics["by_db_host"]["a"]["ex"] == 1 / 3
     assert metrics["by_db_host"]["b"]["benchmark_index"] == 80
 

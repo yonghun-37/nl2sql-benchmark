@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from nl2sql_bench.report.load import QuestionKey, Record, Run, is_scored, question_key, run_labels
+from nl2sql_bench.scoring.metrics import order_difficulties
 
 _DATA_MARKER = "__NLB_REPORT_DATA__"
 _RESULT_FIELDS = (
@@ -43,7 +44,15 @@ def _run_data(run: Run, label: str, question_indices: dict[QuestionKey, int]) ->
 def build_dashboard(runs: Sequence[Run], out: str | Path) -> Path:
     """Publish a self-contained dashboard with inert, inline run data."""
     indices: dict[QuestionKey, int] = {}
-    payload = {"runs": [_run_data(run, label, indices) for run, label in zip(runs, run_labels(runs), strict=True)]}
+    observed = {name for run in runs for name in run.by_difficulty}
+    observed.update(
+        name for run in runs for row in run.results.values()
+        if isinstance(name := row.get("difficulty"), str) and name
+    )
+    payload = {
+        "runs": [_run_data(run, label, indices) for run, label in zip(runs, run_labels(runs), strict=True)],
+        "difficulties": order_difficulties(observed, (name for run in runs for name in run.difficulty_order)),
+    }
     data = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     # Prevent the HTML parser from leaving or changing state inside the JSON script.
     data = data.replace("</", "<\\/").replace("<!--", "\\u003c!--")

@@ -13,6 +13,7 @@ from nl2sql_bench.pipeline.generate import generate
 from nl2sql_bench.report.dashboard import build_dashboard
 from nl2sql_bench.report.export import export_runs
 from nl2sql_bench.report.load import load_runs
+from nl2sql_bench.scoring.metrics import order_difficulties
 from nl2sql_bench.systems.base import open_system_mcp
 
 
@@ -64,8 +65,9 @@ def _validate(config_path: str, execute: bool) -> int:
 
     print(f"Valid items: {len(items)}")
     print("By difficulty")
-    for difficulty, count in sorted(Counter(item.difficulty for item in items).items()):
-        print(f"  {difficulty}: {count}")
+    counts = Counter(item.difficulty for item in items)
+    for difficulty in order_difficulties(counts, config.scoring.difficulty_weights):
+        print(f"  {difficulty}: {counts[difficulty]}")
     print("By db_host")
     for host, count in sorted(Counter(item.db_host for item in items).items()):
         print(f"  {host}: {count}")
