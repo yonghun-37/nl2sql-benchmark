@@ -248,7 +248,10 @@ def create_app(
         summary, run_meta = read_metadata(path)
         job = manager.jobs.get(run_id)
         record = job_record(path, summary, run_meta)
-        payload = {"summary": summary, "run_meta": run_meta, "job": record}
+        model = (run_meta or {}).get("model") or (summary or {}).get("meta", {}).get("model")
+        if model is None and job is not None and job.generation is not None:
+            model = next((system.llm.model for system in config.systems if system.name == job.system), None)
+        payload = {"summary": summary, "run_meta": run_meta, "job": record, "model": model}
         if sheet:
             configured_order = config.scoring.difficulty_weights
             if summary is not None and record["job_status"] not in ACTIVE:

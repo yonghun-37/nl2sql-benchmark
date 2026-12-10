@@ -5,10 +5,13 @@ const detail = $("detail");
 const narrow = matchMedia("(max-width: 1024px)");
 const active = (status) => status === "queued" || status === "running";
 const canCompare = (run) => run.metrics !== null && run.metrics !== undefined;
-const number = new Intl.NumberFormat("ko-KR");
+const number = new Intl.NumberFormat("ko-KR", {maximumFractionDigits: 0});
 const score = new Intl.NumberFormat("ko-KR", {minimumFractionDigits: 1, maximumFractionDigits: 1});
 const runTime = new Intl.DateTimeFormat("ko-KR", {
   month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+});
+const runStartTime = new Intl.DateTimeFormat("ko-KR", {
+  month: "long", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
 });
 const svgNS = "http://www.w3.org/2000/svg";
 const pageSize = 40;
@@ -29,7 +32,7 @@ const markPaths = {
   correct: "M15 4.5C20.5 4.4 22 9.5 20.4 14.6C19.1 19.4 13.5 21.3 8.9 19.9C4.7 18.7 3 14.6 4.5 10.6C6 6.3 10.7 4.1 15 4.5Z",
   wrong: "M6 19.5L18.8 4.3",
   error: "M8 8l8 8m0-8l-8 8",
-  missing: "M8 8l8 8m0-8l-8 8",
+  missing: "M8 12h8",
   generated: "M12 5a7 7 0 0 0 0 14z",
 };
 
@@ -351,7 +354,7 @@ function glyph(mark, draw = false) {
 function renderLegend(node, marks) {
   for (const mark of marks) {
     const item = element("li");
-    item.append(glyph(mark), mark === "error" && !marks.includes("missing") ? "오류·미제출" : markNames[mark]);
+    item.append(glyph(mark), markNames[mark]);
     node.append(item);
   }
 }
@@ -433,6 +436,8 @@ async function runView(id, signal) {
   let {has_predictions: hasPredictions} = payload.sheet;
   const title = $("run-title");
   const status = $("run-status");
+  const start = $("run-start");
+  const time = start.querySelector("time");
   const sheet = $("run-sheet");
   const countsLine = $("run-counts");
   const action = $("run-action");
@@ -440,8 +445,9 @@ async function runView(id, signal) {
   const message = $("run-error");
   const label = job.system || id;
   title.textContent = label;
-  $("run-id").textContent = label === id ? "" : id;
-  renderLegend($("run-legend"), ["correct", "wrong", "error", "generated", "pending"]);
+  $("run-model").textContent = payload.model ? ` · ${payload.model}` : "";
+  showMessage($("run-id"), label === id ? "" : id);
+  renderLegend($("run-legend"), ["correct", "wrong", "error", "missing", "generated", "pending"]);
 
   const groups = new Map(payload.sheet.difficulty_order.map((name) => [name, []]));
   const entries = new Map();
@@ -493,6 +499,13 @@ async function runView(id, signal) {
     const isActive = active(job.job_status);
     const statusText = cancelling && isActive ? "취소 요청됨" : progressLabel(job, progress);
     if (status.textContent !== statusText) status.textContent = statusText;
+    const timestamp = job.started_at || "";
+    if (time.dateTime !== timestamp) {
+      const date = new Date(timestamp);
+      time.dateTime = timestamp;
+      start.hidden = !Number.isFinite(date.getTime());
+      time.textContent = start.hidden ? "" : runStartTime.format(date);
+    }
     liveRun = {id, text: statusText};
     const railStatus = $("run-list").querySelector(`[data-run="${CSS.escape(id)}"] .run-progress`);
     if (railStatus && railStatus.textContent !== statusText) railStatus.textContent = statusText;
@@ -652,13 +665,12 @@ function renderLeaderboard(leaders) {
     const metrics = run.overall;
     row.insertCell().append(element("span", "score num", indexScore(metrics.benchmark_index)));
     const ex = row.insertCell();
-    ex.className = "ex";
     ex.append(element("span", "num", percentage(metrics.ex)));
     if (metrics.ex_ci_95) ex.append(element("span", "num muted", metrics.ex_ci_95.map(percentage).join("–")));
     row.insertCell().append(element("span", "num", percentage(metrics.valid_sql_rate)));
     const latency = metrics.latency_ms?.p50;
-    row.insertCell().append(element("span", "num", latency == null ? "—" : `${indexScore(latency)} ms`));
-    row.insertCell().append(element("span", "num", indexScore(metrics.total_tokens?.mean)));
+    row.insertCell().append(element("span", "num", Number.isFinite(latency) ? `${count(latency)} ms` : "—"));
+    row.insertCell().append(element("span", "num", count(metrics.total_tokens?.mean)));
     const hash = row.insertCell();
     hash.className = "prompt-hash";
     hash.textContent = run.prompt_hash ? run.prompt_hash.slice(0, 10) : "—";
@@ -944,7 +956,10 @@ function populateDetail(item, mark, reason) {
 
 function openDetail(runID, qid, label, trigger, state, live = false) {
   currentDetail?.controller.abort();
-  const view = {runID, qid, trigger, state, live, controller: new AbortController()};
+  currentDetail?.row.classList.remove("selected-row");
+  const row = trigger.closest(".sheet-band, tr");
+  row.classList.add("selected-row");
+  const view = {runID, qid, trigger, row, state, live, controller: new AbortController()};
   currentDetail = view;
   $("detail-title").textContent = `문항 ${qid}`;
   $("detail-context").textContent = label;
@@ -988,6 +1003,7 @@ function showMissingDetail(item, run, trigger) {
 
 detail.addEventListener("close", () => {
   currentDetail?.controller.abort();
+  currentDetail?.row.classList.remove("selected-row");
   currentDetail?.trigger.focus();
   currentDetail = null;
 });

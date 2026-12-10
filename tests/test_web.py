@@ -218,8 +218,10 @@ def test_queued_sheet_uses_the_run_filter(client: TestClient, solver: Solver) ->
         post(client, "/api/runs", _DATA)
         await_state(client, "run+one", "running")
         post(client, "/api/runs", {**_DATA, "run_id": "filtered", "difficulty": "hard"})
-        sheet = client.get("/api/runs/filtered?sheet=true").json()["sheet"]
-        assert sheet == {
+        payload = client.get("/api/runs/filtered?sheet=true").json()
+        assert payload["model"] == "fixture-alias"
+        assert payload["job"]["started_at"] is None
+        assert payload["sheet"] == {
             "items": [{"id": "q/2", "difficulty": "hard"}],
             "difficulty_order": ["hard"], "has_predictions": False,
         }
@@ -478,6 +480,14 @@ def test_compare_and_downloads_use_existing_run_files(client: TestClient, paths:
     (first / "results.jsonl").unlink()
     (first / "results.jsonl").symlink_to(paths[0])
     assert client.get("/api/runs/first/items/q1").status_code == 400
+
+
+def test_run_detail_uses_the_recorded_model(client: TestClient, paths: tuple[Path, Path]) -> None:
+    write_run(paths[1] / "recorded", [], {"system": "sample", "model": "previous-alias"})
+    write_run(paths[1] / "unknown", [], {"system": "sample"})
+
+    assert client.get("/api/runs/recorded?sheet=true").json()["model"] == "previous-alias"
+    assert client.get("/api/runs/unknown?sheet=true").json()["model"] is None
 
 
 def test_setup_masks_configured_credentials_used_in_labels(client: TestClient, paths: tuple[Path, Path]) -> None:

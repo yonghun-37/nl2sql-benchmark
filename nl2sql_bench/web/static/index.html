@@ -84,11 +84,9 @@
 
   <template id="run-view">
     <header class="page-heading run-heading">
-      <div>
-        <h1 id="run-title"></h1>
-        <p id="run-id" class="muted"></p>
-      </div>
-      <p id="run-status" class="state" role="status"></p>
+      <h1 id="run-title"></h1>
+      <p id="run-meta" class="muted"><span id="run-status" class="state" role="status"></span><span id="run-model"></span><span id="run-start" hidden> · <time></time> 시작</span></p>
+      <p id="run-id" class="muted" hidden></p>
     </header>
     <p id="run-error" class="message error" role="alert" hidden></p>
     <p id="connection" class="message" role="status" hidden></p>

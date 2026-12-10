@@ -225,7 +225,7 @@ API (모두 JSON, POST는 `X-NLB: 1` 헤더 필수 + Host 헤더가 localhost인
 | POST | `/api/runs` | 실행 시작 `{system, run_id?, difficulty?, limit?, ids?, resume?}` → `{run_id, job_status}` |
 | POST | `/api/runs/{id}/cancel` | 취소 |
 | POST | `/api/runs/{id}/evaluate` | 재채점만 다시 실행 |
-| GET | `/api/runs/{id}` | summary + run_meta(마스킹) + job 상태. `?sheet=true`이면 답안지 문항, 난이도 순서, 예측 파일 유무 포함 |
+| GET | `/api/runs/{id}` | summary + run_meta(마스킹) + job 상태 + 모델 별칭. `?sheet=true`이면 답안지 문항, 난이도 순서, 예측 파일 유무 포함 |
 | GET | `/api/runs/{id}/events` | SSE: 진행 이벤트 (접속 시 현재까지의 상태 스냅샷 먼저 전송) |
 | GET | `/api/runs/{id}/items?qid=…` 또는 `/api/runs/{id}/items/{qid}` | 문항 상세: 질문, gold/pred SQL, gold/pred 실행 요약, 판정 사유, trace 요약(툴 호출 순서·인자·결과 앞부분). `live=true`이면 진행 중인 실행의 현재 예측을 조회 |
 | GET | `/api/compare?runs=a,b,c` | 비교용 데이터 (report/load.py 재사용): 리더보드, 난이도별, 오류 유형, 문항×run 매트릭스 |
@@ -239,11 +239,13 @@ API (모두 JSON, POST는 `X-NLB: 1` 헤더 필수 + Host 헤더가 localhost인
 |---|---|---|
 | `--paper` | `#FCFCFD` | 배경 (차가운 흰색, 크림색 금지) |
 | `--rule` | `#EFB7AF` | OMR 괘선·버블 테두리, 표 구분선(약하게) |
-| `--rule-soft` | `#F8E1DD` | 짝수 행 띠, 진행 중 버블 채움 |
+| `--rule-soft` | `#F8E1DD` | 답안지에서 마우스를 올리거나 선택한 행, 채점 대기 버블 채움 |
 | `--ink` | `#1E2230` | 본문, 사인펜 마킹 |
 | `--grader` | `#D3263A` | 채점 빨간 펜: ○/╱ 마크, 오답 강조, 주요 버튼 |
 | `--muted` | `#6B7080` | 보조 텍스트 |
-(성공에 초록을 쓰지 않는다. 정답·오답 모두 빨간 펜으로, 모양(○ vs ╱)으로 구분 + 텍스트 대체 제공. 오류/미제출은 `--muted` 회색 점선 버블.)
+(성공에 초록을 쓰지 않는다. 정답·오답 모두 빨간 펜으로, 모양(○ vs ╱)으로 구분 + 텍스트 대체 제공. 회색 점선 버블에는 오류를 ×, 미제출을 짧은 가로선으로 표시한다.)
+
+실행 답안지와 비교 매트릭스의 행은 `--rule`을 배경색과 반씩 섞은 1px 선으로 구분한다. 선택한 행의 왼쪽에는 2px `--grader` 선을 표시한다.
 
 글꼴: IBM Plex Sans KR (UI 전체, 400/500/600) + IBM Plex Mono (SQL과 숫자 지표만). woff2를 `web/static/fonts/`에 번들 (OFL, 라이선스 파일 포함). 크기 단계: 13 / 15(본문) / 18 / 24 / 36. 지표 숫자는 `font-variant-numeric: tabular-nums`.
 
