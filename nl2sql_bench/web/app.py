@@ -20,15 +20,17 @@ from fastapi.staticfiles import StaticFiles
 from nl2sql_bench.config import ConfigError, load_config, mask_secrets, secret_pattern
 from nl2sql_bench.dataset import dataset_hash, load_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
+from nl2sql_bench.pipeline.evaluate import evaluation_items
 from nl2sql_bench.pipeline.generate import SystemFactory
 from nl2sql_bench.report.export import export_runs
 from nl2sql_bench.report.load import Record
 from nl2sql_bench.scoring.metrics import order_difficulties
 from nl2sql_bench.systems.base import system_prompt_path
-from nl2sql_bench.web.jobs import ACTIVE, ExecutorFactory, GenerationOptions, JobManager
+from nl2sql_bench.types import GoldenItem
+from nl2sql_bench.web.jobs import ACTIVE, ExecutorFactory, GenerationOptions, Job, JobManager
 from nl2sql_bench.web.runs import (
     ITEM_FIELDS, METRIC_FIELDS, compare_runs, legacy_job, prediction_states, read_item, read_metadata,
-    read_report_runs, trace_summary,
+    read_report_runs, result_states, trace_summary,
 )
 from nl2sql_bench.web.storage import InvalidRunPath, artifact, mask_run_data, read_object, run_directories, run_path
 
@@ -91,6 +93,22 @@ def create_app(
         if (job := manager.jobs.get(path.name)) is not None:
             return job.record()
         return read_object(artifact(path, "job.json")) or legacy_job(path, summary, run_meta)
+
+    def scoped_items(run_meta: Record | None, job: Job | None) -> list[GoldenItem]:
+        items, errors = load_dataset(config.dataset.path, config.dataset.field_map)
+        if errors:
+            raise HTTPException(422, f"Golden dataset has {len(errors)} error(s). {errors[0]}")
+        metadata = run_meta or {}
+        if job is not None and (options := job.generation) is not None:
+            filters = {"difficulty": options.difficulty, "limit": options.limit, "ids": options.ids}
+            if not options.resume or "filters" not in metadata:
+                metadata = {"filters": filters}
+            else:
+                resumed = metadata.get("resume_filters", [])
+                if not isinstance(resumed, list):
+                    raise ValueError("run_meta.json: resume_filters must be a list")
+                metadata = {**metadata, "resume_filters": [*resumed, filters]}
+        return evaluation_items(items, metadata)
 
     @app.middleware("http")
     async def guard_post(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
@@ -159,8 +177,11 @@ def create_app(
             except (OSError, ValueError):
                 continue
             overall = (summary or {}).get("metrics", {}).get("overall", {})
+            job = manager.jobs.get(path.name)
+            progress = job.progress[-1] if job and job.progress else None
             entries.append({
                 **record, "metrics": {key: overall.get(key) for key in METRIC_FIELDS} if overall else None,
+                "progress": {key: progress[key] for key in ("phase", "done", "total")} if progress else None,
             })
             sources.extend((summary, run_meta))
         entries.sort(key=lambda row: (row.get("started_at") or row.get("queued_at") or "", row["run_id"]),
@@ -222,10 +243,29 @@ def create_app(
         return reply({"run_id": run_id, "job_status": job.status}, status_code=202)
 
     @app.get("/api/runs/{run_id}")
-    async def detail(run_id: str) -> JSONResponse:
+    async def detail(run_id: str, sheet: bool = False) -> JSONResponse:
         path = directory(run_id)
         summary, run_meta = read_metadata(path)
-        return reply({"summary": summary, "run_meta": run_meta, "job": job_record(path, summary, run_meta)})
+        job = manager.jobs.get(run_id)
+        record = job_record(path, summary, run_meta)
+        payload = {"summary": summary, "run_meta": run_meta, "job": record}
+        if sheet:
+            configured_order = config.scoring.difficulty_weights
+            if summary is not None and record["job_status"] not in ACTIVE:
+                rows = result_states(path)
+                saved_order = summary.get("meta", {}).get("difficulty_order")
+                if isinstance(saved_order, list):
+                    configured_order = saved_order
+            else:
+                rows = [{"id": item.id, "difficulty": item.difficulty} for item in scoped_items(run_meta, job)]
+            payload["sheet"] = {
+                "items": rows,
+                "difficulty_order": order_difficulties(
+                    (row["difficulty"] for row in rows if isinstance(row["difficulty"], str)), configured_order,
+                ),
+                "has_predictions": artifact(path, "predictions.jsonl").is_file(),
+            }
+        return reply(payload)
 
     @app.get("/api/runs/{run_id}/events")
     async def events(run_id: str) -> StreamingResponse:
@@ -269,18 +309,25 @@ def create_app(
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     @app.get("/api/runs/{run_id}/items/{qid:path}")
-    def item(run_id: str, qid: str) -> JSONResponse:
+    @app.get("/api/runs/{run_id}/items")
+    def item(run_id: str, qid: str, live: bool = False) -> JSONResponse:
         path = directory(run_id)
-        row = read_item(path, "results.jsonl", qid)
+        summary, run_meta = read_metadata(path)
+        job = manager.jobs.get(run_id)
+        in_progress = live and job is not None and job.status in ACTIVE
+        row = None if in_progress else read_item(path, "results.jsonl", qid)
         if row is None:
             row = read_item(path, "predictions.jsonl", qid)
-            if row is None:
+            if row is None and summary is not None and not in_progress:
                 raise HTTPException(404, "Question result not found")
-            items, _ = load_dataset(config.dataset.path, config.dataset.field_map)
+            items = (load_dataset(config.dataset.path, config.dataset.field_map)[0] if row is not None
+                     else scoped_items(run_meta, job))
             if (gold := next((item for item in items if item.id == qid), None)) is not None:
+                row = row or {"id": qid}
                 row.update(question=gold.question, difficulty=gold.difficulty, db_host=gold.db_host,
                            gold_sql=gold.gold_sql)
-        summary, run_meta = read_metadata(path)
+            if row is None:
+                raise HTTPException(404, "Question result not found")
         payload = {key: row[key] for key in ITEM_FIELDS if key in row}
         trace = trace_summary(path, row.get("trace_path"),
                               redact=secret_pattern([config_values, summary, run_meta, row]))

@@ -1,11 +1,12 @@
 import asyncio
 import hashlib
 import json
+import re
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from time import monotonic, sleep
 from typing import Any
 from zipfile import ZipFile
@@ -127,7 +128,7 @@ def events(client: TestClient, run_id: str) -> list[tuple[str, dict[str, Any]]]:
                 for kind, data in [block.splitlines()]]
 
 
-def test_serves_setup_and_placeholder(client: TestClient, solver: Solver) -> None:
+def test_serves_setup(client: TestClient, solver: Solver) -> None:
     response = client.get("/api/setup")
     assert response.status_code == 200
     assert _SECRET not in response.text
@@ -137,7 +138,25 @@ def test_serves_setup_and_placeholder(client: TestClient, solver: Solver) -> Non
         "dataset": {"total": 2, "difficulty_order": ["easy", "hard"],
                     "by_difficulty": {"easy": 1, "hard": 1}, "by_db_host": {"fixture.test": 2}},
     }
-    assert client.get("/").headers["content-type"].startswith("text/html")
+
+
+def test_serves_frontend_assets_locally(client: TestClient) -> None:
+    index = client.get("/")
+    assert index.status_code == 200
+    assert index.headers["content-type"].startswith("text/html")
+    styles = client.get("/static/app.css")
+    script = client.get("/static/app.js")
+    assert styles.status_code == 200
+    assert script.status_code == 200
+    for asset in (index, styles, script):
+        source = asset.text.replace("http://www.w3.org/2000/svg", "")
+        assert not re.search(r"https?://|(?<=['\"])//[\w.-]+", source, re.IGNORECASE)
+    fonts = re.findall(r"url\(['\"]?(fonts/[^'\")]+\.woff2)", styles.text)
+    assert len(set(fonts)) >= 5
+    for font in set(fonts):
+        response = client.get(f"/static/{font}")
+        assert response.status_code == 200
+        assert response.content.startswith(b"wOF2")
 
 
 def test_run_streams_progress_and_writes_results(
@@ -191,6 +210,56 @@ def test_queue_runs_in_order(client: TestClient, solver: Solver) -> None:
     second = await_state(client, "wait-a", "done")["job"]
     third = await_state(client, "wait-b", "done")["job"]
     assert first["finished_at"] <= second["started_at"] < third["started_at"]
+
+
+def test_queued_sheet_uses_the_run_filter(client: TestClient, solver: Solver) -> None:
+    solver.hold.set()
+    try:
+        post(client, "/api/runs", _DATA)
+        await_state(client, "run+one", "running")
+        post(client, "/api/runs", {**_DATA, "run_id": "filtered", "difficulty": "hard"})
+        sheet = client.get("/api/runs/filtered?sheet=true").json()["sheet"]
+        assert sheet == {
+            "items": [{"id": "q/2", "difficulty": "hard"}],
+            "difficulty_order": ["hard"], "has_predictions": False,
+        }
+        pending = client.get("/api/runs/filtered/items/q%2F2")
+        assert pending.status_code == 200
+        assert pending.json()["gold_sql"] == "SELECT 1"
+        assert "pred_sql" not in pending.json()
+    finally:
+        solver.hold.clear()
+    await_state(client, "filtered", "done")
+    sheet = client.get("/api/runs/filtered?sheet=true").json()["sheet"]
+    assert sheet["has_predictions"] is True
+    assert sheet["items"] == [{
+        "id": "q/2", "difficulty": "hard", "status": "ok", "ex": True, "mismatch_reason": None,
+    }]
+
+
+def test_comparison_detail_keeps_saved_results_during_reevaluation(
+    client: TestClient, solver: Solver, paths: tuple[Path, Path],
+) -> None:
+    row = {
+        "id": "q1", "question": "first", "difficulty": "easy", "db_host": "fixture.test",
+        "gold_sql": "SELECT 1", "pred_sql": "SELECT 1", "ex": True, "valid_sql": True, "em_norm": True,
+        "gold_exec": {"ok": True, "rows": 1}, "pred_exec": {"ok": True, "rows": 1}, "mismatch_reason": None,
+    }
+    run = write_run(paths[1] / "saved", [row], {"system": "sample"})
+    (run / "predictions.jsonl").write_text(json.dumps({"id": "q1", "pred_sql": "SELECT 2", "status": "ok"}) + "\n")
+    solver.hold.set()
+    try:
+        post(client, "/api/runs", _DATA)
+        await_state(client, "run+one", "running")
+        post(client, "/api/runs/saved/evaluate")
+        comparison = client.get("/api/runs/saved/items/q1").json()
+        assert comparison["pred_sql"] == "SELECT 1"
+        assert comparison["pred_exec"]["rows"] == 1
+        live = client.get("/api/runs/saved/items/q1?live=true").json()
+        assert live["pred_sql"] == "SELECT 2"
+        assert "pred_exec" not in live
+    finally:
+        solver.hold.clear()
 
 
 def test_cancel_generation_keeps_predictions_for_resume(
@@ -253,6 +322,53 @@ def test_cancel_evaluation_finishes_current_item_and_can_reevaluate(
         assert solver.questions == ["first", "second"]
 
 
+def test_cancel_evaluation_drains_only_in_flight_scores(paths: tuple[Path, Path]) -> None:
+    from nl2sql_bench.web.app import create_app
+
+    config, runs = paths
+    config.write_text(config.read_text().replace("concurrency: 1", "concurrency: 2"))
+    (config.parent / "golden.jsonl").write_text("".join(json.dumps({
+        "id": f"q{i}", "question": f"question {i}", "gold_sql": f"SELECT {i}", "db_host": "fixture.test",
+        "difficulty": "easy",
+    }) + "\n" for i in range(1, 5)))
+    run = runs / "parallel"
+    run.mkdir()
+    (run / "predictions.jsonl").write_text("".join(json.dumps({
+        "id": f"q{i}", "pred_sql": f"SELECT {i}",
+    }) + "\n" for i in range(1, 5)))
+
+    two_scores_started, release = Event(), Event()
+    lock = Lock()
+    queries: set[str] = set()
+
+    class BlockingExecutor:
+        def execute(self, host: str, sql: str) -> ExecResult:
+            with lock:
+                queries.add(sql)
+                if len(queries) >= 2:
+                    two_scores_started.set()
+            assert release.wait(10)
+            return ExecResult(True, ("value",), [(1,)])
+
+    def factory(config: ClickHouseConfig) -> BlockingExecutor:
+        return BlockingExecutor()
+
+    with TestClient(create_app(*paths, executor_factory=factory), base_url="http://localhost") as client:
+        post(client, "/api/runs/parallel/evaluate")
+        try:
+            assert two_scores_started.wait(5)
+            post(client, "/api/runs/parallel/cancel")
+            await_state(client, "parallel", "running")
+        finally:
+            release.set()
+        assert await_state(client, "parallel", "cancelled")["summary"] is None
+        progress = events(client, "parallel")[0][1]["progress"]
+        assert queries == {"SELECT 1", "SELECT 2"}
+        assert {update["id"] for update in progress} == {"q1", "q2"}
+        assert [(update["done"], update["total"]) for update in progress] == [(1, 4), (2, 4)]
+        assert not (run / "results.jsonl").exists()
+
+
 def test_restart_marks_stale_jobs_interrupted(paths: tuple[Path, Path]) -> None:
     from nl2sql_bench.web.app import create_app
 
@@ -293,6 +409,20 @@ def test_paths_reject_traversal_and_outside_symlinks(client: TestClient, paths: 
     for url in ("/api/compare", "/api/export"):
         assert client.get(url, params={"runs": "linked", "format": "xlsx"}).status_code == 400
     assert list(outside.iterdir()) == []
+
+
+def test_item_query_supports_question_ids_that_normalize_as_path_segments(
+    client: TestClient, paths: tuple[Path, Path],
+) -> None:
+    rows = [{
+        "id": qid, "question": f"question {qid}", "difficulty": "easy", "db_host": "fixture.test",
+        "ex": True, "valid_sql": True, "em_norm": True, "mismatch_reason": None,
+    } for qid in (".", "..")]
+    write_run(paths[1] / "dot-items", rows, {"system": "sample"})
+    for qid in (".", ".."):
+        response = client.get("/api/runs/dot-items/items", params={"qid": qid})
+        assert response.status_code == 200
+        assert response.json()["question"] == f"question {qid}"
 
 
 def test_failed_job_and_invalid_requests_do_not_expose_secrets(paths: tuple[Path, Path]) -> None:

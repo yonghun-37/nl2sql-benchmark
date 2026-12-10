@@ -67,6 +67,15 @@ def prediction_states(directory: Path) -> list[Record]:
     ]
 
 
+def result_states(directory: Path) -> list[Record]:
+    fields = ("id", "difficulty", "status", "ex", "mismatch_reason")
+    return [
+        {key: row.get(key) for key in fields}
+        for row in _rows(directory, "results.jsonl")
+        if isinstance(row.get("id"), str)
+    ]
+
+
 def trace_summary(directory: Path, trace_path: object, *, redact: re.Pattern[str] | None) -> Record | None:
     if not isinstance(trace_path, str) or not trace_path.startswith("traces/"):
         return None

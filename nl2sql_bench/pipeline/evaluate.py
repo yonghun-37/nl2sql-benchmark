@@ -2,7 +2,7 @@ import json
 import subprocess
 from collections import Counter
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from math import isfinite
@@ -32,7 +32,7 @@ class EvaluationError(ValueError):
 
 
 class EvaluationCancelled(Exception):
-    """The current item finished and evaluation stopped without publishing partial results."""
+    """In-flight items finished and evaluation stopped without publishing partial results."""
 
 
 def _reject_constant(value: str) -> NoReturn:
@@ -186,7 +186,8 @@ def _read_run_meta(run_dir: Path) -> _Record:
     return metadata
 
 
-def _generated_items(items: list[GoldenItem], run_meta: _Record) -> list[GoldenItem]:
+def evaluation_items(items: list[GoldenItem], run_meta: _Record) -> list[GoldenItem]:
+    """Select the original generation scope and any scopes added on resume."""
     if "filters" not in run_meta:
         return items
     resumed = run_meta.get("resume_filters", [])
@@ -267,7 +268,7 @@ def evaluate(
         raise EvaluationError("Golden dataset differs from the dataset recorded at generation")
     if run_meta.get("dataset_field_map") not in (None, config.dataset.field_map):
         raise EvaluationError("Dataset field mapping differs from the mapping recorded at generation")
-    items = _generated_items(items, run_meta)
+    items = evaluation_items(items, run_meta)
 
     remaining = Counter((item.db_host, item.gold_sql) for item in items)
     cache: dict[tuple[str, str], Future[ExecResult]] = {}
@@ -299,27 +300,30 @@ def evaluate(
                 status = "timeout"
             on_progress({
                 "phase": "evaluate", "id": row["id"], "status": status,
-                "ex": row["ex"], "done": done, "total": len(items),
+                "ex": row["ex"], "mismatch_reason": reason, "done": done, "total": len(items),
             })
 
-    if should_cancel is not None:
-        # Cancellable callers process one item at a time. CLI callers keep parallel scoring.
-        results = []
-        for item in items:
-            if should_cancel():
-                raise EvaluationCancelled
-            results.append(score_item(item))
-            report(results[-1], len(results))
-        if should_cancel():
-            raise EvaluationCancelled
-    else:
-        with ThreadPoolExecutor(max_workers=int(config.concurrency)) as pool:
-            scored: dict[str, _Record] = {}
-            for done, future in enumerate(as_completed([pool.submit(score_item, item) for item in items]), 1):
+    workers = int(config.concurrency)
+    remaining_items = iter(items)
+    pending: set[Future[_Record]] = set()
+    scored: dict[str, _Record] = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while True:
+            while len(pending) < workers and not (should_cancel and should_cancel()):
+                item = next(remaining_items, None)
+                if item is None:
+                    break
+                pending.add(pool.submit(score_item, item))
+            if not pending:
+                break
+            completed, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in completed:
                 row = future.result()
                 scored[row["id"]] = row
-                report(row, done)
-        results = [scored[item.id] for item in items]
+                report(row, len(scored))
+    if should_cancel is not None and should_cancel():
+        raise EvaluationCancelled
+    results = [scored[item.id] for item in items]
 
     summary = {
         "meta": {

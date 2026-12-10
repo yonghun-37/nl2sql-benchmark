@@ -108,6 +108,10 @@ nlb run --config configs/local.yaml --system model-b+om --run-id compare-b
 nlb report --runs runs/compare-a runs/compare-b --out reports/comparison.html
 ```
 
+### 웹에서 평가 및 비교
+
+`nlb serve --config configs/local.yaml`을 실행하고 브라우저에서 `127.0.0.1:8765`를 연다. **새 평가**에서 시스템과 문항 범위를 지정하면 답안지에 진행 상태가 표시된다. 실행 기록에서 채점이 끝난 실행을 선택해 리더보드와 문항별 판정을 비교할 수 있다. 비교 화면에서 XLSX 통합 문서나 CSV 결과와 요약을 담은 ZIP을 내려받을 수 있다.
+
 ## 5. 채점 기준
 
 - **EX(실행 정확도)**는 채점 대상 중 예측 SQL과 정답 SQL의 실행 결과가 일치한 비율이다. 정답 SQL 실행에 실패한 문항은 EX 분모에서 제외하고 `gold_error`로 집계한다.
@@ -132,4 +136,4 @@ nlb report --runs runs/compare-a runs/compare-b --out reports/comparison.html
 | `nlb run` | `--config PATH --system NAME` 및 `generate`와 동일한 선택 옵션 | 생성과 채점을 순서대로 실행한다. |
 | `nlb report` | `--runs DIR [DIR ...] --out PATH` | 채점된 실행을 비교하는 단일 HTML 대시보드를 만든다. |
 | `nlb export` | `--runs DIR [DIR ...] --format FORMAT --out PATH` | `xlsx`, `csv`, `jsonl` 중 지정한 형식으로 내보낸다. CSV는 `_results.csv`와 `_summary.csv`를 생성한다. |
-| `nlb serve` | `--config PATH` `[--runs-dir DIR]` `[--port PORT]` | `127.0.0.1:8765`에서 평가 API와 임시 페이지를 제공한다. |
+| `nlb serve` | `--config PATH` `[--runs-dir DIR]` `[--port PORT]` | `127.0.0.1:8765`에서 평가 실행, 실시간 답안지, 결과 비교 및 내보내기를 제공한다. |

@@ -214,20 +214,20 @@ runs/  reports/  tests/
 - `nl2sql_bench/web/app.py` (`create_app(config_path, runs_dir)`), `web/jobs.py` (작업 실행기), `web/static/` (프런트).
 - 작업 실행기: 한 번에 1개 작업만 실행하고 나머지는 대기열. 작업 = generate → evaluate (`nlb run`과 동일 경로 재사용). evaluate는 스레드로 실행.
 - 진행 이벤트: `generate`/`evaluate`에 선택적 `on_progress` 콜백 추가 (문항 1개 끝날 때마다 `{phase, id, status, ex?, done, total}`). 웹은 이를 SSE로 흘린다.
-- 취소: 생성 단계는 asyncio 취소 → 이미 기록된 predictions는 남고 `--resume`으로 이어갈 수 있음. 평가 단계 취소는 현재 문항까지 끝난 후 중단.
+- 취소: 생성 단계는 asyncio 취소 → 이미 기록된 predictions는 남고 `--resume`으로 이어갈 수 있음. 평가 단계는 `concurrency`까지 문항을 병렬 채점하며, 취소 요청 시 새 문항 제출을 중단하고 진행 중인 문항의 채점을 마친다.
 - 서버 재시작 시 실행 중이던 작업은 `interrupted`로 표시 (run 디렉터리에 `job.json` 상태 기록).
 
 API (모두 JSON, POST는 `X-NLB: 1` 헤더 필수 + Host 헤더가 localhost인지 확인):
 | Method | Path | 내용 |
 |---|---|---|
 | GET | `/api/setup` | 시스템 목록(이름, 타입, 모델 alias, 프롬프트 해시 — 비밀값 제외), 골든셋 요약(문항 수, 난이도 순서·개수, 호스트별 개수) |
-| GET | `/api/runs` | run 목록: run_id, system, 상태(queued/running/done/failed/cancelled/interrupted), 시작 시각, 핵심 지표 |
+| GET | `/api/runs` | run 목록: run_id, system, 상태(queued/running/done/failed/cancelled/interrupted), 시작 시각, 핵심 지표, 마지막 진행 현황 |
 | POST | `/api/runs` | 실행 시작 `{system, run_id?, difficulty?, limit?, ids?, resume?}` → `{run_id, job_status}` |
 | POST | `/api/runs/{id}/cancel` | 취소 |
 | POST | `/api/runs/{id}/evaluate` | 재채점만 다시 실행 |
-| GET | `/api/runs/{id}` | summary + run_meta(마스킹) + job 상태 |
+| GET | `/api/runs/{id}` | summary + run_meta(마스킹) + job 상태. `?sheet=true`이면 답안지 문항, 난이도 순서, 예측 파일 유무 포함 |
 | GET | `/api/runs/{id}/events` | SSE: 진행 이벤트 (접속 시 현재까지의 상태 스냅샷 먼저 전송) |
-| GET | `/api/runs/{id}/items/{qid}` | 문항 상세: 질문, gold/pred SQL, gold/pred 실행 요약, 판정 사유, trace 요약(툴 호출 순서·인자·결과 앞부분) |
+| GET | `/api/runs/{id}/items?qid=…` 또는 `/api/runs/{id}/items/{qid}` | 문항 상세: 질문, gold/pred SQL, gold/pred 실행 요약, 판정 사유, trace 요약(툴 호출 순서·인자·결과 앞부분). `live=true`이면 진행 중인 실행의 현재 예측을 조회 |
 | GET | `/api/compare?runs=a,b,c` | 비교용 데이터 (report/load.py 재사용): 리더보드, 난이도별, 오류 유형, 문항×run 매트릭스 |
 | GET | `/api/export?runs=...&format=xlsx\|csv` | 파일 다운로드 (report/export.py 재사용) |
 

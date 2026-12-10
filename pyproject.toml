@@ -24,7 +24,7 @@ include = ["nl2sql_bench*"]
 
 [tool.setuptools.package-data]
 "nl2sql_bench.report" = ["template.html"]
-"nl2sql_bench.web" = ["static/index.html"]
+"nl2sql_bench.web" = ["static/*.html", "static/*.css", "static/*.js", "static/fonts/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

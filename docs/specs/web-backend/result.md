@@ -1,6 +1,6 @@
 # 웹 백엔드 구현 결과
 
-[티켓 08](../../../tasks/08-web-backend.md)의 로컬 평가 API를 구현했다. `nlb serve --config configs/local.yaml`을 실행하면 기본 주소 `http://127.0.0.1:8765`가 출력된다. 임시 페이지와 OpenAPI 문서(`/docs`)가 제공된다. 평가 화면은 [티켓 09](../../../tasks/09-web-frontend.md) 범위다.
+[티켓 08](../../../tasks/08-web-backend.md)의 로컬 평가 API 구현 기록이다. 이후 정식 평가 화면과 병렬 채점이 추가됐다. [티켓 09 화면 및 검증 기록](../web-ui/result.md)을 참고한다.
 
 ## 동작
 

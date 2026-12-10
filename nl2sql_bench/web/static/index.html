@@ -3,12 +3,170 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#FCFCFD">
   <title>NL2SQL 채점</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script type="module" src="/static/app.js"></script>
 </head>
 <body>
-  <main>
-    <h1>NL2SQL 채점</h1>
-    <p>로컬 벤치마크 API가 실행 중입니다.</p>
-  </main>
+  <a class="skip-link" href="#main">본문으로 건너뛰기</a>
+  <div class="layout">
+    <aside class="rail">
+      <a class="brand" href="#/new">NL2SQL 채점</a>
+      <details id="history" open>
+        <summary>실행 기록</summary>
+        <div class="history-content">
+          <h2>실행 기록</h2>
+          <p id="history-message" class="muted" role="status"></p>
+          <ul id="run-list" class="run-list" aria-label="실행 기록"></ul>
+          <button id="compare-selected" class="button" type="button" disabled>선택한 실행 비교</button>
+        </div>
+      </details>
+    </aside>
+    <div class="workspace">
+      <nav class="tabs" aria-label="작업 메뉴">
+        <a href="#/new" id="new-tab">새 평가</a>
+        <a href="#/compare" id="compare-tab">결과 비교</a>
+      </nav>
+      <main id="main" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <template id="new-view">
+    <header class="page-heading">
+      <h1>새 평가</h1>
+      <p id="setup-summary" class="muted"></p>
+    </header>
+    <form id="run-form" novalidate>
+      <p id="form-error" class="message error" role="alert" hidden></p>
+      <fieldset id="run-fields" disabled>
+        <div class="form-grid">
+          <div class="field">
+            <label for="system">시스템</label>
+            <select id="system" name="system" aria-describedby="system-info system-error" required></select>
+            <p id="system-info" class="hint"></p>
+            <p id="system-error" class="error" hidden></p>
+          </div>
+          <div class="field">
+            <label for="difficulty">난이도</label>
+            <select id="difficulty" name="difficulty"></select>
+          </div>
+          <div class="field">
+            <label for="limit">문항 수</label>
+            <input id="limit" name="limit" type="number" min="0" step="1" placeholder="제한 없음" aria-describedby="limit-error">
+            <p id="limit-error" class="error" hidden></p>
+          </div>
+          <div class="field id-field">
+            <label for="ids">문항 ID</label>
+            <input id="ids" name="ids" type="text" placeholder="q0001, q0007" spellcheck="false">
+            <p class="hint">여러 문항 ID는 쉼표로 구분하세요.</p>
+          </div>
+          <div class="field resume-field">
+            <label class="check-label"><input id="resume" type="checkbox"> 이어서 실행</label>
+            <div id="resume-choice" hidden>
+              <label for="resume-run">이어서 실행할 기록</label>
+              <select id="resume-run" aria-describedby="resume-run-error"></select>
+              <p id="resume-run-error" class="error" hidden></p>
+            </div>
+          </div>
+        </div>
+        <div class="form-actions"><button class="button primary" type="submit">평가 시작</button></div>
+      </fieldset>
+    </form>
+    <section class="section dataset-section" aria-labelledby="dataset-heading" hidden>
+      <h2 id="dataset-heading">골든셋 구성</h2>
+      <div class="dataset-columns">
+        <section><h3>난이도</h3><dl id="dataset-difficulties" class="count-list"></dl></section>
+        <section><h3>DB 호스트</h3><dl id="dataset-hosts" class="count-list"></dl></section>
+      </div>
+    </section>
+  </template>
+
+  <template id="run-view">
+    <header class="page-heading run-heading">
+      <div>
+        <h1 id="run-title"></h1>
+        <p id="run-id" class="muted"></p>
+      </div>
+      <p id="run-status" class="state" role="status"></p>
+    </header>
+    <p id="run-error" class="message error" role="alert" hidden></p>
+    <p id="connection" class="message" role="status" hidden></p>
+    <section class="section" aria-labelledby="sheet-heading">
+      <div class="section-heading">
+        <h2 id="sheet-heading">답안지</h2>
+        <ul id="run-legend" class="legend" aria-label="채점 기호"></ul>
+      </div>
+      <div id="run-sheet" class="run-sheet" role="group" aria-labelledby="sheet-heading"></div>
+      <div class="sheet-footer">
+        <p id="run-counts" class="counts"></p>
+        <button id="run-action" class="button" type="button" hidden></button>
+      </div>
+    </section>
+  </template>
+
+  <template id="compare-view">
+    <header class="page-heading compare-heading">
+      <div>
+        <h1>결과 비교</h1>
+        <p class="muted" id="compare-count"></p>
+      </div>
+      <div class="actions">
+        <button class="button" id="export-xlsx" type="button">XLSX 내보내기</button>
+        <button class="button" id="export-csv" type="button">CSV 내보내기</button>
+      </div>
+    </header>
+    <p id="export-error" class="message error" role="alert" hidden></p>
+    <section class="section" aria-labelledby="leaderboard-heading">
+      <h2 id="leaderboard-heading">리더보드</h2>
+      <div id="leaderboard" class="table-scroll"></div>
+    </section>
+    <section class="section" aria-labelledby="chart-heading">
+      <h2 id="chart-heading">난이도별 정확도</h2>
+      <div id="difficulty-chart"></div>
+    </section>
+    <section class="section" aria-labelledby="matrix-heading">
+      <div class="section-heading">
+        <h2 id="matrix-heading">답안지</h2>
+        <ul id="matrix-legend" class="legend" aria-label="채점 기호"></ul>
+      </div>
+      <div class="matrix-filters">
+        <div class="field"><label for="matrix-difficulty">난이도</label><select id="matrix-difficulty"></select></div>
+        <div class="field"><label for="matrix-host">DB 호스트</label><select id="matrix-host"></select></div>
+        <div class="field">
+          <label for="matrix-judgment">판정</label>
+          <select id="matrix-judgment">
+            <option value="">전체</option>
+            <option value="wrong">모두 오답</option>
+            <option value="one">한 실행만 정답</option>
+          </select>
+        </div>
+        <div class="field" id="matrix-run-field" hidden>
+          <label for="matrix-run">정답을 맞힌 실행</label><select id="matrix-run"></select>
+        </div>
+      </div>
+      <div id="matrix" class="table-scroll"></div>
+      <div class="pagination">
+        <p id="page-position" class="muted" role="status"></p>
+        <button id="previous-page" class="button" type="button">이전</button>
+        <button id="next-page" class="button" type="button">다음</button>
+      </div>
+    </section>
+    <section class="section" aria-labelledby="mismatch-heading">
+      <h2 id="mismatch-heading">오류 유형</h2>
+      <div id="mismatches" class="table-scroll"></div>
+    </section>
+  </template>
+
+  <dialog id="detail" aria-labelledby="detail-title">
+    <header class="detail-header">
+      <div>
+        <h2 id="detail-title">문항 상세</h2>
+        <p id="detail-context" class="muted"></p>
+      </div>
+      <form method="dialog"><button class="button" type="submit" autofocus>닫기</button></form>
+    </header>
+    <div id="detail-body" class="detail-body"></div>
+  </dialog>
 </body>
 </html>
