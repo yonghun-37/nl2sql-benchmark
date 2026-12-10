@@ -274,3 +274,62 @@ API (모두 JSON, POST는 `X-NLB: 1` 헤더 필수 + Host 헤더가 localhost인
 문구 원칙: 버튼은 동작 그대로 ("평가 시작", "취소", "다시 채점", "XLSX 내보내기"). 오류는 무엇이 잘못됐고 어떻게 고치는지 (예: "LITELLM_API_KEY가 비어 있습니다. .env에 값을 넣고 서버를 다시 시작하세요."). 빈 상태는 다음 행동을 안내 ("아직 실행 기록이 없습니다. 왼쪽 위에서 첫 평가를 시작하세요.").
 
 품질 기준: 키보드로 모든 조작 가능, 포커스 링 보임(`--grader` 2px), 버블에 `aria-label`("q0007 오답, 값 불일치"), 대비 WCAG AA, 1024px 이하에서 왼쪽 목록은 상단 드롭다운으로 접힘. 2000문항 × 10 run 매트릭스도 끊김 없이 (가상 스크롤 또는 페이지).
+
+## 13. 웹 설정: 모델·MCP 선택 (Open WebUI 방식)
+
+### 13.1 개념
+- 웹에서는 YAML의 `systems` 대신 **평가 시점에 조합**한다: 모델(OpenAI 호환 연결 + 모델 ID + 파라미터) × 허가한 MCP 서버·도구 × 프롬프트 × 문항 세트. 이 조합을 "실행 사양(run spec)"이라 부르고 run_meta.json에 스냅샷으로 남긴다.
+- YAML `systems`는 CLI용으로 유지한다. CLI도 `nlb run --model <conn>/<model> --mcp <server>[,<server>] --preset <name>`로 같은 사양을 쓸 수 있게 한다.
+- MCP를 하나도 고르지 않으면 `llm_only` (베이스라인), 하나 이상이면 `llm_mcp`.
+
+### 13.2 설정 저장소 `.nlb/settings.json`
+- 위치: `--settings` 옵션, 기본 `<프로젝트>/.nlb/settings.json`. 디렉터리 700, 파일 600으로 생성. `.gitignore`에 `.nlb/`.
+- 원자적 쓰기(임시 파일 → rename). 스키마 `version: 1`.
+```json
+{"version": 1,
+ "connections": [{"id": "litellm", "name": "사내 LiteLLM", "base_url": "http://...:4000/v1",
+                  "api_key": "sk-... 또는 ${LITELLM_API_KEY}", "enabled": true,
+                  "model_ids": [], "prefix_id": "", "headers": {}}],
+ "mcp_servers": [{"id": "openmetadata", "name": "OpenMetadata", "url": "http://.../mcp",
+                  "auth": "bearer", "token": "... 또는 ${OM_TOKEN}", "enabled": true,
+                  "default_tools": ["search_metadata", "get_entity_details"]}],
+ "defaults": {"temperature": 0, "max_tokens": null, "prompt_llm_only": "prompts/llm_only.md",
+              "prompt_llm_mcp": "prompts/llm_mcp.md", "max_steps": 15, "item_timeout_s": 300}}
+```
+- 비밀값(`api_key`, `token`)은 API 응답에서 절대 원문을 보내지 않는다: `{"set": true, "env": "LITELLM_API_KEY"|null}` 형태. 수정 시 빈 값 = 기존 값 유지, `${VAR}` = 환경변수 참조.
+- 첫 실행 시 settings.json이 없으면 YAML config의 기존 `systems`에서 연결·MCP를 가져와 초기화(가져오기 1회).
+
+### 13.3 연결 관리 (설정 화면)
+OpenAI 호환 연결:
+- 목록 + 추가/수정/삭제/켜기·끄기. 필드: 이름, Base URL, API Key, 모델 ID 필터(비우면 전체), Prefix ID(선택), 추가 헤더(선택).
+- **연결 확인**: `GET {base_url}/models` (timeout 10s) → 성공 시 모델 수와 목록, 실패 시 원인(HTTP 401 → "API Key를 확인하세요", 연결 거부/timeout → "URL에 접근할 수 없습니다") 표시. 결과는 메모리 캐시(5분) + "새로고침".
+- 모델 표시 이름: `prefix_id`가 있으면 `prefix/model`.
+
+MCP 서버 (Streamable HTTP):
+- 필드: 이름, URL, 인증(없음 / Bearer), 토큰, 켜기·끄기.
+- **연결 확인**: 세션 열고 `list_tools` → 도구 목록 표시. 각 도구: 이름, 설명, 상태(허가 가능 / **차단됨**: 기본 차단 규칙(§5.2) 또는 실행·변경 계열). 체크박스로 `default_tools` 지정. 차단된 도구는 체크 불가 + 사유 표시. 하드 차단은 설정으로 해제할 수 없다.
+
+### 13.4 새 평가 흐름
+한 화면, 위에서 아래로 4단계(순서가 있는 과정이므로 번호 사용):
+1. **모델**: 켜진 연결들의 모델을 연결별 그룹으로 검색 가능한 선택창. 파라미터: temperature, max_tokens, (고급) seed, max_steps, 문항별 timeout. 프롬프트 템플릿 선택(`prompts/*.md`) + 미리보기.
+2. **MCP 허가**: 켜진 MCP 서버 체크박스. 서버를 펼치면 도구 체크박스(기본값 = `default_tools`, 차단 도구는 비활성). "MCP 없이 (LLM 단독)" 상태를 명확히 표시.
+3. **문항** (§13.5).
+4. **확인**: 실행 이름(자동 `모델+MCP서버들`, 수정 가능), 요약(모델, 허가 도구 수, 문항 수·난이도 분포, 프롬프트) → **평가 시작**. 시작 직전 서버가 MCP 도구 목록을 다시 확인해 허가 도구가 사라졌으면 오류로 알림.
+- 지난 실행 화면에 **이 설정으로 다시 실행** → 사양을 폼에 채워 넣음 (연결·도구가 없어졌으면 해당 항목에 경고).
+
+### 13.5 문항 선택: 프리셋 + 빠른 선택
+- **프리셋(문항 세트)**: 이름 + 설명 + 규칙. 종류:
+  - 내장: `전체`, `스모크 테스트` (난이도별 균등 샘플, 총 10문항, seed 0), `난이도별 균등 샘플` (N과 seed 입력).
+  - 사용자 정의: config YAML `question_presets:` 또는 settings.json `question_presets` — `{name, description, ids: [...]}` 또는 `{name, description, rule: {difficulty: [...], db_host: [...], sample: {n, per: difficulty|none, seed}}}`. 웹에서 현재 선택을 "프리셋으로 저장" 가능.
+- **빠른 선택** (프리셋 옆 버튼):
+  - 이전 실행에서 틀린 문항 (실행 선택, 오답/오류/미제출 체크)
+  - 다른 실행과 같은 문항
+  - 선택한 실행 모두가 틀린 문항
+  - ID 붙여넣기 (쉼표·공백·줄바꿈 구분, 없는 ID는 경고)
+- 추가 좁히기: 난이도·DB 호스트 다중 선택 필터는 프리셋 결과에 교집합으로 적용.
+- 결과 미리보기: "선택 N문항 · easy a / medium b / hard c" + 처음 몇 문항 목록.
+- 실행에는 해석된 **ID 목록 + 프리셋 이름/규칙**을 run_meta에 기록. 비교 화면에서 문항 세트가 다르면 경고 ("공통 문항 87개 기준으로 비교 중").
+
+### 13.6 MCP 여러 서버
+- `llm_mcp`는 서버 여러 개를 동시에 연결한다. 도구 이름 충돌 방지: LLM에 노출하는 이름은 `<server_id>__<tool>` (64자 제한, 허용 문자 `[A-Za-z0-9_-]`).
+- run_meta에 서버별 허가 도구 목록과 각 서버의 도구 카탈로그 해시를 기록.
