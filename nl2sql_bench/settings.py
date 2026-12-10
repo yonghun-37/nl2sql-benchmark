@@ -1,0 +1,286 @@
+import json
+import os
+import re
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Any, NoReturn
+from urllib.parse import urlsplit
+
+from nl2sql_bench.config import ConfigError, load_config, mask_secrets, require_resolved, resolve_env
+
+type Record = dict[str, Any]
+
+DEFAULT_SETTINGS_PATH = Path(".nlb/settings.json")
+DEFAULTS = {
+    "temperature": 0, "max_tokens": None, "prompt_llm_only": "prompts/llm_only.md",
+    "prompt_llm_mcp": "prompts/llm_mcp.md", "max_steps": 15, "item_timeout_s": 300,
+}
+_CONNECTION = {
+    "name": "", "base_url": "", "api_key": "", "enabled": True, "model_ids": [],
+    "prefix_id": "", "headers": {},
+}
+_SERVER = {
+    "name": "", "url": "", "auth": "none", "token": "", "enabled": True,
+    "default_tools": [], "tool_denylist": [],
+}
+_REGISTRIES = {"connections": _CONNECTION, "mcp_servers": _SERVER}
+_ENTRY_ID = re.compile(r"[A-Za-z0-9_-]+")
+_ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+
+
+class SettingsEntryNotFound(ConfigError):
+    """A requested registry entry does not exist."""
+
+
+def _reject_constant(_: str) -> NoReturn:
+    raise ValueError("Non-finite numbers are invalid in settings")
+
+
+def _private_directory(path: Path) -> None:
+    if not path.exists():
+        _private_directory(path.parent)
+        path.mkdir(mode=0o700, exist_ok=True)
+
+
+@contextmanager
+def _write_lock(path: Path) -> Iterator[None]:
+    _private_directory(path.parent)
+    descriptor = os.open(path.with_name(f"{path.name}.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(descriptor, "r+b"):
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+
+
+def _write_settings(path: Path, data: Record) -> None:
+    with NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False,
+    ) as output:
+        staged = Path(output.name)
+        try:
+            with output:
+                json.dump(data, output, ensure_ascii=True, allow_nan=False, indent=2)
+                output.write("\n")
+                output.flush()
+                os.fsync(output.fileno())
+            staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+def _next_id(entries: list[Record], name: str) -> str:
+    base = re.sub(r"[^a-z0-9_-]+", "-", name.lower()).strip("-") or "entry"
+    existing = {entry["id"] for entry in entries}
+    entry_id = base
+    suffix = 2
+    while entry_id in existing:
+        entry_id = f"{base}-{suffix}"
+        suffix += 1
+    return entry_id
+
+
+def _import_settings(config_path: Path) -> Record:
+    config = load_config(config_path, resolve=False)
+    connections: list[Record] = []
+    servers: list[Record] = []
+    for system in config.systems:
+        llm, mcp = system.llm, system.mcp
+        if llm.provider == "openai_compat" and llm.base_url:
+            fields = {"base_url": llm.base_url, "api_key": llm.api_key or "", "headers": llm.headers}
+            if not any(all(entry[key] == value for key, value in fields.items()) for entry in connections):
+                connections.append({
+                    **_CONNECTION, **fields, "id": _next_id(connections, system.name), "name": system.name,
+                })
+        if mcp is not None:
+            fields = {
+                "url": mcp.url, "token": mcp.token or "", "auth": mcp.auth if mcp.token else "none",
+                "tool_denylist": mcp.tool_denylist,
+            }
+            entry = next(
+                (entry for entry in servers if all(entry[key] == value for key, value in fields.items())), None,
+            )
+            default_tools = [tool for tool in mcp.tool_allowlist or [] if tool not in mcp.tool_denylist]
+            if entry is None:
+                servers.append({
+                    **_SERVER, **fields, "id": _next_id(servers, system.name), "name": system.name,
+                    "default_tools": default_tools,
+                })
+            else:
+                entry["default_tools"] = list(dict.fromkeys([*entry["default_tools"], *default_tools]))
+    return {
+        "version": 1, "connections": connections, "mcp_servers": servers, "defaults": DEFAULTS.copy(),
+        "question_presets": [],
+    }
+
+
+def string_list(value: object, label: str) -> list[str]:
+    if not isinstance(value, list) or any(not isinstance(item, str) or not item.strip() for item in value):
+        raise ConfigError(f"{label} must be a list of non-empty strings")
+    return list(dict.fromkeys(value))
+
+
+def registry_entry(settings: Record, registry: str, entry_id: str) -> Record:
+    for entry in settings[registry]:
+        if entry["id"] == entry_id:
+            return entry
+    raise SettingsEntryNotFound("Settings entry not found")
+
+
+def validate_url(value: str, field: str) -> None:
+    try:
+        url = urlsplit(value)
+        valid = url.scheme in {"http", "https"} and url.hostname and not url.fragment
+        url.port  # Validate an explicit port.
+    except ValueError:
+        valid = False
+    if not valid or any(char.isspace() for char in value):
+        raise ConfigError(f"{field} must be an HTTP or HTTPS URL")
+    if mask_secrets({field: value})[field] != value:
+        raise ConfigError(f"{field} must exclude credentials")
+
+
+def _validate_entry(entry: Record, registry: str) -> None:
+    for key, value in _REGISTRIES[registry].items():
+        if type(entry.get(key)) is not type(value):
+            raise ConfigError(f"Invalid settings field {key}")
+        if isinstance(value, list):
+            entry[key] = string_list(entry[key], key)
+    if not entry["name"].strip():
+        raise ConfigError("name must be a non-empty string")
+    if not isinstance(entry["id"], str) or not _ENTRY_ID.fullmatch(entry["id"]):
+        raise ConfigError("id may contain only letters, digits, hyphens, and underscores")
+    url_field = "base_url" if registry == "connections" else "url"
+    if not _ENV_REF.search(entry[url_field]):
+        validate_url(entry[url_field], url_field)
+    if registry == "connections":
+        for name, value in entry["headers"].items():
+            if not _HEADER_NAME.fullmatch(name) or not isinstance(value, str) or "\r" in value or "\n" in value:
+                raise ConfigError("headers must map valid HTTP header names to single-line strings")
+    elif entry["auth"] not in {"none", "bearer"}:
+        raise ConfigError("auth must be none or bearer")
+
+
+def public_entry(entry: Record, registry: str) -> Record:
+    """Return credential status without exposing the stored values."""
+    key = "api_key" if registry == "connections" else "token"
+
+    def status(value: str) -> Record:
+        match = _ENV_REF.fullmatch(value)
+        return {"set": bool(value), "env": match[1] if match else None}
+
+    public = {name: value for name, value in entry.items() if name not in {key, "headers", "tool_denylist"}}
+    public[key] = status(entry[key])
+    if registry == "connections":
+        public["headers"] = {name: status(value) for name, value in entry["headers"].items()}
+    return public
+
+
+class SettingsStore:
+    def __init__(self, path: str | Path, config_path: str | Path) -> None:
+        self.path = Path(path).absolute()
+        self.config_path = Path(config_path).absolute()
+
+    def read(self) -> Record:
+        """Read an existing settings file without initializing it."""
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"), parse_constant=_reject_constant)
+        except (ValueError, RecursionError):
+            raise ConfigError("Settings file contains invalid JSON") from None
+        if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
+            raise ConfigError("Unsupported settings version. Expected version 1.")
+        for key, defaults in _REGISTRIES.items():
+            entries = data.get(key, [])
+            if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
+                raise ConfigError(f"{key} must be a list of objects")
+            data[key] = [{**defaults, "id": None, **entry} for entry in entries]
+            for entry in data[key]:
+                _validate_entry(entry, key)
+            if len({entry["id"] for entry in data[key]}) != len(data[key]):
+                raise ConfigError(f"{key} contains duplicate IDs")
+        defaults = data.get("defaults", {})
+        presets = data.get("question_presets", [])
+        if not isinstance(defaults, dict) or not isinstance(presets, list):
+            raise ConfigError("Invalid settings defaults or question_presets")
+        data["defaults"] = {**DEFAULTS, **defaults}
+        data["question_presets"] = presets
+        return data
+
+    def load(self) -> Record:
+        try:
+            return self.read()
+        except FileNotFoundError:
+            with _write_lock(self.path):
+                try:
+                    return self.read()
+                except FileNotFoundError:
+                    data = _import_settings(self.config_path)
+                    _write_settings(self.path, data)
+                    return data
+
+    def update[T](self, change: Callable[[Record], T]) -> T:
+        with _write_lock(self.path):
+            try:
+                data = self.read()
+            except FileNotFoundError:
+                data = _import_settings(self.config_path)
+            result = change(data)
+            _write_settings(self.path, data)
+            return result
+
+    def resolve(self, value: Record) -> Record:
+        resolved = resolve_env(value)
+        require_resolved(resolved)
+        return resolved
+
+    def edit(self, registry: str, body: Record, entry_id: str | None = None) -> Record:
+        defaults = _REGISTRIES[registry]
+        # Imported deny rules are preserved when editing server defaults.
+        editable = defaults.keys() - {"tool_denylist"}
+        if body.keys() - editable - {"id"}:
+            raise ConfigError("Unexpected settings fields")
+        if "id" in body and not isinstance(body["id"], str):
+            raise ConfigError("id must be a string")
+        secret = "api_key" if registry == "connections" else "token"
+
+        def change(data: Record) -> Record:
+            entries = data[registry]
+            if entry_id is None:
+                if not isinstance(name := body.get("name"), str):
+                    raise ConfigError("name must be a non-empty string")
+                key = body.get("id", _next_id(entries, name))
+                if any(entry["id"] == key for entry in entries):
+                    raise ConfigError("Settings ID already exists")
+                entry = {**defaults, "id": key}
+            else:
+                entry = registry_entry(data, registry, entry_id)
+                if body.get("id", entry_id) != entry_id:
+                    raise ConfigError("Settings IDs cannot be changed")
+            patch = {key: value for key, value in body.items() if key != "id"}
+            if patch.get(secret) == "":
+                patch.pop(secret)
+            if registry == "connections" and isinstance(headers := patch.get("headers"), dict):
+                stored = {key.lower(): value for key, value in entry["headers"].items()}
+                patch["headers"] = {
+                    key: stored.get(key.lower(), "") if value == "" else value for key, value in headers.items()
+                }
+            updated = {**entry, **patch}
+            _validate_entry(updated, registry)
+            if entry_id is None:
+                entries.append(updated)
+            else:
+                entries[entries.index(entry)] = updated
+            return updated
+
+        return self.update(change)
+
+    def delete(self, registry: str, entry_id: str) -> None:
+        self.update(lambda data: data[registry].remove(registry_entry(data, registry, entry_id)))

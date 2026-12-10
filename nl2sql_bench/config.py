@@ -106,6 +106,8 @@ class LLMConfig:
     api_key: str | None = field(default=None, repr=False)
     temperature: float | None = None
     extra: dict[str, Any] = field(default_factory=dict, repr=False)
+    headers: dict[str, str] = field(default_factory=dict, repr=False)
+    api_key_optional: bool = False
 
 
 @dataclass
@@ -114,6 +116,7 @@ class MCPConfig:
     token: str | None = field(default=None, repr=False)
     tool_allowlist: list[str] | None = None
     tool_denylist: list[str] = field(default_factory=list)
+    auth: str = "bearer"
 
 
 @dataclass
@@ -126,6 +129,7 @@ class SystemConfig:
     max_steps: int = 15
     schema_file: str | None = None
     item_timeout_s: float = 300
+    mcp_servers: dict[str, MCPConfig] = field(default_factory=dict)
 
 
 @dataclass
@@ -141,6 +145,7 @@ class Config:
     systems: list[SystemConfig] = field(default_factory=list)
     concurrency: int = 4
     trace: TraceConfig = field(default_factory=TraceConfig)
+    question_presets: list[dict[str, Any]] = field(default_factory=list)
 
     def masked_dump(self) -> dict[str, Any]:
         """Return a copy suitable for writing to benchmark metadata."""
@@ -201,9 +206,13 @@ def _secret_values(value: object) -> Iterator[str]:
     if isinstance(value, dict):
         for key, item in value.items():
             field_name = key.lower() if isinstance(key, str) else ""
-            if isinstance(item, str) and not isinstance(item, _UnresolvedEnv):
+            if field_name == "headers" and isinstance(item, Mapping):
+                yield from (header for header in item.values()
+                            if isinstance(header, str) and header and not isinstance(header, _UnresolvedEnv))
+            elif isinstance(item, str) and not isinstance(item, _UnresolvedEnv):
                 if field_name in _SECRET_FIELDS and item:
-                    yield item
+                    if item != "***":
+                        yield item
                 elif field_name in _URL_FIELDS:
                     try:
                         url = urlsplit(item)
@@ -252,6 +261,9 @@ def mask_secrets(
                 if field_name in _SECRET_FIELDS:
                     masked[key] = "***"
                     continue
+                if field_name == "headers" and isinstance(child, dict):
+                    masked[key] = {name: "***" for name in child}
+                    continue
                 if field_name in _URL_FIELDS and isinstance(child, str):
                     child = _mask_url(child)
                 name = redact.sub("***", key) if redact_keys and redact and isinstance(key, str) else key
@@ -288,7 +300,15 @@ def _load_system(
     )
 
 
-def load_config(path: str | Path, *, env_file: str | Path | None = ".env") -> Config:
+def resolve_env(value: Any, *, env_file: str | Path | None = ".env") -> Any:
+    variables = _read_dotenv(Path(env_file)) if env_file is not None else {}
+    variables.update(os.environ)
+    return _substitute_env(value, variables)
+
+
+def load_config(
+    path: str | Path, *, env_file: str | Path | None = ".env", resolve: bool = True,
+) -> Config:
     """Load YAML with optional dotenv defaults overridden by the process environment."""
     try:
         values = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
@@ -303,9 +323,7 @@ def load_config(path: str | Path, *, env_file: str | Path | None = ".env") -> Co
     if not isinstance(values, dict) or "dataset" not in values:
         raise ConfigError("Config must be a mapping with a dataset section")
 
-    variables = _read_dotenv(Path(env_file)) if env_file is not None else {}
-    variables.update(os.environ)
-    sections = _substitute_env(values, variables)
+    sections = resolve_env(values, env_file=env_file) if resolve else values
     try:
         dataset = DatasetConfig(**sections.pop("dataset"))
         clickhouse = _load_clickhouse(**sections.pop("clickhouse", {}))
@@ -315,6 +333,9 @@ def load_config(path: str | Path, *, env_file: str | Path | None = ".env") -> Co
         if not isinstance(system_sections, list):
             raise ConfigError("systems must be a list")
         systems = [_load_system(**system) for system in system_sections]
+        presets = sections.get("question_presets", [])
+        if not isinstance(presets, list) or any(not isinstance(preset, dict) for preset in presets):
+            raise ConfigError("question_presets must be a list of objects")
         return Config(
             dataset=dataset, clickhouse=clickhouse, scoring=scoring, systems=systems, trace=trace,
             **sections,

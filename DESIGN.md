@@ -333,3 +333,36 @@ MCP 서버 (Streamable HTTP):
 ### 13.6 MCP 여러 서버
 - `llm_mcp`는 서버 여러 개를 동시에 연결한다. 도구 이름 충돌 방지: LLM에 노출하는 이름은 `<server_id>__<tool>` (64자 제한, 허용 문자 `[A-Za-z0-9_-]`).
 - run_meta에 서버별 허가 도구 목록과 각 서버의 도구 카탈로그 해시를 기록.
+
+## 14. 정답 결과 스냅샷 (고정 데이터 전제)
+
+평가용 ClickHouse 데이터는 날짜를 포함해 고정되어 있다. 따라서 정답 SQL 실행 결과를 미리 저장하고 채점 기준으로 쓴다. 예측 SQL은 항상 실제로 실행한다.
+
+### 14.1 저장
+- 위치: `gold_snapshots/<snapshot_id>/` (`.gitignore`). `snapshot_id` = 생성 시각 `YYYYmmdd-HHMMSS`. `gold_snapshots/current` 파일에 활성 스냅샷 id.
+- `manifest.json`: 생성 시각, 골든셋 경로·해시, 문항 수, 성공/실패 수, ClickHouse 호스트별 database, 패키지 버전.
+- `results.jsonl.gz`: 문항당 1줄 `{id, db_host, database, gold_sql_hash, ok, error, error_type, columns, column_types, rows, row_count, result_hash, ms, executed_at}`.
+- 값은 **타입 보존 인코딩**으로 저장한다 (예: `{"$t":"decimal","v":"1.10"}`, datetime/date/UUID/IPv4/bytes/Array/Tuple/Map/NaN/Inf 포함). 불러온 결과로 비교한 판정이 실시간 실행 결과로 비교한 판정과 항상 같아야 한다.
+- `result_hash`: 정규화된 결과 기준 (행 순서 무관 버전과 순서 포함 버전 둘 다).
+- 결과가 `max_result_rows`를 넘는 정답은 실패로 기록 (골든셋 점검 대상).
+
+### 14.2 사용
+- `scoring.gold_source: auto | snapshot | live` (기본 `auto`).
+  - `auto`: 활성 스냅샷에 해당 문항이 있고 `gold_sql_hash`와 `db_host`가 일치하면 스냅샷, 아니면 실시간 실행 (결과에 `gold_from: live` 표시, summary에 개수 집계).
+  - `snapshot`: 스냅샷에 없거나 해시가 다르면 그 문항은 `gold_missing`으로 채점에서 제외.
+  - `live`: 기존 방식.
+- summary.json과 run_meta에 `gold_source`, `snapshot_id`, 스냅샷에서 가져온 문항 수를 기록. 비교 화면에서 실행끼리 스냅샷이 다르면 경고.
+
+### 14.3 점검
+- `nlb gold snapshot [--ids/--preset]`: 정답 SQL 전체 실행 → 새 스냅샷 생성 후 활성화. 각 정답을 **두 번** 실행해 결과 해시가 다르면 `nondeterministic` 경고 (ORDER BY 없는 LIMIT 등).
+- 정적 점검 경고: 정답 SQL에 `now()`, `today()`, `yesterday()`, `rand*()`, `generateUUID*()` 등 실행마다 달라지는 함수 사용; 결과 0행; 결과 행 수 과다(> 10,000).
+- `nlb gold verify`: 정답을 다시 실행해 스냅샷 해시와 비교 → 데이터가 정말 고정인지 확인. 달라진 문항 목록 출력.
+- `nlb gold status`: 활성 스냅샷 요약, 실패·경고 문항.
+
+### 14.4 결과 미리보기
+- results.jsonl에 정답·예측 결과 미리보기 저장: 앞 20행, 셀당 200자 제한, 컬럼 이름·타입 포함 (`gold_preview`, `pred_preview`). 웹 문항 상세에서 두 결과를 나란히 보여주고, 비교 시 매칭된 컬럼 순서로 정렬해 다른 셀을 강조.
+- 미리보기는 회사 데이터이므로 `runs/` 안에만 두고 export(XLSX/CSV)에는 `--include-previews`를 줄 때만 포함.
+
+### 14.5 웹
+- 설정 탭에 "정답 스냅샷" 섹션: 활성 스냅샷(생성 시각, 문항 수, 실패·경고 수), **스냅샷 만들기**(작업 대기열로 실행, 진행률 표시), **데이터 고정 여부 확인**(verify), 경고 문항 목록(사유별).
+- 새 평가 확인 단계에 "정답 기준: 스냅샷 2026-12-11 09:03 (118/120문항)" 표시. 스냅샷이 없으면 "정답 쿼리를 매번 실행합니다. 설정에서 스냅샷을 만들면 채점이 빨라집니다."
