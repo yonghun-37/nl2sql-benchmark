@@ -201,3 +201,74 @@ runs/  reports/  tests/
 | 04 | LLM 어댑터 + llm_only + generate 파이프라인(동시성/이어하기/trace) | 01 |
 | 05 | MCP 클라이언트 + llm_mcp 시스템 | 04 |
 | 06 | export(CSV/XLSX) + HTML 대시보드 | 03 |
+
+## 12. 웹 UI (`nlb serve`)
+
+### 12.1 범위
+- 혼자 쓰는 로컬 앱. `127.0.0.1`에만 바인딩, 로그인 없음.
+- 기능: (1) 웹에서 평가 실행 + 실시간 진행 확인, (2) 결과 조회·비교. 사람 재채점·파일 업로드는 범위 밖.
+- 스택: FastAPI + uvicorn, 프런트는 빌드 없는 vanilla JS/CSS 정적 파일. 외부 CDN 없음 (폰트도 로컬 번들).
+- 원천 데이터는 계속 `runs/` 파일. 웹은 별도 DB 없이 파일을 읽고, 실행 중 상태만 메모리에 둔다.
+
+### 12.2 백엔드
+- `nl2sql_bench/web/app.py` (`create_app(config_path, runs_dir)`), `web/jobs.py` (작업 실행기), `web/static/` (프런트).
+- 작업 실행기: 한 번에 1개 작업만 실행하고 나머지는 대기열. 작업 = generate → evaluate (`nlb run`과 동일 경로 재사용). evaluate는 스레드로 실행.
+- 진행 이벤트: `generate`/`evaluate`에 선택적 `on_progress` 콜백 추가 (문항 1개 끝날 때마다 `{phase, id, status, ex?, done, total}`). 웹은 이를 SSE로 흘린다.
+- 취소: 생성 단계는 asyncio 취소 → 이미 기록된 predictions는 남고 `--resume`으로 이어갈 수 있음. 평가 단계 취소는 현재 문항까지 끝난 후 중단.
+- 서버 재시작 시 실행 중이던 작업은 `interrupted`로 표시 (run 디렉터리에 `job.json` 상태 기록).
+
+API (모두 JSON, POST는 `X-NLB: 1` 헤더 필수 + Host 헤더가 localhost인지 확인):
+| Method | Path | 내용 |
+|---|---|---|
+| GET | `/api/setup` | 시스템 목록(이름, 타입, 모델 alias, 프롬프트 해시 — 비밀값 제외), 골든셋 요약(문항 수, 난이도 순서·개수, 호스트별 개수) |
+| GET | `/api/runs` | run 목록: run_id, system, 상태(queued/running/done/failed/cancelled/interrupted), 시작 시각, 핵심 지표 |
+| POST | `/api/runs` | 실행 시작 `{system, run_id?, difficulty?, limit?, ids?, resume?}` → `{run_id, job_status}` |
+| POST | `/api/runs/{id}/cancel` | 취소 |
+| POST | `/api/runs/{id}/evaluate` | 재채점만 다시 실행 |
+| GET | `/api/runs/{id}` | summary + run_meta(마스킹) + job 상태 |
+| GET | `/api/runs/{id}/events` | SSE: 진행 이벤트 (접속 시 현재까지의 상태 스냅샷 먼저 전송) |
+| GET | `/api/runs/{id}/items/{qid}` | 문항 상세: 질문, gold/pred SQL, gold/pred 실행 요약, 판정 사유, trace 요약(툴 호출 순서·인자·결과 앞부분) |
+| GET | `/api/compare?runs=a,b,c` | 비교용 데이터 (report/load.py 재사용): 리더보드, 난이도별, 오류 유형, 문항×run 매트릭스 |
+| GET | `/api/export?runs=...&format=xlsx\|csv` | 파일 다운로드 (report/export.py 재사용) |
+
+### 12.3 디자인 방향: "채점 답안지"
+주제는 사람이 시험지를 채점하는 일이다. 한국 OMR 답안지의 연분홍 괘선과 선생님의 빨간 펜 채점(정답 ○, 오답 빗금 ╱)을 시각 언어로 쓴다. 이 은유는 **문항 매트릭스 한 곳**에만 강하게 쓰고 나머지는 조용한 업무 도구로 둔다.
+
+색 (토큰):
+| 이름 | 값 | 용도 |
+|---|---|---|
+| `--paper` | `#FCFCFD` | 배경 (차가운 흰색, 크림색 금지) |
+| `--rule` | `#EFB7AF` | OMR 괘선·버블 테두리, 표 구분선(약하게) |
+| `--rule-soft` | `#F8E1DD` | 짝수 행 띠, 진행 중 버블 채움 |
+| `--ink` | `#1E2230` | 본문, 사인펜 마킹 |
+| `--grader` | `#D3263A` | 채점 빨간 펜: ○/╱ 마크, 오답 강조, 주요 버튼 |
+| `--muted` | `#6B7080` | 보조 텍스트 |
+(성공에 초록을 쓰지 않는다. 정답·오답 모두 빨간 펜으로, 모양(○ vs ╱)으로 구분 + 텍스트 대체 제공. 오류/미제출은 `--muted` 회색 점선 버블.)
+
+글꼴: IBM Plex Sans KR (UI 전체, 400/500/600) + IBM Plex Mono (SQL과 숫자 지표만). woff2를 `web/static/fonts/`에 번들 (OFL, 라이선스 파일 포함). 크기 단계: 13 / 15(본문) / 18 / 24 / 36. 지표 숫자는 `font-variant-numeric: tabular-nums`.
+
+레이아웃: 왼쪽 260px 목록 + 오른쪽 작업 영역. 좌측 정렬. 카드 그리드 금지 — 구역은 여백과 얇은 `--rule` 선으로 나눈다. 모서리 반경은 버블(원)과 버튼(4px)만.
+
+```
+┌──────────────┬──────────────────────────────────────────────────────┐
+│ NL2SQL 채점   │  [새 평가]  [결과 비교]                                │
+│              │                                                      │
+│ 실행 기록      │  ── 새 평가 ────────────────────────────────────────  │
+│ ● gpt-x+om   │  시스템  [gpt-x+om ▾]   난이도 [전체 ▾]  문항 수 [   ]  │
+│   진행 중 41% │  문항 ID [q0001, q0007 …]      [ ] 이어서 실행         │
+│ ○ claude+om  │                                     [평가 시작]        │
+│   83.3 · 완료 │                                                      │
+│ ○ gpt-x-only │  ── 답안지 (진행 중) ────────────────────────────────  │
+│   54.2 · 완료 │  easy   ○ ○ ╱ ○ ◌ ◌ ◌ ◌ ◌ ◌ ◌ ◌                    │
+│              │  medium ○ ╱ ◐ ◌ ◌ ◌ …    (◐ 생성됨·채점 대기, ◌ 대기) │
+│ [비교할 run    │  hard   ◌ ◌ ◌ ◌ …                                   │
+│  체크 → 비교] │  41/120 · 정답 32 · 오답 7 · 오류 2   [취소]          │
+└──────────────┴──────────────────────────────────────────────────────┘
+```
+결과 비교 화면: 상단 리더보드 표(Benchmark Index 크게, EX±CI, 유효 SQL, p50, 평균 토큰, 프롬프트 해시) → 난이도별 정확도 막대 → **답안지 매트릭스**(행 = 문항, 열 = run, 셀 = ○/╱/회색 점선, 필터: 난이도·호스트·모두 오답·한 run만 정답) → 셀 클릭 시 오른쪽 상세 패널(gold/pred SQL 나란히, 결과 행 수, 사유, 툴 호출 타임라인).
+
+움직임: 진행 중 답안지에서 문항이 채점될 때 빨간 펜 마크가 그려지는 한 가지 (SVG stroke-dashoffset 250ms). 그 외 등장 애니메이션 없음. `prefers-reduced-motion`이면 즉시 표시.
+
+문구 원칙: 버튼은 동작 그대로 ("평가 시작", "취소", "다시 채점", "XLSX 내보내기"). 오류는 무엇이 잘못됐고 어떻게 고치는지 (예: "LITELLM_API_KEY가 비어 있습니다. .env에 값을 넣고 서버를 다시 시작하세요."). 빈 상태는 다음 행동을 안내 ("아직 실행 기록이 없습니다. 왼쪽 위에서 첫 평가를 시작하세요.").
+
+품질 기준: 키보드로 모든 조작 가능, 포커스 링 보임(`--grader` 2px), 버블에 `aria-label`("q0007 오답, 값 불일치"), 대비 WCAG AA, 1024px 이하에서 왼쪽 목록은 상단 드롭다운으로 접힘. 2000문항 × 10 run 매트릭스도 끊김 없이 (가상 스크롤 또는 페이지).
