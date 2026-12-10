@@ -1,5 +1,6 @@
 from json import loads
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -143,3 +144,25 @@ def test_reporting_commands_require_evaluated_runs(
     assert main(args) == 1
     assert "summary.json" in capsys.readouterr().err
     assert not Path("reports").exists()
+
+
+@pytest.mark.parametrize("port", [None, 9000])
+def test_serve_prints_url_and_binds_to_loopback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], port: int | None,
+) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text("dataset: {path: golden.jsonl}\n")
+    options: dict[str, Any] = {}
+
+    def run(app: Any, **kwargs: Any) -> None:
+        options.update(kwargs)
+        assert any(route.path == "/api/setup" for route in app.routes)
+
+    monkeypatch.setattr("uvicorn.run", run)
+    args = ["serve", "--config", str(config), "--runs-dir", str(tmp_path / "runs")]
+    if port is not None:
+        args.extend(["--port", str(port)])
+    assert main(args) == 0
+    assert options["host"] == "127.0.0.1"
+    assert options["port"] == (port or 8765)
+    assert f"http://127.0.0.1:{port or 8765}" in capsys.readouterr().out

@@ -1,0 +1,378 @@
+import asyncio
+import hashlib
+import json
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
+from io import BytesIO
+from pathlib import Path
+from threading import Event
+from time import monotonic, sleep
+from typing import Any
+from zipfile import ZipFile
+
+import pytest
+from fastapi.testclient import TestClient
+from openpyxl import load_workbook
+
+from nl2sql_bench.config import ClickHouseConfig, ConfigError, SystemConfig
+from nl2sql_bench.llm.base import Message, ToolCall
+from nl2sql_bench.systems.base import NL2SQLSystem
+from nl2sql_bench.types import ExecResult, GenerationTrace, Prediction, Question
+from tests.fakes import FakeExecutor
+from tests.test_report import write_run
+
+_HEADERS = {"X-NLB": "1"}
+_SECRET = "synthetic-web-proxy-secret"
+_DATA = {"system": "sample", "run_id": "run+one"}
+
+
+class Solver:
+    name = "sample"
+    prompt_hash = hashlib.sha256(b"Read the schema.").hexdigest()
+    schema_hash = None
+
+    def __init__(self) -> None:
+        self.questions: list[str] = []
+        self.hold = Event()
+
+    @asynccontextmanager
+    async def open(self, config: SystemConfig) -> AsyncIterator[NL2SQLSystem]:
+        assert config.name == self.name
+        yield self
+
+    async def generate(self, item: Question, *, trace: GenerationTrace | None = None) -> Prediction:
+        self.questions.append(item.question)
+        while item.question == "second" and self.hold.is_set():
+            await asyncio.sleep(0.005)
+        if trace is not None:
+            trace.messages.extend([
+                Message("assistant", None, [ToolCall("tool1", "lookup", {"token": _SECRET, "table": "sample"})]),
+                Message("tool", "result " + _SECRET + "a" * 1000, tool_call_id="tool1"),
+            ])
+        return Prediction("SELECT 1", "ok")
+
+
+def executor(config: ClickHouseConfig) -> FakeExecutor:
+    return FakeExecutor({"SELECT 1": ExecResult(True, ("value",), [(1,)])})
+
+
+@pytest.fixture
+def paths(tmp_path: Path) -> tuple[Path, Path]:
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("Read the schema.", encoding="utf-8")
+    dataset = tmp_path / "golden.jsonl"
+    dataset.write_text("".join(json.dumps({
+        "id": id_, "question": question, "gold_sql": "SELECT 1", "db_host": "fixture.test",
+        "difficulty": difficulty,
+    }) + "\n" for id_, question, difficulty in [("q1", "first", "easy"), ("q/2", "second", "hard")]),
+        encoding="utf-8")
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        f"dataset: {{path: {dataset}}}\n"
+        "concurrency: 1\n"
+        "systems:\n"
+        "  - name: sample\n"
+        "    type: llm_only\n"
+        f"    llm: {{provider: openai_compat, model: fixture-alias, api_key: {_SECRET}}}\n"
+        f"    prompt: {prompt}\n",
+        encoding="utf-8",
+    )
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    return config, runs
+
+
+@pytest.fixture
+def solver() -> Solver:
+    return Solver()
+
+
+@pytest.fixture
+def client(paths: tuple[Path, Path], solver: Solver) -> Iterator[TestClient]:
+    from nl2sql_bench.web.app import create_app
+
+    with TestClient(create_app(*paths, system_factory=solver.open, executor_factory=executor),
+                    base_url="http://localhost") as client:
+        yield client
+
+
+def post(client: TestClient, url: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
+    response = client.post(url, json=data, headers=_HEADERS)
+    assert response.status_code == 202, response.text
+    assert _SECRET not in response.text
+    return response.json()
+
+
+def await_state(client: TestClient, run_id: str, status: str) -> dict[str, Any]:
+    deadline = monotonic() + 5
+    while monotonic() < deadline:
+        response = client.get(f"/api/runs/{run_id}")
+        assert response.status_code == 200, response.text
+        assert _SECRET not in response.text
+        payload = response.json()
+        if payload["job"]["job_status"] == status:
+            return payload
+        sleep(0.005)
+    pytest.fail(f"Run {run_id} did not reach {status}: {payload}")
+
+
+def events(client: TestClient, run_id: str) -> list[tuple[str, dict[str, Any]]]:
+    with client.stream("GET", f"/api/runs/{run_id}/events") as response:
+        response.read()
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        assert _SECRET not in response.text
+        return [(kind.removeprefix("event: "), json.loads(data.removeprefix("data: ")))
+                for block in response.text.strip().split("\n\n") if not block.startswith(":")
+                for kind, data in [block.splitlines()]]
+
+
+def test_serves_setup_and_placeholder(client: TestClient, solver: Solver) -> None:
+    response = client.get("/api/setup")
+    assert response.status_code == 200
+    assert _SECRET not in response.text
+    assert response.json() == {
+        "systems": [{"name": "sample", "type": "llm_only", "model": "fixture-alias",
+                     "prompt_hash": solver.prompt_hash}],
+        "dataset": {"total": 2, "difficulty_order": ["easy", "hard"],
+                    "by_difficulty": {"easy": 1, "hard": 1}, "by_db_host": {"fixture.test": 2}},
+    }
+    assert client.get("/").headers["content-type"].startswith("text/html")
+
+
+def test_run_streams_progress_and_writes_results(
+    client: TestClient, paths: tuple[Path, Path],
+) -> None:
+    started = post(client, "/api/runs", _DATA)
+    assert started == {"run_id": "run+one", "job_status": "queued"}
+    frames = events(client, "run+one")
+    assert frames[0][0] == "snapshot"
+    snapshot = frames[0][1]
+    progress = snapshot["progress"] + [data for kind, data in frames if kind == "progress"]
+    assert [(item["phase"], item["id"], item["status"], item.get("ex"), item["done"], item["total"])
+            for item in progress] == [
+        ("generate", "q1", "ok", None, 1, 2), ("generate", "q/2", "ok", None, 2, 2),
+        ("evaluate", "q1", "ok", True, 1, 2), ("evaluate", "q/2", "ok", True, 2, 2),
+    ]
+    assert frames[-1][1]["job_status"] == "done"
+    assert events(client, "run+one")[0][1]["progress"] == progress
+    payload = await_state(client, "run+one", "done")
+    assert payload["summary"]["metrics"]["overall"]["ex"] == 1
+    assert payload["run_meta"]["system_config"]["llm"]["api_key"] == "***"
+    assert len((paths[1] / "run+one" / "results.jsonl").read_text().splitlines()) == 2
+    item = client.get("/api/runs/run+one/items/q%2F2")
+    assert item.status_code == 200
+    assert _SECRET not in item.text
+    assert item.json()["gold_exec"]["rows"] == 1
+    assert item.json()["trace"]["tool_calls"] == [{
+        "name": "lookup", "arguments": {"token": "***", "table": "sample"},
+        "result": ("result ***" + "a" * 1000)[:500],
+    }]
+    runs = client.get("/api/runs")
+    assert _SECRET not in runs.text
+    assert runs.json()[0]["metrics"]["benchmark_index"] == 100
+    assert runs.json()[0]["started_at"]
+
+
+def test_queue_runs_in_order(client: TestClient, solver: Solver) -> None:
+    solver.hold.set()
+    try:
+        post(client, "/api/runs", _DATA)
+        await_state(client, "run+one", "running")
+        for run_id in ("wait-a", "wait-b"):
+            post(client, "/api/runs", {**_DATA, "run_id": run_id, "limit": 1})
+            await_state(client, run_id, "queued")
+        states = {row["run_id"]: row["job_status"] for row in client.get("/api/runs").json()}
+        assert states == {"run+one": "running", "wait-a": "queued", "wait-b": "queued"}
+    finally:
+        solver.hold.clear()
+
+    first = await_state(client, "run+one", "done")["job"]
+    second = await_state(client, "wait-a", "done")["job"]
+    third = await_state(client, "wait-b", "done")["job"]
+    assert first["finished_at"] <= second["started_at"] < third["started_at"]
+
+
+def test_cancel_generation_keeps_predictions_for_resume(
+    client: TestClient, paths: tuple[Path, Path], solver: Solver,
+) -> None:
+    predictions = paths[1] / "run+one" / "predictions.jsonl"
+    solver.hold.set()
+    try:
+        post(client, "/api/runs", _DATA)
+        deadline = monotonic() + 5
+        while monotonic() < deadline and (not predictions.exists() or not predictions.stat().st_size):
+            sleep(0.005)
+        assert json.loads(predictions.read_text())["id"] == "q1"
+        post(client, "/api/runs/run+one/cancel")
+        await_state(client, "run+one", "cancelled")
+        assert json.loads(predictions.read_text())["id"] == "q1"
+    finally:
+        solver.hold.clear()
+
+    post(client, "/api/runs", {**_DATA, "resume": True})
+    await_state(client, "run+one", "done")
+    assert {"id": "q1", "status": "ok"} in events(client, "run+one")[0][1]["predictions"]
+    assert solver.questions.count("first") == 1
+    assert [json.loads(line)["id"] for line in predictions.read_text().splitlines()] == ["q1", "q/2"]
+
+
+def test_cancel_evaluation_finishes_current_item_and_can_reevaluate(
+    paths: tuple[Path, Path], solver: Solver,
+) -> None:
+    from nl2sql_bench.web.app import create_app
+
+    started, release = Event(), Event()
+    queries: list[str] = []
+
+    class SlowExecutor(FakeExecutor):
+        def execute(self, host: str, sql: str) -> ExecResult:
+            queries.append(sql)
+            started.set()
+            assert release.wait(5)
+            return super().execute(host, sql)
+
+    def factory(config: ClickHouseConfig) -> SlowExecutor:
+        return SlowExecutor({"SELECT 1": ExecResult(True, ("value",), [(1,)])})
+
+    with TestClient(create_app(*paths, system_factory=solver.open, executor_factory=factory),
+                    base_url="http://localhost") as client:
+        post(client, "/api/runs", _DATA)
+        try:
+            assert started.wait(5)
+            post(client, "/api/runs/run+one/cancel")
+            await_state(client, "run+one", "running")
+        finally:
+            release.set()
+        payload = await_state(client, "run+one", "cancelled")
+        assert payload["summary"] is None
+        assert len(queries) == 2
+        post(client, "/api/runs/run+one/evaluate")
+        payload = await_state(client, "run+one", "done")
+        assert payload["summary"]["metrics"]["overall"]["ex"] == 1
+        assert solver.questions == ["first", "second"]
+
+
+def test_restart_marks_stale_jobs_interrupted(paths: tuple[Path, Path]) -> None:
+    from nl2sql_bench.web.app import create_app
+
+    for run_id, status in [("active", "running"), ("waiting", "queued")]:
+        run = paths[1] / run_id
+        run.mkdir()
+        (run / "job.json").write_text(json.dumps({"job_status": status, "run_id": run_id, "system": "sample"}))
+
+    broken = paths[1] / "broken"
+    broken.mkdir()
+    (broken / "job.json").write_text("{")
+
+    with TestClient(create_app(*paths), base_url="http://localhost") as restarted:
+        for run_id in ("active", "waiting"):
+            assert await_state(restarted, run_id, "interrupted")["job"]["finished_at"]
+            assert json.loads((paths[1] / run_id / "job.json").read_text())["job_status"] == "interrupted"
+        assert len(restarted.get("/api/runs").json()) == 2
+
+
+def test_post_requires_both_headers(client: TestClient) -> None:
+    for route in ("/api/runs", "/api/runs/x/cancel", "/api/runs/x/evaluate"):
+        for headers in ({}, {"X-NLB": "0"}, {**_HEADERS, "Host": "other.test"},
+                        {**_HEADERS, "Host": "localhost.other.test"}):
+            assert client.post(route, headers=headers).status_code == 403
+    assert client.post("/api/runs", json=_DATA,
+                       headers={**_HEADERS, "Host": "127.0.0.1:8765"}).status_code == 202
+
+
+def test_paths_reject_traversal_and_outside_symlinks(client: TestClient, paths: tuple[Path, Path]) -> None:
+    outside = paths[1].parent / "outside"
+    outside.mkdir()
+    (paths[1] / "linked").symlink_to(outside, target_is_directory=True)
+    for run_id in ("../outside", ".", "..", "a/b", "a\\b", "linked"):
+        response = client.post("/api/runs", headers=_HEADERS, json={**_DATA, "run_id": run_id})
+        assert response.status_code == 400
+    for url in ("/api/runs/%2e%2e", "/api/runs/a%5Cb", "/api/runs/linked", "/api/runs/%2e%2e%2Foutside"):
+        assert client.get(url).status_code in (400, 404)
+    for url in ("/api/compare", "/api/export"):
+        assert client.get(url, params={"runs": "linked", "format": "xlsx"}).status_code == 400
+    assert list(outside.iterdir()) == []
+
+
+def test_failed_job_and_invalid_requests_do_not_expose_secrets(paths: tuple[Path, Path]) -> None:
+    from nl2sql_bench.web.app import create_app
+
+    @asynccontextmanager
+    async def broken(config: SystemConfig) -> AsyncIterator[NL2SQLSystem]:
+        if config.llm.api_key == _SECRET:
+            raise ConfigError(f"Missing environment variable DEMO_API_KEY (previous key: {_SECRET})")
+        yield Solver()
+
+    with TestClient(create_app(*paths, system_factory=broken), base_url="http://localhost") as client:
+        response = client.post("/api/runs", headers=_HEADERS, json={**_DATA, "limit": {"input": _SECRET}})
+        assert response.status_code == 422 and _SECRET not in response.text
+        post(client, "/api/runs", _DATA)
+        assert "DEMO_API_KEY" in await_state(client, "run+one", "failed")["job"]["error"]
+        for url in ("/api/setup", "/api/runs", "/api/runs/run+one", "/api/runs/run+one/events"):
+            assert _SECRET not in client.get(url).text
+    assert _SECRET not in (paths[1] / "run+one" / "job.json").read_text()
+
+
+def test_compare_and_downloads_use_existing_run_files(client: TestClient, paths: tuple[Path, Path]) -> None:
+    row = {"id": "q1", "question": "first", "difficulty": "easy", "db_host": "fixture.test",
+           "gold_sql": "SELECT 1", "pred_sql": "SELECT 1", "ex": True, "valid_sql": True,
+           "em_norm": True, "mismatch_reason": None}
+    first = write_run(paths[1] / "first", [row],
+                      {"run_id": "different-id", "system": "sample",
+                       "config": {"password": "legacy-private"}},
+                      {"note": "legacy-private"})
+    write_run(paths[1] / "token", [{**row, "ex": False, "mismatch_reason": "values"}],
+              {"run_id": "second", "system": "other"})
+    response = client.get("/api/compare", params={"runs": "first,token"})
+    assert response.status_code == 200
+    data = response.json()
+    assert {run["run_id"]: run["overall"]["ex"] for run in data["leaderboard"]} == {"first": 1, "token": 0}
+    assert data["difficulties"] == ["easy"]
+    assert data["mismatch_reasons"]["token"] == {"values": 1}
+    assert data["matrix"][0]["cells"]["first"]["ex"] is True
+    assert data["matrix"][0]["cells"]["token"]["ex"] is False
+    assert "legacy-private" not in client.get("/api/runs/first").text
+
+    with ZipFile(BytesIO(client.get("/api/export?runs=first,token&format=csv").content)) as files:
+        assert files.namelist() == ["benchmark_results.csv", "benchmark_summary.csv"]
+        assert b"SELECT 1" in files.read("benchmark_results.csv")
+    response = client.get("/api/export?runs=first,token&format=xlsx")
+    assert 'filename="benchmark.xlsx"' in response.headers["content-disposition"]
+    workbook = load_workbook(BytesIO(response.content), read_only=True)
+    try:
+        assert workbook.sheetnames == ["summary", "by_difficulty", "results", "wide"]
+    finally:
+        workbook.close()
+
+    (first / "results.jsonl").unlink()
+    (first / "results.jsonl").symlink_to(paths[0])
+    assert client.get("/api/runs/first/items/q1").status_code == 400
+
+
+def test_setup_masks_configured_credentials_used_in_labels(client: TestClient, paths: tuple[Path, Path]) -> None:
+    dataset = paths[0].parent / "golden.jsonl"
+    dataset.write_text(dataset.read_text().replace("fixture.test", f"host-{_SECRET}").replace('"hard"', '"token"'))
+    response = client.get("/api/setup")
+    assert response.status_code == 200
+    assert _SECRET not in response.text
+    assert response.json()["dataset"]["by_difficulty"]["token"] == 1
+    assert response.json()["dataset"]["by_db_host"] == {"host-***": 2}
+
+
+@pytest.mark.parametrize("in_run", [False, True])
+def test_evaluate_imported_predictions_preserves_system_and_limits_prompt_lookup(
+    client: TestClient, paths: tuple[Path, Path], in_run: bool,
+) -> None:
+    run = paths[1] / "imported"
+    run.mkdir()
+    path = (run if in_run else paths[1].parent) / "imported-prompt.md"
+    path.write_bytes(b"synthetic imported prompt")
+    (run / "predictions.jsonl").write_text(json.dumps({
+        "id": "q1", "pred_sql": "SELECT 1", "system": "imported-system", "prompt_path": str(path),
+    }) + "\n")
+    post(client, "/api/runs/imported/evaluate")
+    payload = await_state(client, "imported", "done")
+    assert payload["job"]["system"] == "imported-system"
+    expected = hashlib.sha256(b"synthetic imported prompt").hexdigest() if in_run else None
+    assert payload["summary"]["meta"]["prompt_hash"] == expected

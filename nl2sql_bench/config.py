@@ -1,6 +1,6 @@
 import os
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -239,24 +239,31 @@ def _mask_url(value: str) -> str:
     return urlunsplit(url._replace(netloc=url.netloc.rsplit("@", 1)[-1], query=masked_query))
 
 
-def mask_secrets(value: Any, *, redact: re.Pattern[str] | None = None) -> Any:
+def mask_secrets(
+    value: Any, *, redact: re.Pattern[str] | None = None, redact_keys: bool = False,
+    label_maps: Collection[str] = (),
+) -> Any:
     """Copy serialized metadata with credential fields redacted."""
-    if isinstance(value, dict):
-        masked = {}
-        for key, item in value.items():
-            field_name = key.lower() if isinstance(key, str) else ""
-            if field_name in _SECRET_FIELDS:
-                masked[key] = "***"
-            else:
-                if field_name in _URL_FIELDS and isinstance(item, str):
-                    item = _mask_url(item)
-                masked[key] = mask_secrets(item, redact=redact)
-        return masked
-    if isinstance(value, (list, tuple)):
-        return [mask_secrets(item, redact=redact) for item in value]
-    if isinstance(value, str):
-        return redact.sub("***", value) if redact else str(value)
-    return value
+    def mask(item: Any, *, labels: bool = False) -> Any:
+        if isinstance(item, dict):
+            masked = {}
+            for key, child in item.items():
+                field_name = key.lower() if not labels and isinstance(key, str) else ""
+                if field_name in _SECRET_FIELDS:
+                    masked[key] = "***"
+                    continue
+                if field_name in _URL_FIELDS and isinstance(child, str):
+                    child = _mask_url(child)
+                name = redact.sub("***", key) if redact_keys and redact and isinstance(key, str) else key
+                masked[name] = mask(child, labels=field_name in label_maps)
+            return masked
+        if isinstance(item, (list, tuple)):
+            return [mask(child) for child in item]
+        if isinstance(item, str):
+            return redact.sub("***", item) if redact else str(item)
+        return item
+
+    return mask(value)
 
 
 def _load_clickhouse(

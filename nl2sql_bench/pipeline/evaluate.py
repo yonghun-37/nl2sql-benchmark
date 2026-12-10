@@ -1,7 +1,8 @@
 import json
 import subprocess
 from collections import Counter
-from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from math import isfinite
@@ -28,6 +29,10 @@ _META_FIELDS = ("run_id", "system", "model", "prompt_hash", "prompt_path")
 
 class EvaluationError(ValueError):
     """Evaluation input could not be used."""
+
+
+class EvaluationCancelled(Exception):
+    """The current item finished and evaluation stopped without publishing partial results."""
 
 
 def _reject_constant(value: str) -> NoReturn:
@@ -143,13 +148,21 @@ def _package_versions() -> dict[str, str]:
     return versions
 
 
-def _prompt_hash(run_dir: Path, metadata: dict[str, str]) -> str | None:
+def _prompt_hash(run_dir: Path, metadata: dict[str, str], *, in_run_only: bool) -> str | None:
     if "prompt_hash" in metadata:
         return metadata["prompt_hash"]
     if "prompt_path" in metadata:
         path = Path(metadata["prompt_path"])
-        # A prediction can reference a prompt bundled in the run or a project prompt.
-        for candidate in dict.fromkeys((run_dir / path, path)):
+        bundled = run_dir / path
+        if in_run_only:
+            bundled = bundled.resolve()
+            if not bundled.is_relative_to(run_dir.resolve()):
+                return None
+            candidates = (bundled,)
+        else:
+            # The CLI also accepts project prompt paths for imported predictions.
+            candidates = tuple(dict.fromkeys((bundled, path)))
+        for candidate in candidates:
             try:
                 return dataset_hash(candidate)
             except FileNotFoundError:
@@ -218,7 +231,12 @@ def _write_outputs(run_dir: Path, results: list[_Record], summary: _Record) -> N
             raise
 
 
-def evaluate(config: Config, run: str | Path, executor: Executor) -> _Record:
+def evaluate(
+    config: Config, run: str | Path, executor: Executor, *,
+    on_progress: Callable[[_Record], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    prompt_in_run_only: bool = False,
+) -> _Record:
     """Score a run's predictions and publish its per-item and aggregate results."""
     started_at = datetime.now(UTC)
     require_resolved(config.concurrency)
@@ -240,7 +258,7 @@ def evaluate(config: Config, run: str | Path, executor: Executor) -> _Record:
     run_id = metadata.get("run_id") or run_dir.resolve().name
     system = metadata.get("system")
     model = metadata.get("model") or next((entry.llm.model for entry in config.systems if entry.name == system), None)
-    prompt_hash = _prompt_hash(run_dir, metadata)
+    prompt_hash = _prompt_hash(run_dir, metadata, in_run_only=prompt_in_run_only)
     items, errors = load_dataset(config.dataset.path, config.dataset.field_map)
     if errors:
         raise EvaluationError(f"Golden dataset has {len(errors)} error(s). {errors[0]}")
@@ -273,8 +291,35 @@ def evaluate(config: Config, run: str | Path, executor: Executor) -> _Record:
                 gold.set_exception(exc)
         return _score(item, predictions.get(item.id, {}), gold.result(), executor, config.scoring, run_id, system)
 
-    with ThreadPoolExecutor(max_workers=int(config.concurrency)) as pool:
-        results = list(pool.map(score_item, items))
+    def report(row: _Record, done: int) -> None:
+        if on_progress is not None:
+            reason = row["mismatch_reason"]
+            status = "error" if reason in ("gold_error", "pred_error") else row["status"]
+            if reason == "timeout":
+                status = "timeout"
+            on_progress({
+                "phase": "evaluate", "id": row["id"], "status": status,
+                "ex": row["ex"], "done": done, "total": len(items),
+            })
+
+    if should_cancel is not None:
+        # Cancellable callers process one item at a time. CLI callers keep parallel scoring.
+        results = []
+        for item in items:
+            if should_cancel():
+                raise EvaluationCancelled
+            results.append(score_item(item))
+            report(results[-1], len(results))
+        if should_cancel():
+            raise EvaluationCancelled
+    else:
+        with ThreadPoolExecutor(max_workers=int(config.concurrency)) as pool:
+            scored: dict[str, _Record] = {}
+            for done, future in enumerate(as_completed([pool.submit(score_item, item) for item in items]), 1):
+                row = future.result()
+                scored[row["id"]] = row
+                report(row, done)
+        results = [scored[item.id] for item in items]
 
     summary = {
         "meta": {
@@ -291,5 +336,7 @@ def evaluate(config: Config, run: str | Path, executor: Executor) -> _Record:
         },
         "metrics": compute_metrics(results, weights),
     }
+    if should_cancel is not None and should_cancel():
+        raise EvaluationCancelled
     _write_outputs(run_dir, results, summary)
     return summary

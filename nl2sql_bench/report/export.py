@@ -39,7 +39,8 @@ def _flat_row(row: Record) -> Record:
 def _results(runs: Sequence[Run]) -> Iterator[Record]:
     for run in runs:
         for row in run.results.values():
-            masked = mask_secrets({**row, "run_id": run.run_id, "system": run.system})
+            masked = mask_secrets({**row, "run_id": run.run_id, "system": run.system},
+                                  label_maps={"tool_calls_by_name"})
             tool_counts = row.get("tool_calls_by_name")
             if isinstance(tool_counts, dict):
                 # Tool names occupy the keys of this map, including names like "token".

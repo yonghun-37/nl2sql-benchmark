@@ -20,6 +20,11 @@ class NL2SQLSystem(Protocol):
     async def generate(self, item: Question, *, trace: GenerationTrace | None = None) -> Prediction: ...
 
 
+def system_prompt_path(config: SystemConfig) -> Path:
+    require_resolved((config.type, config.prompt))
+    return Path(config.prompt or f"prompts/{config.type}.md")
+
+
 @asynccontextmanager
 async def open_system_mcp(config: SystemConfig) -> AsyncIterator[tuple[MCPClient, list[ToolSpec], list[str]]]:
     require_resolved(config.type)
@@ -38,7 +43,7 @@ async def build_system(config: SystemConfig) -> AsyncIterator[NL2SQLSystem]:
         raise ConfigError(f"Unsupported system type {config.type}")
     if config.llm.provider != "openai_compat":
         raise ConfigError(f"Unsupported LLM provider {config.llm.provider}")
-    prompt = Path(config.prompt or f"prompts/{config.type}.md").read_bytes().decode("utf-8")
+    prompt = system_prompt_path(config).read_bytes().decode("utf-8")
     if config.type == "llm_only":
         require_resolved(config.schema_file)
         schema = Path(config.schema_file).read_bytes().decode("utf-8") if config.schema_file else None

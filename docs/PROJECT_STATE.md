@@ -12,4 +12,5 @@ NL2SQL 시스템을 ClickHouse 골든셋으로 평가하고 결과를 파일로 
 - `llm_mcp`는 OpenMetadata 세션을 실행당 하나 열고 여러 문항에서 공유한다. 필터링된 도구로 메타데이터를 조회하고 `submit_sql`로 최종 쿼리를 받는다. `nlb mcp-tools`에서 노출되는 MCP 도구를 확인할 수 있다. [티켓 05 구현 기록](specs/mcp-system/result.md)
 - `nlb report`는 채점이 끝난 실행을 한국어 오프라인 HTML 대시보드로 비교한다. `nlb export`는 결과를 CSV, XLSX, JSONL로 내보낸다. [티켓 06 구현 기록](specs/report-dashboard/result.md)
 - 난이도별 집계와 보고서는 설정에 지정된 순서를 따르며, `summary.json`에 해당 순서를 저장한다. [티켓 07 구현 기록](specs/report-dashboard/difficulty-order.md)
+- `nlb serve`는 루프백 주소에서 평가 API와 임시 페이지를 제공한다. 작업 대기열, SSE 진행 이벤트, 취소·이어하기·재채점, 실행 조회, 비교, 다운로드를 지원한다. [티켓 08 구현 기록](specs/web-backend/result.md)
 - 로컬 검증 명령과 구현 세부 사항은 [티켓 01 구현 기록](specs/project-skeleton/result.md)에 있다.

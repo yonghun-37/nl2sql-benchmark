@@ -1,0 +1,332 @@
+import asyncio
+import json
+import re
+from collections import Counter
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
+from dataclasses import asdict
+from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, Literal
+from uuid import uuid4
+from zipfile import ZIP_DEFLATED, ZipFile
+
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from nl2sql_bench.config import ConfigError, load_config, mask_secrets, secret_pattern
+from nl2sql_bench.dataset import dataset_hash, load_dataset
+from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
+from nl2sql_bench.pipeline.generate import SystemFactory
+from nl2sql_bench.report.export import export_runs
+from nl2sql_bench.report.load import Record
+from nl2sql_bench.scoring.metrics import order_difficulties
+from nl2sql_bench.systems.base import system_prompt_path
+from nl2sql_bench.web.jobs import ACTIVE, ExecutorFactory, GenerationOptions, JobManager
+from nl2sql_bench.web.runs import (
+    ITEM_FIELDS, METRIC_FIELDS, compare_runs, legacy_job, prediction_states, read_item, read_metadata,
+    read_report_runs, trace_summary,
+)
+from nl2sql_bench.web.storage import InvalidRunPath, artifact, mask_run_data, read_object, run_directories, run_path
+
+_LOCAL_HOST = re.compile(r"(?:127\.0\.0\.1|localhost)(?::[0-9]+)?", re.IGNORECASE | re.ASCII)
+_STATIC = Path(__file__).with_name("static")
+
+
+def _generation_options(body: Record) -> GenerationOptions:
+    difficulty, limit, ids, resume = (body.get(key) for key in ("difficulty", "limit", "ids", "resume"))
+    if difficulty is not None and (not isinstance(difficulty, str) or not difficulty.strip()):
+        raise HTTPException(422, "difficulty must be a non-empty string")
+    if limit is not None and (type(limit) is not int or limit < 0):
+        raise HTTPException(422, "limit must be a non-negative integer")
+    if ids is not None and (not isinstance(ids, list) or any(not isinstance(qid, str) or not qid.strip() for qid in ids)):
+        raise HTTPException(422, "ids must be a list of non-empty question IDs")
+    if "resume" in body and type(resume) is not bool:
+        raise HTTPException(422, "resume must be a boolean")
+    return GenerationOptions(difficulty=difficulty, limit=limit, ids=ids, resume=bool(resume))
+
+
+def _frame(kind: str, payload: Record) -> str:
+    return f"event: {kind}\ndata: {json.dumps(payload, ensure_ascii=True, allow_nan=False)}\n\n"
+
+
+def create_app(
+    config_path: str | Path, runs_dir: str | Path = "runs", *,
+    system_factory: SystemFactory | None = None, executor_factory: ExecutorFactory = ClickHouseExecutor,
+) -> FastAPI:
+    config = load_config(config_path)
+    config_values = asdict(config)
+    redact = secret_pattern(config_values)
+    root = Path(runs_dir).resolve()
+    manager = JobManager(
+        config, root, redact=redact, system_factory=system_factory, executor_factory=executor_factory,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        manager.start()
+        try:
+            yield
+        finally:
+            await manager.stop()
+
+    app = FastAPI(lifespan=lifespan)
+
+    def public(value: Any, *sources: object) -> Any:
+        return mask_run_data(value, secret_pattern([config_values, *sources, value]))
+
+    def reply(value: Any, *sources: object, status_code: int = 200) -> JSONResponse:
+        return JSONResponse(public(value, *sources), status_code=status_code)
+
+    def directory(run_id: str) -> Path:
+        path = run_path(root, run_id)
+        if not path.is_dir():
+            raise HTTPException(404, "Run not found")
+        return path
+
+    def job_record(path: Path, summary: Record | None, run_meta: Record | None) -> Record:
+        if (job := manager.jobs.get(path.name)) is not None:
+            return job.record()
+        return read_object(artifact(path, "job.json")) or legacy_job(path, summary, run_meta)
+
+    @app.middleware("http")
+    async def guard_post(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+        if request.method == "POST" and request.scope["path"].startswith("/api/"):
+            hosts = request.headers.getlist("host")
+            if (
+                request.headers.getlist("x-nlb") != ["1"]
+                or len(hosts) != 1 or not _LOCAL_HOST.fullmatch(hosts[0])
+            ):
+                return JSONResponse({"detail": "POST requires X-NLB: 1 and a localhost Host header"}, status_code=403)
+        return await call_next(request)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_: Request, __: RequestValidationError) -> JSONResponse:
+        return JSONResponse({"detail": "Invalid request body or query parameters"}, status_code=422)
+
+    @app.exception_handler(InvalidRunPath)
+    async def invalid_path(_: Request, exc: InvalidRunPath) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @app.exception_handler(ConfigError)
+    async def invalid_config(_: Request, exc: ConfigError) -> JSONResponse:
+        return reply({"detail": str(exc)}, status_code=422)
+
+    @app.exception_handler(ValueError)
+    async def invalid_file(_: Request, __: ValueError) -> JSONResponse:
+        return JSONResponse({"detail": "Invalid benchmark data. Check the configured files."}, status_code=422)
+
+    @app.exception_handler(OSError)
+    async def file_error(_: Request, __: OSError) -> JSONResponse:
+        return JSONResponse({"detail": "Could not read or write benchmark files. Check the configured paths."},
+                            status_code=500)
+
+    @app.get("/api/setup")
+    def setup() -> JSONResponse:
+        items, errors = load_dataset(config.dataset.path, config.dataset.field_map)
+        if errors:
+            raise HTTPException(422, f"Golden dataset has {len(errors)} error(s). {errors[0]}")
+        difficulties = Counter(item.difficulty for item in items)
+        order = order_difficulties(difficulties, config.scoring.difficulty_weights)
+        return reply({
+            "systems": [
+                {"name": system.name, "type": system.type, "model": system.llm.model,
+                 "prompt_hash": dataset_hash(system_prompt_path(system))}
+                for system in config.systems
+            ],
+            "dataset": {
+                "total": len(items), "difficulty_order": order,
+                "by_difficulty": {name: difficulties[name] for name in order},
+                "by_db_host": dict(sorted(Counter(item.db_host for item in items).items())),
+            },
+        })
+
+    @app.get("/api/runs")
+    async def runs() -> JSONResponse:
+        entries = []
+        sources = []
+        for path in run_directories(root):
+            try:
+                summary, run_meta = read_metadata(path)
+                if summary is None and run_meta is None and not any(
+                    artifact(path, name).is_file() for name in ("job.json", "predictions.jsonl")
+                ):
+                    continue
+                record = job_record(path, summary, run_meta)
+            except (OSError, ValueError):
+                continue
+            overall = (summary or {}).get("metrics", {}).get("overall", {})
+            entries.append({
+                **record, "metrics": {key: overall.get(key) for key in METRIC_FIELDS} if overall else None,
+            })
+            sources.extend((summary, run_meta))
+        entries.sort(key=lambda row: (row.get("started_at") or row.get("queued_at") or "", row["run_id"]),
+                     reverse=True)
+        return reply(entries, *sources)
+
+    @app.post("/api/runs")
+    async def start_run(body: dict[str, Any]) -> JSONResponse:
+        system = body.get("system")
+        if not isinstance(system, str) or sum(entry.name == system for entry in config.systems) != 1:
+            raise HTTPException(422, "Select a configured system")
+        options = _generation_options(body)
+        run_id = body.get("run_id")
+        if run_id is None:
+            if options.resume:
+                raise HTTPException(422, "run_id is required to resume")
+            prefix = re.sub(r"[^A-Za-z0-9._+-]+", "-", system)[:64]
+            run_id = f"{prefix}-{datetime.now(UTC):%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
+        if not isinstance(run_id, str):
+            raise HTTPException(422, "run_id must be a string")
+        path = run_path(root, run_id)
+        if (job := manager.jobs.get(run_id)) is not None and job.status in ACTIVE:
+            raise HTTPException(409, "Run already has an active job")
+        if options.resume:
+            directory(run_id)
+        else:
+            try:
+                path.mkdir()
+            except FileExistsError:
+                raise HTTPException(409, "Run already exists. Select resume or choose a new run ID.") from None
+        try:
+            job = manager.enqueue(path, system, options)
+        except OSError:
+            if not options.resume:
+                with suppress(OSError):
+                    path.rmdir()
+            raise
+        return reply({"run_id": run_id, "job_status": job.status}, status_code=202)
+
+    @app.post("/api/runs/{run_id}/cancel")
+    async def cancel(run_id: str) -> JSONResponse:
+        directory(run_id)
+        job = manager.jobs.get(run_id)
+        if job is None or job.status not in ACTIVE:
+            raise HTTPException(409, "Run has no active job")
+        manager.cancel(job)
+        return reply({"run_id": run_id, "job_status": job.status}, status_code=202)
+
+    @app.post("/api/runs/{run_id}/evaluate")
+    async def reevaluate(run_id: str) -> JSONResponse:
+        path = directory(run_id)
+        if (job := manager.jobs.get(run_id)) is not None and job.status in ACTIVE:
+            raise HTTPException(409, "Run already has an active job")
+        if not artifact(path, "predictions.jsonl").is_file():
+            raise HTTPException(409, "Run has no predictions to evaluate")
+        summary, run_meta = read_metadata(path)
+        system = job_record(path, summary, run_meta).get("system")
+        job = manager.enqueue(path, system, None)
+        return reply({"run_id": run_id, "job_status": job.status}, status_code=202)
+
+    @app.get("/api/runs/{run_id}")
+    async def detail(run_id: str) -> JSONResponse:
+        path = directory(run_id)
+        summary, run_meta = read_metadata(path)
+        return reply({"summary": summary, "run_meta": run_meta, "job": job_record(path, summary, run_meta)})
+
+    @app.get("/api/runs/{run_id}/events")
+    async def events(run_id: str) -> StreamingResponse:
+        path = directory(run_id)
+        job = manager.jobs.get(run_id)
+        predictions = prediction_states(path)
+        if job is None:
+            summary, run_meta = read_metadata(path)
+            record = job_record(path, summary, run_meta)
+            history: list[Record] = []
+            sources = (summary, run_meta)
+        else:
+            record = job.record()
+            history = job.progress.copy()
+            sources = ()
+        snapshot = public({**record, "progress": history, "predictions": predictions}, *sources)
+
+        async def stream() -> AsyncIterator[str]:
+            yield _frame("snapshot", snapshot)
+            if job is None:
+                return
+            observed = record["job_status"]
+            cursor = len(history)
+            while observed in ACTIVE:
+                changed = job.changed
+                updates = job.progress[cursor:]
+                cursor += len(updates)
+                current = job.record()
+                for event in updates:
+                    yield _frame("progress", public(event))
+                if current["job_status"] != observed:
+                    observed = current["job_status"]
+                    yield _frame("status", public(current))
+                if observed in ACTIVE:
+                    try:
+                        await asyncio.wait_for(changed.wait(), timeout=15)
+                    except TimeoutError:
+                        yield ": keep-alive\n\n"
+
+        return StreamingResponse(stream(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.get("/api/runs/{run_id}/items/{qid:path}")
+    def item(run_id: str, qid: str) -> JSONResponse:
+        path = directory(run_id)
+        row = read_item(path, "results.jsonl", qid)
+        if row is None:
+            row = read_item(path, "predictions.jsonl", qid)
+            if row is None:
+                raise HTTPException(404, "Question result not found")
+            items, _ = load_dataset(config.dataset.path, config.dataset.field_map)
+            if (gold := next((item for item in items if item.id == qid), None)) is not None:
+                row.update(question=gold.question, difficulty=gold.difficulty, db_host=gold.db_host,
+                           gold_sql=gold.gold_sql)
+        summary, run_meta = read_metadata(path)
+        payload = {key: row[key] for key in ITEM_FIELDS if key in row}
+        trace = trace_summary(path, row.get("trace_path"),
+                              redact=secret_pattern([config_values, summary, run_meta, row]))
+        return reply({**payload, "trace": trace}, summary, run_meta, row)
+
+    def selected_runs(runs: str) -> list[Path]:
+        ids = dict.fromkeys(run_id.strip() for run_id in runs.split(","))
+        if "" in ids:
+            raise HTTPException(422, "Specify evaluated run IDs separated by commas")
+        paths = [directory(run_id) for run_id in ids]
+        if any(not artifact(path, "summary.json").is_file() for path in paths):
+            raise HTTPException(409, "Select runs with completed evaluation results")
+        return paths
+
+    @app.get("/api/compare")
+    def compare(runs: str) -> JSONResponse:
+        paths = selected_runs(runs)
+        loaded = read_report_runs(paths, config_values)
+        ids = [mask_secrets(path.name, redact=redact) for path in paths]
+        return JSONResponse(compare_runs(loaded, ids))
+
+    @app.get("/api/export")
+    def export(runs: str, format: Literal["xlsx", "csv"], background_tasks: BackgroundTasks) -> FileResponse:
+        loaded = read_report_runs(selected_runs(runs), config_values)
+        temp_dir = TemporaryDirectory()
+        try:
+            temp = Path(temp_dir.name)
+            outputs = export_runs(loaded, format, temp / f"benchmark.{format}")
+            if format == "csv":
+                download = temp / "benchmark.zip"
+                with ZipFile(download, "w", ZIP_DEFLATED) as zipped:
+                    for output in outputs:
+                        zipped.write(output, output.name)
+                media_type = "application/zip"
+            else:
+                download = outputs[0]
+                media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            background_tasks.add_task(temp_dir.cleanup)
+            return FileResponse(download, media_type=media_type, filename=download.name)
+        except Exception:
+            temp_dir.cleanup()
+            raise
+
+    @app.get("/", include_in_schema=False)
+    def index() -> FileResponse:
+        return FileResponse(_STATIC / "index.html")
+
+    app.mount("/static", StaticFiles(directory=_STATIC), name="static")
+    return app

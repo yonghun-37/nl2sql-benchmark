@@ -1,0 +1,194 @@
+import asyncio
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from threading import Event
+from typing import Literal
+
+from nl2sql_bench.config import ClickHouseConfig, Config, ConfigError, mask_secrets
+from nl2sql_bench.executor.clickhouse import ClickHouseExecutor, Executor
+from nl2sql_bench.pipeline.evaluate import EvaluationCancelled, EvaluationError, evaluate
+from nl2sql_bench.pipeline.generate import GenerationError, SystemFactory, generate
+from nl2sql_bench.report.load import Record
+from nl2sql_bench.web.storage import InvalidRunPath, artifact, read_object, run_directories, write_job
+
+type JobStatus = Literal["queued", "running", "done", "failed", "cancelled", "interrupted"]
+type ExecutorFactory = Callable[[ClickHouseConfig], Executor]
+
+ACTIVE = {"queued", "running"}
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+@dataclass(frozen=True)
+class GenerationOptions:
+    difficulty: str | None = None
+    limit: int | None = None
+    ids: list[str] | None = None
+    resume: bool = False
+
+
+@dataclass
+class Job:
+    directory: Path
+    system: str | None
+    generation: GenerationOptions | None
+    status: JobStatus = "queued"
+    queued_at: str = field(default_factory=_now)
+    started_at: str | None = None
+    finished_at: str | None = None
+    error: str | None = None
+    progress: list[Record] = field(default_factory=list)
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    cancel_requested: Event = field(default_factory=Event)
+    generation_task: asyncio.Task[Path] | None = None
+
+    def record(self) -> Record:
+        return {
+            "run_id": self.directory.name, "system": self.system, "job_status": self.status,
+            "queued_at": self.queued_at, "started_at": self.started_at, "finished_at": self.finished_at,
+            "error": self.error,
+        }
+
+    def notify(self) -> None:
+        self.changed.set()
+        self.changed = asyncio.Event()
+
+    def add_progress(self, event: Record) -> None:
+        self.progress.append(event)
+        self.notify()
+
+
+class JobManager:
+    """Own the web queue and live progress on the server's event loop."""
+
+    def __init__(
+        self, config: Config, runs_dir: Path, *, redact: re.Pattern[str] | None = None,
+        system_factory: SystemFactory | None = None, executor_factory: ExecutorFactory = ClickHouseExecutor,
+    ) -> None:
+        self.config = config
+        self.runs_dir = runs_dir
+        self.redact = redact
+        self.system_factory = system_factory
+        self.executor_factory = executor_factory
+        self.jobs: dict[str, Job] = {}
+        self._queue: asyncio.Queue[Job | None]
+        self._worker: asyncio.Task[None] | None = None
+        self._stopping = False
+
+    def start(self) -> None:
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
+        for directory in run_directories(self.runs_dir):
+            try:
+                record = read_object(artifact(directory, "job.json"))
+            except (OSError, ValueError):
+                continue
+            if record and record.get("job_status") in ("queued", "running"):
+                record.update(job_status="interrupted", finished_at=_now())
+                write_job(directory, mask_secrets(record, redact=self.redact))
+        self.jobs.clear()
+        self._stopping = False
+        self._queue = asyncio.Queue()
+        self._worker = asyncio.create_task(self._work())
+
+    async def stop(self) -> None:
+        self._stopping = True
+        for job in self.jobs.values():
+            if job.status in ACTIVE:
+                self._request_cancel(job, "interrupted")
+        self._queue.put_nowait(None)
+        if self._worker is not None:
+            await self._worker
+
+    def enqueue(self, directory: Path, system: str | None, generation: GenerationOptions | None) -> Job:
+        job = Job(directory, system, generation)
+        write_job(directory, mask_secrets(job.record(), redact=self.redact))
+        self.jobs[directory.name] = job
+        self._queue.put_nowait(job)
+        return job
+
+    def cancel(self, job: Job) -> None:
+        self._request_cancel(job, "cancelled")
+
+    def _request_cancel(self, job: Job, status: JobStatus) -> None:
+        if job.cancel_requested.is_set():
+            return
+        job.cancel_requested.set()
+        if job.status == "queued":
+            self._finish(job, status)
+        elif job.generation_task is not None:
+            job.generation_task.cancel()
+
+    def _finish(self, job: Job, status: JobStatus, error: str | None = None) -> None:
+        job.status = status
+        job.finished_at = _now()
+        job.error = error
+        self._persist(job)
+
+    def _persist(self, job: Job) -> None:
+        write_job(job.directory, mask_secrets(job.record(), redact=self.redact))
+        job.notify()
+
+    async def _work(self) -> None:
+        while (job := await self._queue.get()) is not None:
+            if job.status == "queued":
+                try:
+                    await self._run(job)
+                except (OSError, InvalidRunPath):
+                    job.status = "failed"
+                    job.finished_at = _now()
+                    job.error = "Could not save job state. Check the runs directory."
+                    job.notify()
+
+    async def _run(self, job: Job) -> None:
+        job.status = "running"
+        job.started_at = _now()
+        self._persist(job)
+        try:
+            options = job.generation
+            if options is not None:
+                assert job.system is not None
+                for name in ("run_meta.json", "predictions.jsonl", "traces"):
+                    artifact(job.directory, name)
+                job.generation_task = asyncio.create_task(generate(
+                    self.config, job.system, run_id=job.directory.name, runs_dir=self.runs_dir,
+                    resume=options.resume, limit=options.limit, difficulty=options.difficulty, ids=options.ids,
+                    on_progress=job.add_progress, system_factory=self.system_factory, reserved_run_dir=True,
+                ))
+                try:
+                    await job.generation_task
+                finally:
+                    job.generation_task = None
+
+            if job.cancel_requested.is_set():
+                raise EvaluationCancelled
+            for name in ("run_meta.json", "predictions.jsonl", "summary.json", "results.jsonl"):
+                artifact(job.directory, name)
+            loop = asyncio.get_running_loop()
+
+            def progress(event: Record) -> None:
+                loop.call_soon_threadsafe(job.add_progress, event)
+
+            def score() -> Record:
+                return evaluate(
+                    self.config, job.directory, self.executor_factory(self.config.clickhouse),
+                    on_progress=progress, should_cancel=job.cancel_requested.is_set,
+                    prompt_in_run_only=True,
+                )
+
+            summary = await asyncio.to_thread(score)
+            job.system = summary["meta"]["system"] or job.system
+        except (asyncio.CancelledError, EvaluationCancelled):
+            self._finish(job, "interrupted" if self._stopping else "cancelled")
+        except (ConfigError, EvaluationError, GenerationError) as exc:
+            self._finish(job, "failed", mask_secrets(str(exc), redact=self.redact))
+        except OSError:
+            self._finish(job, "failed", "Could not read or write benchmark files. Check the configured paths.")
+        except Exception:
+            self._finish(job, "failed", "Benchmark failed. Check the system, dataset, and ClickHouse configuration.")
+        else:
+            self._finish(job, "done")

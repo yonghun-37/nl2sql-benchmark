@@ -10,3 +10,6 @@ Scope: DESIGN.md §12.3, against the API from ticket 08. Follow the visual spec 
 - Compare view: leaderboard (Benchmark Index large in Plex Mono), difficulty bars (inline SVG), mismatch distribution, answer-sheet matrix (rows questions, columns runs) with filters and virtual scroll/pagination, detail panel (gold vs pred SQL side by side with simple token diff highlight, reason, row counts, tool-call timeline), XLSX/CSV export buttons.
 - Accessibility: keyboard navigation in grid (arrow keys), visible focus, aria-labels on bubbles, reduced motion, AA contrast, ≤1024px collapses left rail.
 - Verify with headless Chromium screenshots of `#/new`, a running run (fake), and `#/compare` at 1440px and 390px wide; save them under `docs/specs/web-ui/` and mention them in Notes. Tests: static files have no http(s) asset URLs; app serves index and assets.
+
+## Fix from review of 08 (backend, do first)
+- Web evaluate currently scores one question at a time. Restore `concurrency`-bounded parallel scoring (same as CLI); for cancellation, stop submitting new items once cancel is requested and let in-flight ones finish. Keep per-item progress events. Add a test.

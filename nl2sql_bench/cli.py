@@ -52,6 +52,11 @@ def _build_parser() -> argparse.ArgumentParser:
     export.add_argument("--format", choices=("csv", "xlsx", "jsonl"), required=True)
     export.add_argument("--out", required=True)
 
+    serve = commands.add_parser("serve", help="Serve the local benchmark web app")
+    serve.add_argument("--config", required=True)
+    serve.add_argument("--runs-dir", default="runs")
+    serve.add_argument("--port", type=int, default=8765)
+
     return parser
 
 
@@ -160,6 +165,25 @@ def _report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from nl2sql_bench.web.app import create_app
+
+    if not 1 <= args.port <= 65535:
+        print("Port must be between 1 and 65535", file=sys.stderr)
+        return 1
+    try:
+        app = create_app(args.config, args.runs_dir)
+    except (ConfigError, OSError) as exc:
+        print(f"Could not start the web app. {exc}", file=sys.stderr)
+        return 1
+    host = "127.0.0.1"
+    print(f"http://{host}:{args.port}", flush=True)
+    uvicorn.run(app, host=host, port=args.port, workers=1, proxy_headers=False, access_log=False)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.command == "validate":
@@ -170,6 +194,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _generate(args)
     if args.command == "mcp-tools":
         return _mcp_tools(args.config, args.system)
+    if args.command == "serve":
+        return _serve(args)
 
     return _report(args)
 

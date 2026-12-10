@@ -4,21 +4,25 @@ import json
 import os
 import re
 from collections import Counter
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractAsyncContextManager, contextmanager
 from dataclasses import asdict
 from datetime import datetime
 from math import isfinite
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import Any, BinaryIO
 from urllib.parse import quote
 
-from nl2sql_bench.config import Config, mask_secrets, require_resolved, secret_pattern
+from nl2sql_bench.config import Config, SystemConfig, mask_secrets, require_resolved, secret_pattern
 from nl2sql_bench.dataset import dataset_hash, filter_items, load_dataset
 from nl2sql_bench.systems.base import NL2SQLSystem, build_system
 from nl2sql_bench.systems.llm_mcp import LLMMCPSystem
 from nl2sql_bench.types import GenerationTrace, GoldenItem, Prediction, Question
+
+
+type SystemFactory = Callable[[SystemConfig], AbstractAsyncContextManager[NL2SQLSystem]]
 
 
 class GenerationError(ValueError):
@@ -26,12 +30,13 @@ class GenerationError(ValueError):
 
 
 def _write_json(path: Path, record: dict[str, Any]) -> None:
-    staged = path.with_suffix(".tmp")
-    staged.write_text(
-        json.dumps(record, ensure_ascii=False, allow_nan=False, indent=2) + "\n",
-        encoding="utf-8", errors="backslashreplace",
-    )
-    staged.replace(path)
+    with TemporaryDirectory(dir=path.parent) as directory:
+        staged = Path(directory) / path.name
+        staged.write_text(
+            json.dumps(record, ensure_ascii=False, allow_nan=False, indent=2) + "\n",
+            encoding="utf-8", errors="backslashreplace",
+        )
+        staged.replace(path)
 
 
 def _completed_ids(output: BinaryIO, run_id: str, system: str) -> set[str]:
@@ -61,8 +66,12 @@ def _completed_ids(output: BinaryIO, run_id: str, system: str) -> set[str]:
 
 
 @contextmanager
-def _locked_predictions(path: Path) -> Iterator[BinaryIO]:
-    with path.open("a+b") as output:
+def _locked_predictions(path: Path, *, resume: bool) -> Iterator[BinaryIO]:
+    try:
+        output = path.open("a+b" if resume else "x+b")
+    except FileExistsError:
+        raise GenerationError("Predictions already exist. Use --resume or choose a new --run-id") from None
+    with output:
         try:
             if os.name == "nt":
                 import msvcrt
@@ -124,6 +133,8 @@ async def generate(
     config: Config, system_name: str, *, run_id: str | None = None, resume: bool = False,
     limit: int | None = None, difficulty: str | None = None, ids: Sequence[str] | None = None,
     runs_dir: str | Path = "runs",
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
+    system_factory: SystemFactory | None = None, reserved_run_dir: bool = False,
 ) -> Path:
     """Generate and append predictions to one run directory."""
     matches = [system for system in config.systems if system.name == system_name]
@@ -154,7 +165,7 @@ async def generate(
     redact = secret_pattern(asdict(config))
     run_dir = Path(runs_dir) / run_id
 
-    async with build_system(system_config) as system:
+    async with (system_factory or build_system)(system_config) as system:
         metadata = {
             "run_id": run_id, "system": system_name,
             "model": mask_secrets(system_config.llm.model, redact=redact),
@@ -168,16 +179,17 @@ async def generate(
             metadata["hidden_tools"] = mask_secrets(system.hidden_tools, redact=redact)
             metadata["mcp_tools_hash"] = system.mcp_tools_hash
         try:
-            run_dir.mkdir(parents=True, exist_ok=resume)
+            run_dir.mkdir(parents=True, exist_ok=resume or reserved_run_dir)
         except FileExistsError:
             raise GenerationError(f"Run {run_id} already exists. Use --resume or choose a new --run-id") from None
-        with _locked_predictions(run_dir / "predictions.jsonl") as output:
+        with _locked_predictions(run_dir / "predictions.jsonl", resume=resume) as output:
             completed = _completed_ids(output, run_id, system_name) if resume else set()
             _save_run_meta(run_dir / "run_meta.json", metadata, resume)
             (run_dir / "traces").mkdir(exist_ok=True)
+            pending = [item for item in selected if item.id not in completed]
             await _generate_pending(
-                system, [item for item in selected if item.id not in completed], output,
-                run_dir, concurrency, item_timeout, trace_limit, redact,
+                system, pending, output, run_dir, concurrency, item_timeout, trace_limit, redact,
+                on_progress, already_done=len(selected) - len(pending),
             )
     return run_dir
 
@@ -185,11 +197,12 @@ async def generate(
 async def _generate_pending(
     system: NL2SQLSystem, items: list[GoldenItem], output: BinaryIO, run_dir: Path,
     concurrency: int, item_timeout: float, trace_limit: int, redact: re.Pattern[str] | None,
+    on_progress: Callable[[dict[str, Any]], None] | None, already_done: int,
 ) -> None:
     semaphore = asyncio.Semaphore(concurrency)
     tasks = [asyncio.create_task(_solve(system, item, semaphore, item_timeout)) for item in items]
     try:
-        for task in asyncio.as_completed(tasks):
+        for done, task in enumerate(asyncio.as_completed(tasks), start=already_done + 1):
             item_id, prediction, trace, latency_ms = await task
             filename = quote(item_id, safe="", errors="surrogatepass")
             if len(filename) > 240:
@@ -223,6 +236,11 @@ async def _generate_pending(
                 "utf-8", errors="backslashreplace",
             ))
             output.flush()
+            if on_progress is not None:
+                on_progress({
+                    "phase": "generate", "id": item_id, "status": prediction.status,
+                    "done": done, "total": already_done + len(items),
+                })
     finally:
         for task in tasks:
             if not task.done():

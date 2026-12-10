@@ -132,3 +132,4 @@ nlb report --runs runs/compare-a runs/compare-b --out reports/comparison.html
 | `nlb run` | `--config PATH --system NAME` 및 `generate`와 동일한 선택 옵션 | 생성과 채점을 순서대로 실행한다. |
 | `nlb report` | `--runs DIR [DIR ...] --out PATH` | 채점된 실행을 비교하는 단일 HTML 대시보드를 만든다. |
 | `nlb export` | `--runs DIR [DIR ...] --format FORMAT --out PATH` | `xlsx`, `csv`, `jsonl` 중 지정한 형식으로 내보낸다. CSV는 `_results.csv`와 `_summary.csv`를 생성한다. |
+| `nlb serve` | `--config PATH` `[--runs-dir DIR]` `[--port PORT]` | `127.0.0.1:8765`에서 평가 API와 임시 페이지를 제공한다. |
