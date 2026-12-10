@@ -1,19 +1,26 @@
 import argparse
 import asyncio
+import re
 import sys
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import asdict
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import uuid4
 
-from nl2sql_bench.config import ConfigError, SystemConfig, load_config, mask_secrets, secret_pattern
+from nl2sql_bench.config import Config, ConfigError, SystemConfig, load_config, mask_secrets, secret_pattern
 from nl2sql_bench.dataset import load_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
 from nl2sql_bench.pipeline.evaluate import evaluate
 from nl2sql_bench.pipeline.generate import generate
+from nl2sql_bench.questions import preset_list, question_presets
 from nl2sql_bench.report.dashboard import build_dashboard
 from nl2sql_bench.report.export import export_runs
 from nl2sql_bench.report.load import load_runs
+from nl2sql_bench.run_spec import benchmark_items, prepare_run
 from nl2sql_bench.scoring.metrics import order_difficulties
+from nl2sql_bench.settings import DEFAULT_SETTINGS_PATH, SettingsStore
 from nl2sql_bench.systems.base import open_system_mcp
 
 
@@ -28,12 +35,21 @@ def _build_parser() -> argparse.ArgumentParser:
     for command, help_text in (("generate", "Generate SQL predictions"), ("run", "Generate and score SQL predictions")):
         generate_command = commands.add_parser(command, help=help_text)
         generate_command.add_argument("--config", required=True)
-        generate_command.add_argument("--system", required=True)
+        system = generate_command
+        questions = generate_command
+        if command == "run":
+            system = generate_command.add_mutually_exclusive_group(required=True)
+            system.add_argument("--model", help="Settings connection ID and model ID, as CONN/MODEL")
+            questions = generate_command.add_mutually_exclusive_group()
+            questions.add_argument("--preset", help="Question preset name")
+            generate_command.add_argument("--mcp", help="Comma-separated MCP server IDs using their default tools")
+            generate_command.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
+        system.add_argument("--system", required=command == "generate")
         generate_command.add_argument("--run-id")
         generate_command.add_argument("--resume", action="store_true")
         generate_command.add_argument("--limit", type=int)
         generate_command.add_argument("--difficulty")
-        generate_command.add_argument("--ids", help="Comma-separated question IDs")
+        questions.add_argument("--ids", help="Comma-separated question IDs")
 
     evaluate = commands.add_parser("evaluate", help="Score SQL predictions")
     evaluate.add_argument("--config", required=True)
@@ -55,7 +71,12 @@ def _build_parser() -> argparse.ArgumentParser:
     serve = commands.add_parser("serve", help="Serve the local benchmark web app")
     serve.add_argument("--config", required=True)
     serve.add_argument("--runs-dir", default="runs")
+    serve.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
     serve.add_argument("--port", type=int, default=8765)
+
+    presets = commands.add_parser("presets", help="List question presets and their question counts")
+    presets.add_argument("--config", required=True)
+    presets.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
 
     return parser
 
@@ -113,20 +134,78 @@ def _evaluate(config_path: str, run_dir: str) -> int:
 
 
 def _generate(args: argparse.Namespace) -> int:
+    store = None
+    config = None
     try:
         config = load_config(args.config)
-        ids = [item_id.strip() for item_id in args.ids.split(",") if item_id.strip()] if args.ids is not None else None
-        run_dir = asyncio.run(generate(
-            config, args.system, run_id=args.run_id, resume=args.resume, limit=args.limit,
-            difficulty=args.difficulty, ids=ids,
-        ))
+        if args.command == "run" and args.model is not None:
+            store = SettingsStore(args.settings, args.config)
+            run_dir = asyncio.run(_generate_from_spec(args, config, store))
+        else:
+            if args.command == "run" and (args.mcp is not None or args.preset is not None):
+                raise ConfigError("--mcp and --preset require --model")
+            ids = (
+                [item_id.strip() for item_id in args.ids.split(",") if item_id.strip()]
+                if args.ids is not None else None
+            )
+            run_dir = asyncio.run(generate(
+                config, args.system, run_id=args.run_id, resume=args.resume, limit=args.limit,
+                difficulty=args.difficulty, ids=ids,
+            ))
     except (OSError, ValueError) as exc:
-        print(f"Generation failed. {exc}", file=sys.stderr)
+        sources = [asdict(config)] if config is not None else []
+        if store is not None:
+            sources.extend(store.redaction_sources())
+        detail = mask_secrets(str(exc), redact=secret_pattern(sources))
+        print(f"Generation failed. {detail}", file=sys.stderr)
         return 1
 
     print(f"Wrote predictions.jsonl to {run_dir}")
     if args.command == "run":
         return _evaluate(args.config, str(run_dir))
+    return 0
+
+
+async def _generate_from_spec(args: argparse.Namespace, config: Config, store: SettingsStore) -> Path:
+    connection_id, _, model_id = args.model.partition("/")
+    if not connection_id or not model_id:
+        raise ConfigError("--model must use CONN/MODEL")
+    if args.limit is not None and args.limit < 0:
+        raise ConfigError("--limit must be non-negative")
+    if args.resume and args.run_id is None:
+        raise ConfigError("--resume requires --run-id")
+    servers = [] if args.mcp is None else [{"server_id": server.strip()} for server in args.mcp.split(",")]
+    questions = {}
+    if args.preset is not None:
+        questions["preset"] = args.preset
+    if args.ids is not None:
+        questions["ids"] = args.ids
+    if args.difficulty is not None:
+        questions["difficulty"] = [args.difficulty]
+    run = await prepare_run(config, store, {
+        "model": {"connection_id": connection_id, "model_id": model_id}, "mcp": servers, "questions": questions,
+    }, question_limit=args.limit)
+    prefix = re.sub(r"[^A-Za-z0-9._+-]+", "-", run.system.name)[:64]
+    run_id = args.run_id if args.run_id is not None else f"{prefix}-{datetime.now(UTC):%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
+    redact = secret_pattern([asdict(config), asdict(run.system), *store.redaction_sources()])
+    if any(mask_secrets(value, redact=redact) != value for value in (run.system.name, run_id)):
+        raise ConfigError("Choose a run name and ID that do not contain credentials")
+    return await generate(config, run.system.name, run_id=run_id, resume=args.resume, prepared=run)
+
+
+def _presets(args: argparse.Namespace) -> int:
+    try:
+        config = load_config(args.config)
+        store = SettingsStore(args.settings, args.config)
+        settings = store.load()
+        presets = question_presets(config.question_presets, settings["question_presets"])
+        rows = preset_list(benchmark_items(config), presets)
+    except (OSError, ValueError) as exc:
+        print(f"Could not list question presets. {exc}", file=sys.stderr)
+        return 1
+    redact = secret_pattern([asdict(config), *store.redaction_sources(settings)])
+    for row in rows:
+        print(f"{mask_secrets(row['name'], redact=redact)}: {row['count']}")
     return 0
 
 
@@ -174,7 +253,8 @@ def _serve(args: argparse.Namespace) -> int:
         print("Port must be between 1 and 65535", file=sys.stderr)
         return 1
     try:
-        app = create_app(args.config, args.runs_dir)
+        app = create_app(args.config, args.runs_dir, settings_path=args.settings)
+        SettingsStore(args.settings, args.config).load()
     except (ConfigError, OSError) as exc:
         print(f"Could not start the web app. {exc}", file=sys.stderr)
         return 1
@@ -196,6 +276,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _mcp_tools(args.config, args.system)
     if args.command == "serve":
         return _serve(args)
+    if args.command == "presets":
+        return _presets(args)
 
     return _report(args)
 

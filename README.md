@@ -112,6 +112,22 @@ nlb report --runs runs/compare-a runs/compare-b --out reports/comparison.html
 
 `nlb serve --config configs/local.yaml`을 실행하고 브라우저에서 `127.0.0.1:8765`를 연다. **새 평가**에서 시스템과 문항 범위를 지정하면 답안지에 진행 상태가 표시된다. 실행 기록에서 채점이 끝난 실행을 선택해 리더보드와 문항별 판정을 비교할 수 있다. 비교 화면에서 XLSX 통합 문서나 CSV 결과와 요약을 담은 ZIP을 내려받을 수 있다.
 
+### 연결, MCP 서버, 문항 프리셋
+
+`nlb serve`는 프로젝트의 `.nlb/settings.json`을 처음 만들 때 YAML `systems`에서 OpenAI 호환 연결과 MCP 서버 설정을 가져온다. 연결과 서버의 ID는 가져온 시스템 이름에서 파생된다. `serve`, `run --model`, `presets`에 `--settings PATH`를 지정하면 같은 별도 설정 파일을 사용할 수 있다. 새 디렉터리와 파일 권한은 각각 `700`, `600`이다. 비밀값은 `${LITELLM_API_KEY}`처럼 참조로 저장할 수 있으며 연결을 사용할 때 프로세스 환경변수와 `.env`에서 찾는다.
+
+설정 API는 `/api/settings/connections`와 `/api/settings/mcp`에서 항목을 관리하고 각 항목의 `/verify`에서 모델이나 도구 목록을 확인한다. `/api/models?refresh=1`은 5분 캐시를 건너뛴다. 수정 시 빈 API 키, 토큰, 추가 헤더 값은 저장값을 유지한다. API 응답에는 저장 여부와 환경변수 이름이 표시된다. 쓰기 요청에는 localhost Host와 `X-NLB: 1` 헤더가 필요하다.
+
+`nlb presets`에서 프리셋 이름과 해석된 문항 수를 확인한다. 아래 명령의 첫 `gpt-x-om`은 가져온 연결 ID이고 마지막 `gpt-x`는 모델 ID다. `--mcp`에 서버 ID를 쉼표로 나열하면 각 서버의 기본 허가 도구를 사용한다. 이 옵션을 생략하면 모델만 사용한다.
+
+```bash
+nlb presets --config configs/local.yaml
+nlb run --config configs/local.yaml --model gpt-x-om/gpt-x --mcp gpt-x-om --preset '스모크 테스트'
+nlb run --config configs/local.yaml --model gpt-x-om/gpt-x --ids q0001,q0002
+```
+
+사용자 프리셋은 YAML의 `question_presets` 또는 설정 API로 저장한다. 실행의 `run_meta.json`에는 모델 파라미터, 프롬프트, 허가 도구와 서버별 카탈로그 해시, 해석된 문항 ID, 프리셋 정보가 기록된다. 현재 웹 화면에서는 YAML 시스템을 사용하며 새 설정 화면은 티켓 12에서 연결한다.
+
 ## 5. 채점 기준
 
 - **EX(실행 정확도)**는 채점 대상 중 예측 SQL과 정답 SQL의 실행 결과가 일치한 비율이다. 정답 SQL 실행에 실패한 문항은 EX 분모에서 제외하고 `gold_error`로 집계한다.
@@ -123,7 +139,7 @@ nlb report --runs runs/compare-a runs/compare-b --out reports/comparison.html
 ## 6. 보안 및 데이터 보관
 
 - 풀이 모델은 ClickHouse 접속정보나 쿼리 실행 도구를 받지 않는다. 정답 SQL 검증과 채점에서만 읽기 전용 ClickHouse 계정과 실행 시간 제한을 사용한다.
-- `data/`의 실제 골든셋, `runs/`, `reports/`, `.env`, `configs/local*.yaml`은 Git에 커밋하지 않는다. 결과와 트레이스에도 실제 질문, SQL, 도구 응답이 포함될 수 있으므로 사내 PC에 보관한다. 저장소에는 합성 샘플 `data/sample_golden.jsonl`만 둔다.
+- `data/`의 실제 골든셋, `runs/`, `reports/`, `.env`, `.nlb/`, `configs/local*.yaml`은 Git에 커밋하지 않는다. 결과와 트레이스에도 실제 질문, SQL, 도구 응답이 포함될 수 있으므로 사내 PC에 보관한다. 저장소에는 합성 샘플 `data/sample_golden.jsonl`만 둔다.
 
 ## 명령 참조
 
@@ -133,7 +149,8 @@ nlb report --runs runs/compare-a runs/compare-b --out reports/comparison.html
 | `nlb mcp-tools` | `--config PATH --system NAME` | 해당 시스템에 노출되는 OpenMetadata 도구를 확인한다. |
 | `nlb generate` | `--config PATH --system NAME` `[--run-id ID]` `[--resume]` `[--limit N]` `[--difficulty LEVEL]` `[--ids ID1,ID2]` | SQL을 생성해 `runs/<id>/predictions.jsonl`에 저장한다. |
 | `nlb evaluate` | `--config PATH --run runs/<id>` | 기존 또는 외부에서 만든 예측 파일을 채점해 `results.jsonl`과 `summary.json`을 작성한다. |
-| `nlb run` | `--config PATH --system NAME` 및 `generate`와 동일한 선택 옵션 | 생성과 채점을 순서대로 실행한다. |
+| `nlb run` | `--config PATH`, `--system NAME` 또는 `--model CONN/MODEL [--mcp IDS] [--settings PATH] [--preset NAME]`, 공통 문항 선택 옵션 | 생성과 채점을 순서대로 실행한다. |
+| `nlb presets` | `--config PATH` `[--settings PATH]` | 프리셋과 현재 골든셋에서 선택되는 문항 수를 표시한다. |
 | `nlb report` | `--runs DIR [DIR ...] --out PATH` | 채점된 실행을 비교하는 단일 HTML 대시보드를 만든다. |
 | `nlb export` | `--runs DIR [DIR ...] --format FORMAT --out PATH` | `xlsx`, `csv`, `jsonl` 중 지정한 형식으로 내보낸다. CSV는 `_results.csv`와 `_summary.csv`를 생성한다. |
-| `nlb serve` | `--config PATH` `[--runs-dir DIR]` `[--port PORT]` | `127.0.0.1:8765`에서 평가 실행, 실시간 답안지, 결과 비교 및 내보내기를 제공한다. |
+| `nlb serve` | `--config PATH` `[--settings PATH]` `[--runs-dir DIR]` `[--port PORT]` | `127.0.0.1:8765`에서 평가 실행, 실시간 답안지, 결과 비교 및 내보내기를 제공한다. |

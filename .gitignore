@@ -1,5 +1,6 @@
 .venv/
 .env
+.nlb/
 configs/local*.yaml
 runs/
 reports/

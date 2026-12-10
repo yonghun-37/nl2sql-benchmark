@@ -17,6 +17,7 @@ from urllib.parse import quote
 
 from nl2sql_bench.config import Config, SystemConfig, mask_secrets, require_resolved, secret_pattern
 from nl2sql_bench.dataset import dataset_hash, filter_items, load_dataset
+from nl2sql_bench.run_spec import PreparedRun
 from nl2sql_bench.systems.base import NL2SQLSystem, build_system
 from nl2sql_bench.systems.llm_mcp import LLMMCPSystem
 from nl2sql_bench.types import GenerationTrace, GoldenItem, Prediction, Question
@@ -110,6 +111,20 @@ def _save_run_meta(path: Path, metadata: dict[str, Any], resume: bool) -> None:
     _write_json(path, metadata)
 
 
+def _system_snapshot(config: SystemConfig, redact: re.Pattern[str] | None) -> dict[str, Any]:
+    snapshot = asdict(config)
+    # Keep the legacy serialized defaults so existing run metadata still matches on resume.
+    if not config.llm.headers:
+        del snapshot["llm"]["headers"]
+    if not config.llm.api_key_optional:
+        del snapshot["llm"]["api_key_optional"]
+    if not config.mcp_servers:
+        del snapshot["mcp_servers"]
+    if config.mcp is not None and config.mcp.auth == "bearer":
+        del snapshot["mcp"]["auth"]
+    return mask_secrets(snapshot, redact=redact, label_maps={"mcp_servers"})
+
+
 async def _solve(
     system: NL2SQLSystem, item: GoldenItem, semaphore: asyncio.Semaphore, item_timeout: float,
 ) -> tuple[str, Prediction, GenerationTrace, int]:
@@ -134,13 +149,17 @@ async def generate(
     limit: int | None = None, difficulty: str | None = None, ids: Sequence[str] | None = None,
     runs_dir: str | Path = "runs",
     on_progress: Callable[[dict[str, Any]], None] | None = None,
-    system_factory: SystemFactory | None = None, reserved_run_dir: bool = False,
+    system_factory: SystemFactory | None = None, reserved_run_dir: bool = False, prepared: PreparedRun | None = None,
 ) -> Path:
     """Generate and append predictions to one run directory."""
-    matches = [system for system in config.systems if system.name == system_name]
-    if len(matches) != 1:
-        raise GenerationError(f"Expected one configured system named {system_name}")
-    system_config = matches[0]
+    if prepared is None:
+        matches = [system for system in config.systems if system.name == system_name]
+        if len(matches) != 1:
+            raise GenerationError(f"Expected one configured system named {system_name}")
+        system_config = matches[0]
+    else:
+        system_config = prepared.system
+        ids = prepared.spec.questions.ids
     require_resolved((config.concurrency, config.trace, system_config.item_timeout_s))
     try:
         concurrency = int(str(config.concurrency))
@@ -162,14 +181,16 @@ async def generate(
     if errors:
         raise GenerationError(f"Golden dataset has {len(errors)} error(s). {errors[0]}")
     selected = filter_items(items, limit=limit, difficulty=difficulty, ids=ids)
-    redact = secret_pattern(asdict(config))
+    if prepared is not None and [item.id for item in selected] != prepared.spec.questions.ids:
+        raise GenerationError("The selected questions changed after submission. Resolve the question set again.")
+    redact = secret_pattern([asdict(config), asdict(system_config)])
     run_dir = Path(runs_dir) / run_id
 
     async with (system_factory or build_system)(system_config) as system:
         metadata = {
             "run_id": run_id, "system": system_name,
             "model": mask_secrets(system_config.llm.model, redact=redact),
-            "system_config": mask_secrets(asdict(system_config), redact=redact),
+            "system_config": _system_snapshot(system_config, redact),
             "prompt_hash": system.prompt_hash, "schema_hash": system.schema_hash,
             "dataset_hash": dataset_hash(config.dataset.path),
             "dataset_field_map": config.dataset.field_map,
@@ -178,6 +199,9 @@ async def generate(
         if isinstance(system, LLMMCPSystem):
             metadata["hidden_tools"] = mask_secrets(system.hidden_tools, redact=redact)
             metadata["mcp_tools_hash"] = system.mcp_tools_hash
+        if prepared is not None:
+            hashes = system.catalog_hashes if isinstance(system, LLMMCPSystem) else None
+            metadata.update(prepared.metadata(redact, catalog_hashes=hashes))
         try:
             run_dir.mkdir(parents=True, exist_ok=resume or reserved_run_dir)
         except FileExistsError:

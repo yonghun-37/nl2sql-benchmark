@@ -13,4 +13,5 @@ NL2SQL 시스템을 ClickHouse 골든셋으로 평가하고 결과를 파일로 
 - `nlb report`는 채점이 끝난 실행을 한국어 오프라인 HTML 대시보드로 비교한다. `nlb export`는 결과를 CSV, XLSX, JSONL로 내보낸다. [티켓 06 구현 기록](specs/report-dashboard/result.md)
 - 난이도별 집계와 보고서는 설정에 지정된 순서를 따르며, `summary.json`에 해당 순서를 저장한다. [티켓 07 구현 기록](specs/report-dashboard/difficulty-order.md)
 - `nlb serve`는 루프백 주소에서 평가 실행, SSE 실시간 답안지, 실행 간 비교, SQL 상세, XLSX·CSV 내보내기를 제공한다. 웹 채점은 설정된 동시성을 사용하며 취소 시 시작한 문항의 채점을 마친다. [티켓 08 백엔드 구현 기록](specs/web-backend/result.md), [티켓 09·10 화면 및 검증 기록](specs/web-ui/result.md)
+- 설정 API와 `nlb run --model`은 같은 실행 사양으로 연결, 여러 MCP 서버와 허가 도구, 문항 프리셋을 조합한다. 실행 사양과 서버별 도구 카탈로그 해시는 실행 메타데이터에 저장된다. 새 설정 화면과 평가 폼은 티켓 12 범위다. [티켓 11 구현 기록](specs/settings-backend/result.md)
 - 로컬 검증 명령과 구현 세부 사항은 [티켓 01 구현 기록](specs/project-skeleton/result.md)에 있다.

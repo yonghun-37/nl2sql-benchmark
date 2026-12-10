@@ -9,7 +9,10 @@ from nl2sql_bench.config import mask_secrets
 from nl2sql_bench.report.load import Record
 
 _RUN_ID = re.compile(r"[A-Za-z0-9._+-]+")
-_LABEL_MAPS = {"by_db_host", "by_difficulty", "difficulty_weights", "hosts", "mismatch_reasons", "tool_calls_by_name"}
+_LABEL_MAPS = {
+    "by_db_host", "by_difficulty", "difficulty_weights", "hosts", "mismatch_reasons", "tool_calls_by_name",
+    "cells", "per_run_counts", "counts_by_difficulty", "mcp_catalog_hashes", "mcp_servers",
+}
 
 
 class InvalidRunPath(ValueError):
@@ -57,8 +60,12 @@ def mask_run_data(value: Any, redact: re.Pattern[str] | None) -> Any:
 
 
 def write_job(directory: Path, record: Record) -> None:
-    path = artifact(directory, "job.json")
+    write_run_object(directory, "job.json", record)
+
+
+def write_run_object(directory: Path, name: str, record: Record) -> None:
+    path = artifact(directory, name)
     with TemporaryDirectory(dir=directory) as temp:
         staged = Path(temp) / path.name
-        staged.write_text(json.dumps(record, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
+        staged.write_text(json.dumps(record, ensure_ascii=True, allow_nan=False, indent=2) + "\n", encoding="utf-8")
         staged.replace(path)

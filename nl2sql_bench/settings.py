@@ -62,19 +62,19 @@ def _write_lock(path: Path) -> Iterator[None]:
 
 
 def _write_settings(path: Path, data: Record) -> None:
-    with NamedTemporaryFile(
+    output = NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False,
-    ) as output:
-        staged = Path(output.name)
-        try:
-            with output:
-                json.dump(data, output, ensure_ascii=True, allow_nan=False, indent=2)
-                output.write("\n")
-                output.flush()
-                os.fsync(output.fileno())
-            staged.replace(path)
-        finally:
-            staged.unlink(missing_ok=True)
+    )
+    staged = Path(output.name)
+    try:
+        with output:
+            json.dump(data, output, ensure_ascii=True, allow_nan=False, indent=2)
+            output.write("\n")
+            output.flush()
+            os.fsync(output.fileno())
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def _next_id(entries: list[Record], name: str) -> str:
@@ -92,14 +92,24 @@ def _import_settings(config_path: Path) -> Record:
     config = load_config(config_path, resolve=False)
     connections: list[Record] = []
     servers: list[Record] = []
+
+    def add(entries: list[Record], registry: str, fields: Record, name: str) -> None:
+        entry = {**_REGISTRIES[registry], **fields, "id": _next_id(entries, name), "name": name}
+        try:
+            _validate_entry(entry, registry)
+        except ConfigError:
+            # Legacy configurations can use URLs and values the registry cannot store.
+            return
+        entries.append(entry)
+
     for system in config.systems:
+        if not isinstance(system.name, str) or not system.name.strip():
+            continue
         llm, mcp = system.llm, system.mcp
         if llm.provider == "openai_compat" and llm.base_url:
             fields = {"base_url": llm.base_url, "api_key": llm.api_key or "", "headers": llm.headers}
             if not any(all(entry[key] == value for key, value in fields.items()) for entry in connections):
-                connections.append({
-                    **_CONNECTION, **fields, "id": _next_id(connections, system.name), "name": system.name,
-                })
+                add(connections, "connections", fields, system.name)
         if mcp is not None:
             fields = {
                 "url": mcp.url, "token": mcp.token or "", "auth": mcp.auth if mcp.token else "none",
@@ -108,12 +118,14 @@ def _import_settings(config_path: Path) -> Record:
             entry = next(
                 (entry for entry in servers if all(entry[key] == value for key, value in fields.items())), None,
             )
-            default_tools = [tool for tool in mcp.tool_allowlist or [] if tool not in mcp.tool_denylist]
+            try:
+                allowed = string_list(mcp.tool_allowlist if mcp.tool_allowlist is not None else [], "tool_allowlist")
+                denied = string_list(mcp.tool_denylist, "tool_denylist")
+            except ConfigError:
+                continue
+            default_tools = [tool for tool in allowed if tool not in denied]
             if entry is None:
-                servers.append({
-                    **_SERVER, **fields, "id": _next_id(servers, system.name), "name": system.name,
-                    "default_tools": default_tools,
-                })
+                add(servers, "mcp_servers", {**fields, "default_tools": default_tools}, system.name)
             else:
                 entry["default_tools"] = list(dict.fromkeys([*entry["default_tools"], *default_tools]))
     return {
@@ -169,18 +181,19 @@ def _validate_entry(entry: Record, registry: str) -> None:
         raise ConfigError("auth must be none or bearer")
 
 
-def public_entry(entry: Record, registry: str) -> Record:
+def public_entry(entry: Record, registry: str, redact: re.Pattern[str] | None) -> Record:
     """Return credential status without exposing the stored values."""
     key = "api_key" if registry == "connections" else "token"
 
     def status(value: str) -> Record:
         match = _ENV_REF.fullmatch(value)
-        return {"set": bool(value), "env": match[1] if match else None}
+        return {"set": bool(value), "env": mask_secrets(match[1], redact=redact) if match else None}
 
-    public = {name: value for name, value in entry.items() if name not in {key, "headers", "tool_denylist"}}
+    fields = (_REGISTRIES[registry].keys() | {"id"}) - {key, "headers", "tool_denylist"}
+    public = mask_secrets({name: entry[name] for name in sorted(fields)}, redact=redact)
     public[key] = status(entry[key])
     if registry == "connections":
-        public["headers"] = {name: status(value) for name, value in entry["headers"].items()}
+        public["headers"] = {mask_secrets(name, redact=redact): status(value) for name, value in entry["headers"].items()}
     return public
 
 
@@ -240,6 +253,16 @@ class SettingsStore:
         resolved = resolve_env(value)
         require_resolved(resolved)
         return resolved
+
+    def redaction_sources(self, settings: Record | None = None) -> list[Record]:
+        try:
+            raw = self.read() if settings is None else settings
+        except (OSError, ConfigError):
+            return []
+        try:
+            return [raw, resolve_env(raw)]
+        except ConfigError:
+            return [raw]
 
     def edit(self, registry: str, body: Record, entry_id: str | None = None) -> Record:
         defaults = _REGISTRIES[registry]

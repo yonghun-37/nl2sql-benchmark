@@ -159,7 +159,8 @@ def test_serve_prints_url_and_binds_to_loopback(
         assert any(route.path == "/api/setup" for route in app.routes)
 
     monkeypatch.setattr("uvicorn.run", run)
-    args = ["serve", "--config", str(config), "--runs-dir", str(tmp_path / "runs")]
+    args = ["serve", "--config", str(config), "--runs-dir", str(tmp_path / "runs"),
+            "--settings", str(tmp_path / ".nlb" / "settings.json")]
     if port is not None:
         args.extend(["--port", str(port)])
     assert main(args) == 0

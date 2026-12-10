@@ -1,13 +1,16 @@
 import json
 import re
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
-from nl2sql_bench.config import secret_pattern
+from nl2sql_bench.config import ConfigError, secret_pattern
+from nl2sql_bench.pipeline.evaluate import evaluation_items
 from nl2sql_bench.report.load import QuestionKey, Record, Run, is_scored, load_runs, question_key, run_labels
 from nl2sql_bench.scoring.metrics import order_difficulties
+from nl2sql_bench.settings import string_list
+from nl2sql_bench.types import GoldenItem
 from nl2sql_bench.web.storage import InvalidRunPath, artifact, mask_run_data, read_object
 
 METRIC_FIELDS = (
@@ -102,14 +105,14 @@ def trace_summary(directory: Path, trace_path: object, *, redact: re.Pattern[str
     return {"tool_calls": calls}
 
 
-def read_report_runs(directories: Sequence[Path], config: Record) -> list[Run]:
+def read_report_runs(directories: Sequence[Path], *config: object) -> list[Run]:
     for directory in directories:
         for filename in ("summary.json", "run_meta.json", "results.jsonl"):
             artifact(directory, filename)
 
     runs = []
     for directory, run in zip(directories, load_runs(directories), strict=True):
-        raw = [config, *read_metadata(directory), run.results]
+        raw = [*config, *read_metadata(directory), run.results]
         redact = secret_pattern(raw)
         runs.append(replace(
             run, meta=mask_run_data(run.meta, redact),
@@ -127,6 +130,8 @@ def compare_runs(runs: Sequence[Run], ids: Sequence[str]) -> Record:
     mismatch_reasons = {}
     matrix: dict[QuestionKey, Record] = {}
     observed: set[str] = set()
+    question_sets = [{question_key(row) for row in run.results.values()} for run in runs]
+    common = set.intersection(*question_sets) if question_sets else set()
 
     for run, run_id, label in zip(runs, ids, run_labels(runs), strict=True):
         overall = {key: run.overall.get(key) for key in METRIC_FIELDS}
@@ -150,4 +155,70 @@ def compare_runs(runs: Sequence[Run], ids: Sequence[str]) -> Record:
         "leaderboard": leaderboard, "by_difficulty": by_difficulty, "mismatch_reasons": mismatch_reasons,
         "difficulties": order_difficulties(observed, (name for run in runs for name in run.difficulty_order)),
         "matrix": list(matrix.values()),
+        "question_set_mismatch": {
+            "mismatch": any(questions != common for questions in question_sets),
+            "common_count": len(common),
+            "per_run_counts": {run_id: len(questions) for run_id, questions in zip(ids, question_sets, strict=True)},
+        },
     }
+
+
+def _outcome(row: Record | None) -> str:
+    if row is None or row.get("mismatch_reason") == "no_sql":
+        return "unsubmitted"
+    if row.get("mismatch_reason") in {"gold_error", "pred_error", "timeout"} or row.get("status") in {"error", "timeout"}:
+        return "error"
+    if row.get("status") == "no_sql":
+        return "unsubmitted"
+    if row.get("ex") is False:
+        return "wrong"
+    return "correct" if row.get("ex") is True else "pending"
+
+
+def _run_id(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError("Specify a run ID")
+    return value
+
+
+def select_run_questions(
+    kind: str, value: object, items: list[GoldenItem], directory: Callable[[str], Path],
+) -> list[str]:
+    """Resolve selections from scored results or earlier generation scopes."""
+    if kind == "all_wrong":
+        if not isinstance(value, dict) or value.keys() != {"run_ids"}:
+            raise ConfigError("all_wrong requires run_ids")
+        ids = string_list(value["run_ids"], "run_ids")
+        if not ids:
+            raise ConfigError("Select at least one run")
+        groups = [{row["id"] for row in result_states(directory(run_id)) if _outcome(row) == "wrong"}
+                  for run_id in ids]
+        return sorted(set.intersection(*groups))
+
+    if kind == "from_run":
+        if not isinstance(value, dict) or value.keys() != {"run_id", "statuses"}:
+            raise ConfigError("from_run requires run_id and statuses")
+        statuses = set(string_list(value["statuses"], "statuses"))
+        if statuses - {"wrong", "error", "unsubmitted", "no_sql", "missing"}:
+            raise ConfigError("statuses must use wrong, error, or unsubmitted")
+        if statuses & {"no_sql", "missing"}:
+            statuses.add("unsubmitted")
+    else:
+        statuses = set()
+    run_id = value.get("run_id") if isinstance(value, dict) else value
+    path = directory(_run_id(run_id))
+    run_meta = read_object(artifact(path, "run_meta.json")) or {}
+    results = {row["id"]: row for row in result_states(path)}
+    predictions = {row["id"]: row for row in prediction_states(path)}
+    saved_ids = (run_meta.get("spec") or {}).get("questions", {}).get("ids")
+    if isinstance(saved_ids, list):
+        scope = string_list(saved_ids, "recorded question IDs")
+    elif results:
+        scope = list(results)
+    elif "filters" in run_meta:
+        scope = [item.id for item in evaluation_items(items, run_meta)]
+    else:
+        scope = list(predictions)
+    if kind == "same_as_run":
+        return scope
+    return [qid for qid in scope if _outcome(results.get(qid, predictions.get(qid))) in statuses]

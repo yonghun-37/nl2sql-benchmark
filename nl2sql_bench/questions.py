@@ -133,7 +133,7 @@ def _sample(items: list[GoldenItem], n: int, per: str, seed: int) -> list[Golden
 
 def resolve_questions(
     items: list[GoldenItem], presets: Mapping[str, QuestionPreset], body: Record, *,
-    run_selection: Callable[[str, object], list[str]] | None = None, resolved: bool = False,
+    run_selection: Callable[[str, object], list[str]] | None = None, resolved: bool = False, limit: int | None = None,
 ) -> QuestionSelection:
     """Resolve one selector and apply the optional filters to its result."""
     if body.keys() - {"preset", "rule", "ids", *_RUN_CHOICES, "difficulty", "db_host", "n", "seed"}:
@@ -154,7 +154,7 @@ def resolve_questions(
         if preset_name not in presets:
             raise ConfigError("Question preset not found")
         preset = presets[preset_name]
-        explicit_ids, rule = preset.ids, preset.rule
+        explicit_ids, rule = preset.ids, preset.rule if preset.ids is None else None
         if preset_name == _BALANCED:
             rule = _rule({"sample": {**preset.rule["sample"], **{key: body[key] for key in ("n", "seed") if key in body}}})
     if choices and choices[0] in _RUN_CHOICES:
@@ -171,7 +171,7 @@ def resolve_questions(
         selected = _narrow(items, rule or {})
         if rule and "sample" in rule:
             selected = _sample(selected, **rule["sample"])
-    selected = _narrow(selected, filters)
+    selected = _narrow(selected, filters)[:limit]
     return QuestionSelection(
         [item.id for item in selected], dict(Counter(item.difficulty for item in selected)), unknown,
         [{"id": item.id, "question": item.question, "difficulty": item.difficulty, "db_host": item.db_host}

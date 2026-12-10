@@ -123,3 +123,39 @@ def test_extract_sql(text: str | None, fenced_only: bool, expected: str | None) 
     from nl2sql_bench.sql_extract import extract_sql
 
     assert extract_sql(text, fenced_only=fenced_only) == expected
+
+
+def test_keyless_connection_uses_custom_headers_without_logging_them(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    from nl2sql_bench.llm.base import Message
+    from nl2sql_bench.llm.openai_compat import OpenAICompatClient
+
+    secret = "synthetic-custom-header-value"
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert "authorization" not in request.headers
+        assert request.headers["x-fixture-credential"] == secret
+        return httpx.Response(200, json={
+            "id": "test", "object": "chat.completion", "created": 0, "model": "fixture",
+            "choices": [{"index": 0, "finish_reason": "stop", "message": {
+                "role": "assistant", "content": "SELECT 1",
+            }}],
+        })
+
+    monkeypatch.setattr(
+        "nl2sql_bench.llm.openai_compat.DefaultAsyncHttpxClient",
+        lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    caplog.set_level("DEBUG", logger="openai._base_client")
+
+    async def chat() -> None:
+        config = LLMConfig(
+            "openai_compat", "fixture", "https://models.test/v1",
+            headers={"X-Fixture-Credential": secret}, api_key_optional=True,
+        )
+        async with OpenAICompatClient(config) as client:
+            assert (await client.chat([Message("user", "fixture")])).message.content == "SELECT 1"
+
+    asyncio.run(chat())
+    assert secret not in caplog.text

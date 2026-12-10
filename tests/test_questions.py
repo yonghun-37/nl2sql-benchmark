@@ -5,8 +5,8 @@ def test_stratified_presets_are_deterministic_and_keep_rare_difficulties() -> No
     from nl2sql_bench.questions import question_presets, resolve_questions
 
     items = [
-        GoldenItem(f"q{i}", "Fixture question", "SELECT 1", "fixture", difficulty)
-        for i, difficulty in enumerate(["easy"] * 20 + ["medium"] * 8 + ["hard"])
+        GoldenItem(f"q{i}", "Fixture question", "SELECT 1", "fixture", difficulty, {})
+        for i, difficulty in enumerate(["easy"] * 18 + ["medium"] * 10 + ["hard"])
     ]
     presets = question_presets([], [])
     first = resolve_questions(items, presets, {"preset": "스모크 테스트"})

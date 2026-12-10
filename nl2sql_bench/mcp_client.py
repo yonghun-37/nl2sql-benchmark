@@ -25,9 +25,12 @@ _UNSAFE_TOOL = re.compile(
     r"(?:arbitrary |raw |provided |custom |user supplied )?"
     r"(?:(?:click ?house|database) )?(?:sql|(?:sql )?quer(?:y|ies)|statements?)|sql ?quer(?:y|ies)|"
     r"creat(?:e[sd]?|ing)|updat(?:e[sd]?|ing)|delet(?:e[sd]?|ing)|"
-    r"patch(?:es|ed|ing)?|writ(?:e[rs]?|ing)|insert(?:s|ed|ing)?|truncate)\b",
+    r"patch(?:es|ed|ing)?|writ(?:e[rs]?|ing)|insert(?:s|ed|ing)?|truncat(?:e[sd]?|ing)|"
+    r"drop(?:s|ped|ping)?|alter(?:s|ed|ing)?|renam(?:e[sd]?|ing)|upsert(?:s|ed|ing)?|"
+    r"grant(?:s|ed|ing)?|revok(?:e[sd]?|ing))\b",
     re.IGNORECASE,
 )
+_MUTATION_NAME = re.compile(r"^(?:set|put|replace|publish|merge)\b", re.IGNORECASE)
 _CREATE_LINK = re.compile(r"\bcreate (?:a )?hyperlink\b", re.IGNORECASE)
 
 
@@ -57,6 +60,7 @@ def filter_tools(tools: Sequence[ToolSpec], config: MCPConfig) -> tuple[list[Too
         or tool.name.lower() == SUBMIT_SQL_NAME
         or _UNSAFE_TOOL_NAME.search(tool.name)
         or _UNSAFE_TOOL.search(_tool_words(tool.name))
+        or _MUTATION_NAME.search(_tool_words(tool.name))
         # OpenMetadata's search tool describes formatting its result as a hyperlink.
         or _UNSAFE_TOOL.search(_CREATE_LINK.sub("", _tool_words(tool.description)))
     }
@@ -161,7 +165,9 @@ async def open_mcp(config: MCPConfig) -> AsyncIterator[MCPClient]:
     require_resolved(config)
     if not isinstance(config.url, str) or not config.url.strip():
         raise ConfigError("mcp.url must be a non-empty string")
-    if not isinstance(config.token, str) or not config.token.strip():
+    if config.auth not in ("none", "bearer"):
+        raise ConfigError("mcp.auth must be none or bearer")
+    if config.auth == "bearer" and (not isinstance(config.token, str) or not config.token.strip()):
         raise ConfigError("mcp.token must be a non-empty Bearer token")
     redact = secret_pattern(asdict(config))
     endpoint = mask_secrets({"url": config.url}, redact=redact)["url"]
@@ -172,7 +178,7 @@ async def open_mcp(config: MCPConfig) -> AsyncIterator[MCPClient]:
     try:
         try:
             http = await stack.enter_async_context(_MCPHTTPClient(
-                headers={"Authorization": f"Bearer {config.token}"},
+                headers={"Authorization": f"Bearer {config.token}"} if config.auth == "bearer" else None,
                 timeout=Timeout(30, read=300),
             ))
             read, write, _ = await stack.enter_async_context(streamable_http_client(config.url, http_client=http))

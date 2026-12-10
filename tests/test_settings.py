@@ -68,3 +68,20 @@ def test_unknown_settings_version_is_rejected(tmp_path: Path) -> None:
     path.write_text('{"version": 2}', encoding="utf-8")
     with pytest.raises(ConfigError, match="version"):
         SettingsStore(path, tmp_path / "unused.yaml").load()
+
+
+def test_migration_does_not_write_an_unusable_connection(tmp_path: Path) -> None:
+    from nl2sql_bench.settings import SettingsStore
+
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "dataset: {path: unused}\nsystems:\n"
+        "  - name: legacy\n    type: llm_only\n"
+        "    llm: {provider: openai_compat, model: fixture, base_url: 'https://user:synthetic@models.test/v1'}\n",
+        encoding="utf-8",
+    )
+    path = tmp_path / ".nlb" / "settings.json"
+    store = SettingsStore(path, config)
+    assert store.load()["connections"] == []
+    assert store.load()["connections"] == []
+    assert "synthetic" not in path.read_text()

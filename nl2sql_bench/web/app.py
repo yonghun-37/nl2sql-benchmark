@@ -20,11 +20,14 @@ from fastapi.staticfiles import StaticFiles
 from nl2sql_bench.config import ConfigError, load_config, mask_secrets, secret_pattern
 from nl2sql_bench.dataset import dataset_hash, load_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
+from nl2sql_bench.mcp_client import MCPError
 from nl2sql_bench.pipeline.evaluate import evaluation_items
 from nl2sql_bench.pipeline.generate import SystemFactory
 from nl2sql_bench.report.export import export_runs
 from nl2sql_bench.report.load import Record
+from nl2sql_bench.run_spec import prepare_run
 from nl2sql_bench.scoring.metrics import order_difficulties
+from nl2sql_bench.settings import DEFAULT_SETTINGS_PATH, SettingsEntryNotFound, SettingsStore
 from nl2sql_bench.systems.base import system_prompt_path
 from nl2sql_bench.types import GoldenItem
 from nl2sql_bench.web.jobs import ACTIVE, ExecutorFactory, GenerationOptions, Job, JobManager
@@ -32,7 +35,10 @@ from nl2sql_bench.web.runs import (
     ITEM_FIELDS, METRIC_FIELDS, compare_runs, legacy_job, prediction_states, read_item, read_metadata,
     read_report_runs, result_states, trace_summary,
 )
-from nl2sql_bench.web.storage import InvalidRunPath, artifact, mask_run_data, read_object, run_directories, run_path
+from nl2sql_bench.web.settings import settings_routes
+from nl2sql_bench.web.storage import (
+    InvalidRunPath, artifact, mask_run_data, read_object, run_directories, run_path, write_run_object,
+)
 
 _LOCAL_HOST = re.compile(r"(?:127\.0\.0\.1|localhost)(?::[0-9]+)?", re.IGNORECASE | re.ASCII)
 _STATIC = Path(__file__).with_name("static")
@@ -57,10 +63,12 @@ def _frame(kind: str, payload: Record) -> str:
 
 def create_app(
     config_path: str | Path, runs_dir: str | Path = "runs", *,
+    settings_path: str | Path = DEFAULT_SETTINGS_PATH,
     system_factory: SystemFactory | None = None, executor_factory: ExecutorFactory = ClickHouseExecutor,
 ) -> FastAPI:
     config = load_config(config_path)
     config_values = asdict(config)
+    store = SettingsStore(settings_path, config_path)
     redact = secret_pattern(config_values)
     root = Path(runs_dir).resolve()
     manager = JobManager(
@@ -78,7 +86,7 @@ def create_app(
     app = FastAPI(lifespan=lifespan)
 
     def public(value: Any, *sources: object) -> Any:
-        return mask_run_data(value, secret_pattern([config_values, *sources, value]))
+        return mask_run_data(value, secret_pattern([config_values, *store.redaction_sources(), *sources, value]))
 
     def reply(value: Any, *sources: object, status_code: int = 200) -> JSONResponse:
         return JSONResponse(public(value, *sources), status_code=status_code)
@@ -111,14 +119,15 @@ def create_app(
         return evaluation_items(items, metadata)
 
     @app.middleware("http")
-    async def guard_post(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
-        if request.method == "POST" and request.scope["path"].startswith("/api/"):
+    async def guard_mutations(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+        if request.method in {"POST", "PUT", "DELETE"} and request.scope["path"].startswith("/api/"):
             hosts = request.headers.getlist("host")
             if (
                 request.headers.getlist("x-nlb") != ["1"]
                 or len(hosts) != 1 or not _LOCAL_HOST.fullmatch(hosts[0])
             ):
-                return JSONResponse({"detail": "POST requires X-NLB: 1 and a localhost Host header"}, status_code=403)
+                return JSONResponse({"detail": "This request requires X-NLB: 1 and a localhost Host header"},
+                                    status_code=403)
         return await call_next(request)
 
     @app.exception_handler(RequestValidationError)
@@ -132,6 +141,10 @@ def create_app(
     @app.exception_handler(ConfigError)
     async def invalid_config(_: Request, exc: ConfigError) -> JSONResponse:
         return reply({"detail": str(exc)}, status_code=422)
+
+    @app.exception_handler(SettingsEntryNotFound)
+    async def missing_setting(_: Request, exc: SettingsEntryNotFound) -> JSONResponse:
+        return reply({"detail": str(exc)}, status_code=404)
 
     @app.exception_handler(ValueError)
     async def invalid_file(_: Request, __: ValueError) -> JSONResponse:
@@ -190,10 +203,22 @@ def create_app(
 
     @app.post("/api/runs")
     async def start_run(body: dict[str, Any]) -> JSONResponse:
-        system = body.get("system")
-        if not isinstance(system, str) or sum(entry.name == system for entry in config.systems) != 1:
-            raise HTTPException(422, "Select a configured system")
-        options = _generation_options(body)
+        if "spec" in body:
+            if body.keys() - {"spec", "run_name", "run_id"}:
+                raise HTTPException(422, "Submit either a run spec or a configured system")
+            try:
+                prepared = await prepare_run(config, store, body["spec"], body.get("run_name"))
+            except (ConfigError, MCPError) as exc:
+                return reply({"detail": str(exc)}, status_code=400)
+            system = prepared.system.name
+            options = GenerationOptions(ids=prepared.spec.questions.ids, prepared=prepared)
+        else:
+            system = body.get("system")
+            if not isinstance(system, str) or sum(entry.name == system for entry in config.systems) != 1:
+                raise HTTPException(422, "Select a configured system")
+            options = _generation_options(body)
+        if options.prepared is not None and public(system, asdict(options.prepared.system)) != system:
+            raise HTTPException(422, "Choose a run name that does not contain credentials")
         run_id = body.get("run_id")
         if run_id is None:
             if options.resume:
@@ -202,6 +227,8 @@ def create_app(
             run_id = f"{prefix}-{datetime.now(UTC):%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
         if not isinstance(run_id, str):
             raise HTTPException(422, "run_id must be a string")
+        if options.prepared is not None and public(run_id, asdict(options.prepared.system)) != run_id:
+            raise HTTPException(422, "Choose a run ID that does not contain credentials")
         path = run_path(root, run_id)
         if (job := manager.jobs.get(run_id)) is not None and job.status in ACTIVE:
             raise HTTPException(409, "Run already has an active job")
@@ -213,10 +240,20 @@ def create_app(
             except FileExistsError:
                 raise HTTPException(409, "Run already exists. Select resume or choose a new run ID.") from None
         try:
+            if (prepared := options.prepared) is not None:
+                pattern = secret_pattern([config_values, asdict(prepared.system), *store.redaction_sources()])
+                write_run_object(path, "run_meta.json", {
+                    "run_id": run_id, "system": system,
+                    "model": mask_secrets(prepared.spec.model.model_id, redact=pattern),
+                    "filters": {"ids": prepared.spec.questions.ids, "limit": None, "difficulty": None},
+                    **prepared.metadata(pattern),
+                })
             job = manager.enqueue(path, system, options)
         except OSError:
             if not options.resume:
                 with suppress(OSError):
+                    if options.prepared is not None:
+                        artifact(path, "run_meta.json").unlink(missing_ok=True)
                     path.rmdir()
             raise
         return reply({"run_id": run_id, "job_status": job.status}, status_code=202)
@@ -250,7 +287,10 @@ def create_app(
         record = job_record(path, summary, run_meta)
         model = (run_meta or {}).get("model") or (summary or {}).get("meta", {}).get("model")
         if model is None and job is not None and job.generation is not None:
-            model = next((system.llm.model for system in config.systems if system.name == job.system), None)
+            if job.generation.prepared is not None:
+                model = job.generation.prepared.spec.model.model_id
+            else:
+                model = next((system.llm.model for system in config.systems if system.name == job.system), None)
         payload = {"summary": summary, "run_meta": run_meta, "job": record, "model": model}
         if sheet:
             configured_order = config.scoring.difficulty_weights
@@ -269,6 +309,15 @@ def create_app(
                 "has_predictions": artifact(path, "predictions.jsonl").is_file(),
             }
         return reply(payload)
+
+    @app.get("/api/runs/{run_id}/spec")
+    async def run_spec(run_id: str) -> JSONResponse:
+        path = directory(run_id)
+        metadata = read_object(artifact(path, "run_meta.json")) or {}
+        spec = metadata.get("spec")
+        if not isinstance(spec, dict):
+            raise HTTPException(404, "This run has no saved spec")
+        return reply(spec, metadata)
 
     @app.get("/api/runs/{run_id}/events")
     async def events(run_id: str) -> StreamingResponse:
@@ -348,13 +397,13 @@ def create_app(
     @app.get("/api/compare")
     def compare(runs: str) -> JSONResponse:
         paths = selected_runs(runs)
-        loaded = read_report_runs(paths, config_values)
+        loaded = read_report_runs(paths, config_values, *store.redaction_sources())
         ids = [mask_secrets(path.name, redact=redact) for path in paths]
-        return JSONResponse(compare_runs(loaded, ids))
+        return reply(compare_runs(loaded, ids))
 
     @app.get("/api/export")
     def export(runs: str, format: Literal["xlsx", "csv"], background_tasks: BackgroundTasks) -> FileResponse:
-        loaded = read_report_runs(selected_runs(runs), config_values)
+        loaded = read_report_runs(selected_runs(runs), config_values, *store.redaction_sources())
         temp_dir = TemporaryDirectory()
         try:
             temp = Path(temp_dir.name)
@@ -379,4 +428,5 @@ def create_app(
         return FileResponse(_STATIC / "index.html")
 
     app.mount("/static", StaticFiles(directory=_STATIC), name="static")
+    app.include_router(settings_routes(store, config, directory, reply))
     return app

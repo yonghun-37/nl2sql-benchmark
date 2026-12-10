@@ -1,17 +1,18 @@
 import asyncio
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
 from typing import Literal
 
-from nl2sql_bench.config import ClickHouseConfig, Config, ConfigError, mask_secrets
+from nl2sql_bench.config import ClickHouseConfig, Config, ConfigError, mask_secrets, secret_pattern
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor, Executor
 from nl2sql_bench.pipeline.evaluate import EvaluationCancelled, EvaluationError, evaluate
 from nl2sql_bench.pipeline.generate import GenerationError, SystemFactory, generate
 from nl2sql_bench.report.load import Record
+from nl2sql_bench.run_spec import PreparedRun
 from nl2sql_bench.web.storage import InvalidRunPath, artifact, read_object, run_directories, write_job
 
 type JobStatus = Literal["queued", "running", "done", "failed", "cancelled", "interrupted"]
@@ -30,6 +31,7 @@ class GenerationOptions:
     limit: int | None = None
     ids: list[str] | None = None
     resume: bool = False
+    prepared: PreparedRun | None = None
 
 
 @dataclass
@@ -158,6 +160,7 @@ class JobManager:
                     self.config, job.system, run_id=job.directory.name, runs_dir=self.runs_dir,
                     resume=options.resume, limit=options.limit, difficulty=options.difficulty, ids=options.ids,
                     on_progress=job.add_progress, system_factory=self.system_factory, reserved_run_dir=True,
+                    prepared=options.prepared,
                 ))
                 try:
                     await job.generation_task
@@ -185,7 +188,10 @@ class JobManager:
         except (asyncio.CancelledError, EvaluationCancelled):
             self._finish(job, "interrupted" if self._stopping else "cancelled")
         except (ConfigError, EvaluationError, GenerationError) as exc:
-            self._finish(job, "failed", mask_secrets(str(exc), redact=self.redact))
+            detail = mask_secrets(str(exc), redact=self.redact)
+            if options is not None and options.prepared is not None:
+                detail = mask_secrets(detail, redact=secret_pattern(asdict(options.prepared.system)))
+            self._finish(job, "failed", detail)
         except OSError:
             self._finish(job, "failed", "Could not read or write benchmark files. Check the configured paths.")
         except Exception:

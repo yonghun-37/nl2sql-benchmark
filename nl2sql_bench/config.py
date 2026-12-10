@@ -207,8 +207,14 @@ def _secret_values(value: object) -> Iterator[str]:
         for key, item in value.items():
             field_name = key.lower() if isinstance(key, str) else ""
             if field_name == "headers" and isinstance(item, Mapping):
-                yield from (header for header in item.values()
-                            if isinstance(header, str) and header and not isinstance(header, _UnresolvedEnv))
+                for name, header in item.items():
+                    if not isinstance(header, str) or not header or isinstance(header, _UnresolvedEnv) or header == "***":
+                        continue
+                    yield header
+                    if isinstance(name, str) and name.lower() == "authorization":
+                        scheme, _, credential = header.partition(" ")
+                        if scheme.lower() in {"bearer", "basic"} and credential.strip():
+                            yield credential.strip()
             elif isinstance(item, str) and not isinstance(item, _UnresolvedEnv):
                 if field_name in _SECRET_FIELDS and item:
                     if item != "***":
@@ -250,19 +256,22 @@ def _mask_url(value: str) -> str:
 
 def mask_secrets(
     value: Any, *, redact: re.Pattern[str] | None = None, redact_keys: bool = False,
-    label_maps: Collection[str] = (),
+    label_maps: Collection[str] = (), mask_fields: bool = True,
 ) -> Any:
     """Copy serialized metadata with credential fields redacted."""
     def mask(item: Any, *, labels: bool = False) -> Any:
         if isinstance(item, dict):
             masked = {}
             for key, child in item.items():
-                field_name = key.lower() if not labels and isinstance(key, str) else ""
+                field_name = key.lower() if mask_fields and not labels and isinstance(key, str) else ""
                 if field_name in _SECRET_FIELDS:
                     masked[key] = "***"
                     continue
                 if field_name == "headers" and isinstance(child, dict):
-                    masked[key] = {name: "***" for name in child}
+                    masked[key] = {
+                        redact.sub("***", name) if redact_keys and redact and isinstance(name, str) else name: "***"
+                        for name in child
+                    }
                     continue
                 if field_name in _URL_FIELDS and isinstance(child, str):
                     child = _mask_url(child)

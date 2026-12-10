@@ -196,6 +196,10 @@ def test_cli_lists_filtered_tools_and_generation_records_one_session(
     metadata = json.loads((run / "run_meta.json").read_text())
     assert metadata["hidden_tools"] == ["run_sql"]
     assert metadata["system_config"]["mcp"]["token"] == "***"
+    assert "auth" not in metadata["system_config"]["mcp"]
+    assert "mcp_servers" not in metadata["system_config"]
+    assert "headers" not in metadata["system_config"]["llm"]
+    assert "api_key_optional" not in metadata["system_config"]["llm"]
     for line in (run / "predictions.jsonl").read_text().splitlines():
         record = json.loads(line)
         assert record["tool_calls_by_name"] == {"search_metadata": 1, "submit_sql": 1}
@@ -214,3 +218,34 @@ def test_cli_lists_filtered_tools_and_generation_records_one_session(
     assert main(["generate", *args, "--run-id", "mcp", "--resume"]) == 1
     assert "MCP tool catalog differs" in capsys.readouterr().err
     assert len(mcp.calls) == 2
+
+
+def test_multiple_mcp_servers_dispatch_same_tool_name_and_record_calls() -> None:
+    from nl2sql_bench.mcp_registry import MultiMCP
+    from nl2sql_bench.systems.llm_mcp import LLMMCPSystem
+
+    east, west = FakeMCP(), FakeMCP()
+    router = MultiMCP()
+    router.add("east", east, [_LOOKUP])
+    router.add("west", west, [_LOOKUP, ToolSpec("한글-" + "x" * 80, "", {"type": "object"})])
+    names = [tool.name for tool in router.tools]
+    assert names[:2] == ["east__search_metadata", "west__search_metadata"]
+    assert len(names[2]) <= 64 and names[2].isascii()
+
+    llm = FakeLLM(_tool(names[0], "east", query="east"), _tool(names[1], "west", query="west"),
+                  _tool("submit_sql", "end", sql="SELECT 1"))
+    trace = GenerationTrace()
+    system = LLMMCPSystem("sample", llm, router, "Read metadata.", router.tools)
+    assert asyncio.run(system.generate(_QUESTION, trace=trace)) == Prediction("SELECT 1", "ok")
+    assert east.calls == [("search_metadata", {"query": "east"})]
+    assert west.calls == [("search_metadata", {"query": "west"})]
+    assert trace.tool_calls_by_name == {"east__search_metadata": 1, "west__search_metadata": 1, "submit_sql": 1}
+
+
+def test_multi_mcp_detects_ambiguous_namespaces() -> None:
+    from nl2sql_bench.mcp_registry import MultiMCP
+
+    router = MultiMCP()
+    router.add("one__two", FakeMCP(), [ToolSpec("lookup", "", {})])
+    with pytest.raises(ValueError, match="collision"):
+        router.add("one", FakeMCP(), [ToolSpec("two__lookup", "", {})])

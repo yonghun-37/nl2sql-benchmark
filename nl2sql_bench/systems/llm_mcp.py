@@ -1,6 +1,6 @@
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from typing import Any, Protocol
 
@@ -31,11 +31,12 @@ class LLMMCPSystem:
 
     def __init__(
         self, name: str, llm: LLMClient, mcp: MCPToolCaller, prompt: str, tools: Sequence[ToolSpec],
-        *, max_steps: int = 15, hidden_tools: Sequence[str] = (),
+        *, max_steps: int = 15, hidden_tools: Sequence[str] = (), catalog_hashes: Mapping[str, str] | None = None,
     ) -> None:
         self.name = name
         self.prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         self.hidden_tools = tuple(hidden_tools)
+        self.catalog_hashes = dict(catalog_hashes or {})
         catalog = json.dumps([asdict(tool) for tool in tools], sort_keys=True)
         self.mcp_tools_hash = hashlib.sha256(catalog.encode("utf-8")).hexdigest()
         self._llm = llm

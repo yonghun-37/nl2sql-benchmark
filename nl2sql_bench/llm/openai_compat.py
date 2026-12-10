@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from types import TracebackType
 from typing import Any, Self, cast
 
-from openai import APIConnectionError, APIStatusError, AsyncOpenAI, omit
+from openai import APIConnectionError, APIStatusError, AsyncOpenAI, DefaultAsyncHttpxClient, omit
 from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolParam
 
 from nl2sql_bench.config import ConfigError, LLMConfig, require_resolved
@@ -45,14 +45,23 @@ class OpenAICompatClient:
 
     def __init__(self, config: LLMConfig) -> None:
         require_resolved(config)
-        if not config.base_url or not config.api_key:
+        if not config.base_url or (not config.api_key and not config.api_key_optional):
             raise ConfigError("The LiteLLM proxy requires llm.base_url and llm.api_key")
         if not isinstance(config.extra, dict):
             raise ConfigError("llm.extra must be a mapping")
         if config.extra.keys() & {"model", "messages", "tools", "temperature", "stream"}:
             raise ConfigError("llm.extra cannot override model, messages, tools, temperature, or stream")
         self._config = config
-        self._client = AsyncOpenAI(base_url=config.base_url, api_key=config.api_key, max_retries=0)
+        headers = {
+            "Authorization" if key.lower() == "authorization" else key: value
+            for key, value in config.headers.items()
+        }
+        self._omit_auth = not config.api_key and "Authorization" not in headers
+        http_client = DefaultAsyncHttpxClient(follow_redirects=False) if config.api_key_optional or headers else None
+        self._client = AsyncOpenAI(
+            base_url=config.base_url, api_key=config.api_key or "unused", max_retries=0,
+            default_headers=headers, **({"http_client": http_client} if http_client is not None else {}),
+        )
 
     async def __aenter__(self) -> Self:
         return self
@@ -80,6 +89,7 @@ class OpenAICompatClient:
                     temperature=self._config.temperature if self._config.temperature is not None else omit,
                     tools=tool_payload if tool_payload else omit,
                     extra_body=self._config.extra or None,
+                    extra_headers={"Authorization": omit} if self._omit_auth else None,
                 )
                 break
             except APIStatusError as exc:
