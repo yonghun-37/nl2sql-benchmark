@@ -11,6 +11,7 @@ const detail = $("detail");
 const narrow = matchMedia("(max-width: 1024px)");
 const active = (status) => status === "queued" || status === "running";
 const canCompare = (run) => run.metrics !== null && run.metrics !== undefined;
+const canDelete = (run) => !active(run.job_status);
 const score = new Intl.NumberFormat("ko-KR", {minimumFractionDigits: 1, maximumFractionDigits: 1});
 const runTime = new Intl.DateTimeFormat("ko-KR", {
   month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
@@ -50,8 +51,10 @@ let runs = [];
 let runSignature;
 let runListVersion = 0;
 let selected = new Set();
+let deletingRuns = false;
 let routeController;
 let currentDetail;
+let openRunID;
 let liveRun;
 let routeGuard;
 let lastRoute = location.hash;
@@ -126,6 +129,20 @@ function progressLabel(job, progress) {
   return `${phase} ${Math.round(100 * progress.done / progress.total)}%`;
 }
 
+function selectedRunIDs(eligible) {
+  const available = new Set(runs.filter(eligible).map((run) => run.run_id));
+  return [...selected].filter((id) => available.has(id));
+}
+
+function renderHistoryActions() {
+  $("compare-selected").disabled = !selectedRunIDs(canCompare).length;
+  const remove = $("delete-selected");
+  const total = selectedRunIDs(canDelete).length;
+  remove.disabled = deletingRuns || !total;
+  remove.textContent = total ? `선택한 실행 삭제 (${count(total)})` : "선택한 실행 삭제";
+  remove.title = selected.size && !total ? "진행 중인 실행은 삭제할 수 없습니다" : "";
+}
+
 function renderHistory() {
   const list = $("run-list");
   const focused = document.activeElement;
@@ -139,12 +156,11 @@ function renderHistory() {
     const check = element("input");
     check.type = "checkbox";
     check.checked = selected.has(run.run_id);
-    check.disabled = !canCompare(run);
-    check.setAttribute("aria-label", `${name} (${run.run_id}) 비교 선택`);
+    check.setAttribute("aria-label", `${name} (${run.run_id}) 실행 선택`);
     check.addEventListener("change", () => {
       if (check.checked) selected.add(run.run_id);
       else selected.delete(run.run_id);
-      $("compare-selected").disabled = !selected.size;
+      renderHistoryActions();
     });
     const label = element("label");
     label.append(check);
@@ -171,7 +187,7 @@ function renderHistory() {
   }
   list.replaceChildren(items);
   restoreFocus?.focus({preventScroll: true});
-  $("compare-selected").disabled = !selected.size;
+  renderHistoryActions();
 }
 
 async function refreshRuns() {
@@ -183,14 +199,26 @@ async function refreshRuns() {
     if (signature !== runSignature) {
       runSignature = signature;
       runs = updated;
-      const comparable = new Set(runs.filter(canCompare).map((run) => run.run_id));
-      selected = new Set([...selected].filter((id) => comparable.has(id)));
+      const available = new Set(runs.map((run) => run.run_id));
+      selected = new Set([...selected].filter((id) => available.has(id)));
       renderHistory();
     }
     showMessage($("history-message"), runs.length ? "" : "아직 실행 기록이 없습니다. 왼쪽 위에서 첫 평가를 시작하세요.");
   } catch (error) {
     if (version === runListVersion) showMessage($("history-message"), errorText(error, "서버가 실행 중인지 확인하세요."));
   }
+}
+
+function removeRunsFromHistory(deleted) {
+  runListVersion += 1;
+  runSignature = undefined;
+  runs = runs.filter((run) => !deleted.has(run.run_id));
+  for (const id of deleted) selected.delete(id);
+  renderHistory();
+}
+
+function openNextRun() {
+  location.replace(runs.length ? runHash(runs[0].run_id) : "#/ledger");
 }
 
 function reasonFor(cell) {
@@ -621,13 +649,9 @@ async function runView(id, signal) {
     action.disabled = true;
     try {
       await request(endpoint, {method: "DELETE", signal});
-      runListVersion += 1;
-      runSignature = undefined;
-      runs = runs.filter((run) => run.run_id !== id);
-      selected.delete(id);
-      renderHistory();
+      removeRunsFromHistory(new Set([id]));
       void refreshRuns();
-      if (!signal.aborted) location.replace(runs.length ? runHash(runs[0].run_id) : "#/ledger");
+      if (!signal.aborted) openNextRun();
     } catch (error) {
       if (!signal.aborted) {
         renderRun();
@@ -1231,6 +1255,7 @@ async function showRoute() {
   for (const [id] of Object.values(tabs)) $(id).removeAttribute("aria-current");
   if (tab) $(tab[0]).setAttribute("aria-current", "page");
   liveRun = null;
+  openRunID = undefined;
   if (path === "#/compare") $("compare-tab").href = location.hash;
   renderHistory();
 
@@ -1253,7 +1278,8 @@ async function showRoute() {
       showPageMessage(title, "설정을 불러오는 중입니다.");
       await settingsView(signal, query);
     } else if (path.startsWith("#/run/")) {
-      await runView(decodeURIComponent(path.slice("#/run/".length)), signal);
+      openRunID = decodeURIComponent(path.slice("#/run/".length));
+      await runView(openRunID, signal);
     } else if (path === "#/compare") {
       const ids = query.get("runs")?.split(",").filter(Boolean) || [];
       await compareView([...new Set(ids)], signal);
@@ -1273,9 +1299,43 @@ async function showRoute() {
 }
 
 $("compare-selected").addEventListener("click", () => {
-  if (selected.size) {
-    location.hash = compareHash([...selected]);
+  const ids = selectedRunIDs(canCompare);
+  if (ids.length) {
+    location.hash = compareHash(ids);
     if (narrow.matches) history.open = false;
+  }
+});
+$("delete-selected").addEventListener("click", async () => {
+  const ids = selectedRunIDs(canDelete);
+  if (deletingRuns || !ids.length) return;
+  if (!window.confirm(`실행 기록 ${count(ids.length)}개를 삭제할까요? runs/.trash로 옮겨집니다.`)) return;
+
+  const message = $("delete-selected-message");
+  message.textContent = "";
+  deletingRuns = true;
+  renderHistoryActions();
+  const deleted = new Set();
+  let conflicts = 0;
+  for (const id of ids) {
+    try {
+      await request(runURL(id), {method: "DELETE"});
+      deleted.add(id);
+    } catch (error) {
+      if (error.status === 409) conflicts += 1;
+    }
+  }
+
+  selected.clear();
+  removeRunsFromHistory(deleted);
+  await refreshRuns();
+  deletingRuns = false;
+  renderHistoryActions();
+  if (deleted.has(openRunID)) openNextRun();
+
+  const failed = ids.length - deleted.size;
+  if (failed) {
+    const reason = conflicts === failed ? " (진행 중)" : conflicts ? ` (진행 중 ${count(conflicts)}개)` : "";
+    message.textContent = `${count(deleted.size)}개 삭제, ${count(failed)}개 실패${reason}`;
   }
 });
 function setHistoryLayout() {

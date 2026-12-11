@@ -182,7 +182,9 @@ input:is([type="checkbox"], [type="radio"]) {
 .run-list a[aria-current="page"] .run-name { color: var(--grader); }
 .run-name { display: block; font-weight: 600; }
 .run-meta { display: block; margin-top: 2px; }
-#compare-selected { width: 100%; margin-top: 18px; }
+.history-actions { display: grid; gap: 8px; margin-top: 18px; }
+#delete-selected:not(:disabled) { color: var(--grader); }
+#delete-selected-message:not(:empty) { margin-top: 8px; }
 .workspace { min-width: 0; }
 .tabs {
   display: flex;
@@ -523,7 +525,7 @@ mark { background: var(--rule-soft); color: var(--ink); text-decoration: underli
   .history-content { padding: 4px 0 14px; }
   .history-content h2 { display: none; }
   .run-list { max-height: 290px; overflow: auto; }
-  #compare-selected { width: auto; }
+  .history-actions { justify-items: start; }
   .tabs a { min-height: 47px; }
   main { padding-top: 25px; }
 }

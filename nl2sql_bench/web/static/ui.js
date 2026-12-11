@@ -30,7 +30,7 @@ export async function request(url, {signal, method = "GET", json} = {}) {
   if (!response.ok) {
     const payload = await response.json().catch(() => null);
     const message = typeof payload?.detail === "string" ? payload.detail : `요청 실패 (${response.status})`;
-    throw new Error(message);
+    throw Object.assign(new Error(message), {status: response.status});
   }
   return response;
 }

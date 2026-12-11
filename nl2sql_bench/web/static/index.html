@@ -26,7 +26,11 @@
           <h2>실행 기록</h2>
           <p id="history-message" class="muted" role="status"></p>
           <ul id="run-list" class="run-list" aria-label="실행 기록"></ul>
-          <button id="compare-selected" class="button" type="button" disabled>선택한 실행 비교</button>
+          <div class="history-actions">
+            <button id="compare-selected" class="button" type="button" disabled>선택한 실행 비교</button>
+            <button id="delete-selected" class="button" type="button" disabled>선택한 실행 삭제</button>
+          </div>
+          <p id="delete-selected-message" class="error" role="status"></p>
         </div>
       </details>
     </aside>
