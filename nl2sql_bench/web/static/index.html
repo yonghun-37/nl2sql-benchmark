@@ -35,6 +35,7 @@
         <a href="#/new" id="new-tab">새 평가</a>
         <a href="#/compare" id="compare-tab">결과 비교</a>
         <a href="#/ledger" id="ledger-tab">기록</a>
+        <a href="#/prompts" id="prompts-tab">프롬프트</a>
         <a href="#/settings" id="settings-tab">설정</a>
         <button class="theme-toggle" id="theme-toggle" type="button" aria-label="테마 · 시스템" title="테마 · 시스템">
           <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -45,6 +46,73 @@
       <main id="main" tabindex="-1"></main>
     </div>
   </div>
+
+  <template id="prompts-view">
+    <header class="page-heading"><h1>프롬프트</h1></header>
+    <div class="prompt-library">
+      <aside aria-label="프롬프트 목록" class="prompt-list">
+        <button class="button" type="button" id="library-new">프롬프트 추가</button>
+        <h2>기본</h2><ul id="library-builtin" class="plain-list"></ul>
+        <h2>내 프롬프트</h2><ul id="library-custom" class="plain-list"></ul>
+        <details id="library-archive-group" hidden>
+          <summary>보관함</summary><ul id="library-archived" class="plain-list"></ul>
+        </details>
+      </aside>
+      <section aria-labelledby="library-editor-heading" class="prompt-workspace">
+        <header class="section-heading">
+          <div>
+            <h2 id="library-editor-heading">새 프롬프트</h2>
+            <p class="muted" id="library-editor-meta"></p>
+          </div>
+        </header>
+        <form id="library-form">
+          <fieldset id="prompt-editor" class="form-stack" aria-label="프롬프트 편집">
+            <div class="split-fields">
+              <label class="field"><span>이름</span><input id="library-name" required></label>
+              <label class="field"><span>유형</span><select id="library-kind">
+                <option value="any">모든 유형</option><option value="llm_only">LLM 단독</option>
+                <option value="llm_mcp">LLM + MCP</option>
+              </select></label>
+            </div>
+            <label class="field"><span>설명</span><input id="library-description"></label>
+            <div class="actions prompt-version-actions">
+              <label class="field" id="library-version-field" hidden><span>버전</span><select id="library-version"></select></label>
+              <button class="button" type="button" id="library-previous" aria-expanded="false" aria-controls="library-diff" hidden>이전 버전과 비교</button>
+            </div>
+            <div id="library-diff" hidden></div>
+            <div class="field">
+              <label for="library-text">템플릿</label>
+              <div class="prompt-code-editor">
+                <pre id="library-lines" aria-hidden="true"></pre>
+                <div class="prompt-code-input">
+                  <pre id="library-highlight" aria-hidden="true"></pre>
+                  <textarea id="library-text" wrap="off" spellcheck="false" aria-describedby="library-vars library-count"></textarea>
+                </div>
+              </div>
+              <div class="prompt-code-caption">
+                <span class="hint" id="library-vars"><code>{db_host}</code> <code>{reference_date}</code></span>
+                <span class="hint" id="library-count"></span>
+              </div>
+            </div>
+            <ul class="plain-list prompt-lint" id="library-issues" aria-label="프롬프트 검사" aria-live="polite"></ul>
+            <details class="disclosure" open>
+              <summary>미리보기</summary>
+              <p id="library-preview-context" class="hint"></p>
+              <pre id="library-preview" class="prompt-preview"></pre>
+            </details>
+            <label class="field"><span>버전 메모 <span class="muted">(선택)</span></span><input id="library-note"></label>
+            <div class="actions">
+              <button class="button primary" type="submit" id="library-save">새 버전 저장</button>
+              <button class="button" type="button" id="library-copy" hidden>복제해서 편집</button>
+              <button class="button" type="button" id="library-archive" hidden>보관</button>
+              <button class="button" type="button" id="library-purge" hidden>영구 삭제</button>
+            </div>
+          </fieldset>
+        </form>
+        <p id="library-status" class="inline-result" role="status" hidden></p>
+      </section>
+    </div>
+  </template>
 
   <template id="settings-view">
     <header class="page-heading"><h1>설정</h1></header>
@@ -66,6 +134,18 @@
       <h2 id="clickhouse-heading">ClickHouse 연결</h2>
       <div id="clickhouse-profiles"></div>
       <p id="clickhouse-status" class="muted" role="status" hidden></p>
+    </section>
+    <section class="section" aria-labelledby="prompt-settings-heading">
+      <h2 id="prompt-settings-heading">프롬프트 기본값</h2>
+      <form class="form-stack" id="prompt-settings-form">
+        <label class="field" for="setting-reference-date">
+          <span>데이터 기준일</span>
+          <input type="date" id="setting-reference-date" aria-describedby="reference-date-hint" disabled>
+          <span class="hint" id="reference-date-hint">데이터 기준일. 프롬프트에서 {reference_date}로 사용</span>
+        </label>
+        <div class="actions"><button class="button" type="submit" id="save-reference-date" disabled>기준일 저장</button></div>
+        <p class="inline-result" id="reference-date-status" role="status" hidden></p>
+      </form>
     </section>
     <section class="section" aria-labelledby="gold-heading">
       <h2 id="gold-heading">정답 스냅샷</h2>
@@ -134,8 +214,12 @@
             <div class="field">
               <label for="prompt">프롬프트 템플릿</label>
               <select id="prompt" required aria-describedby="prompt-warning"></select>
+              <span id="new-prompt-leakage" class="prompt-badge" hidden>유출 의심</span>
               <p id="prompt-warning" class="notice error" role="status" hidden></p>
             </div>
+            <label class="field" id="new-prompt-version-field" hidden>
+              <span>프롬프트 버전</span><select id="new-prompt-version"></select>
+            </label>
             <details class="disclosure" id="prompt-preview">
               <summary>프롬프트 미리보기</summary>
               <pre id="prompt-content"></pre>
@@ -215,6 +299,10 @@
       <h1 id="run-title"></h1>
       <p id="run-meta" class="muted"><span id="run-status" class="state" role="status"></span><span id="run-model"></span><span id="run-start" hidden> · <time></time> 시작</span></p>
       <p id="run-id" class="muted" hidden></p>
+      <details class="disclosure run-prompt" id="run-prompt" hidden>
+        <summary>프롬프트 보기 <span id="run-prompt-label" class="muted"></span></summary>
+        <pre class="prompt-preview" id="run-prompt-text"></pre>
+      </details>
       <dl id="run-metrics" class="run-metrics" aria-label="평가 지표" hidden></dl>
       <div class="actions run-spec-actions" id="report-actions" hidden>
         <a class="button" id="run-report" target="_blank" rel="noopener">보고서</a>
@@ -261,7 +349,11 @@
     <p id="export-error" class="message error" role="alert" hidden></p>
     <p id="compare-warning" class="notice" role="status" hidden></p>
     <section class="section" aria-labelledby="leaderboard-heading">
-      <h2 id="leaderboard-heading">리더보드</h2>
+      <div class="section-heading">
+        <h2 id="leaderboard-heading">리더보드</h2>
+        <button class="button" type="button" id="compare-prompts" aria-expanded="false" aria-controls="compare-prompt-diff" hidden>프롬프트 비교</button>
+      </div>
+      <div id="compare-prompt-diff" hidden></div>
       <div id="leaderboard" class="table-scroll"></div>
     </section>
     <section class="section" aria-labelledby="chart-heading">

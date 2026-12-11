@@ -126,7 +126,7 @@ def test_generate_isolates_items_and_writes_redacted_traces(
     trace = json.loads((run_dir / rows["good"]["trace_path"]).read_text())
     assert trace["usage"] == {"input_tokens": 8, "output_tokens": 2}
     assert trace["messages"][1]["tool_calls"][0]["arguments"] == {"token": "***"}
-    assert "sample(id UInt64) for example.test (easy). Ask one." in json.dumps(trace)
+    assert "sample(id UInt64) for example.test ({difficulty}). Ask one." in json.dumps(trace)
     tool_trace = json.loads((run_dir / rows[_TOOL_ID]["trace_path"]).read_text())
     assert tool_trace["id"] == _TOOL_ID
     assert tool_trace["messages"][-1]["content"].startswith("***:")

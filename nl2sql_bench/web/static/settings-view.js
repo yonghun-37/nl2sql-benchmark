@@ -419,12 +419,37 @@ function registry(kind, entries, signal, addOnOpen) {
   if (addOnOpen) showEditor(null, container, add);
 }
 
+function referenceDateSettings(defaults, signal) {
+  const date = $("setting-reference-date");
+  const button = $("save-reference-date");
+  const status = $("reference-date-status");
+  date.value = defaults.reference_date;
+  date.disabled = button.disabled = false;
+  $("prompt-settings-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    button.disabled = true;
+    showMessage(status);
+    try {
+      await request("/api/settings/defaults", {signal, method: "PUT", json: {reference_date: date.value}});
+      if (!signal.aborted) showMessage(status, "데이터 기준일을 저장했습니다.");
+    } catch (error) {
+      if (!signal.aborted) showMessage(status, errorText(error, "데이터 기준일을 확인하세요."));
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
 export async function settingsView(signal, query) {
   const kinds = ["connections", "mcp"];
-  const lists = await Promise.all(kinds.map((kind) => get(settingsURL(kind), signal)));
+  const [connections, mcp, defaults] = await Promise.all([
+    ...kinds.map((kind) => get(settingsURL(kind), signal)), get("/api/settings/defaults", signal),
+  ]);
+  const lists = [connections, mcp];
   if (signal.aborted) return;
   $("main").replaceChildren($("settings-view").content.cloneNode(true));
   kinds.forEach((kind, index) => registry(kind, lists[index], signal, query.get("add") === kind));
+  referenceDateSettings(defaults, signal);
   void goldSettings(signal);
   void clickhouseSettings(signal, query.get("check") === "clickhouse");
 }

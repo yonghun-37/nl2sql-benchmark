@@ -4,12 +4,12 @@ import json
 from pathlib import Path
 
 from nl2sql_bench.pipeline.locking import acquire_file_lock
-from nl2sql_bench.report.load import Record, mcp_metadata
+from nl2sql_bench.report.load import Record, mcp_metadata, prompt_label
 
 
 LEDGER_NAME = "ledger.jsonl"
 _CSV_FIELDS = (
-    "run_id", "run_dir", "finished_at", "system", "model", "prompt_hash", "mcp_digest", "dataset_hash",
+    "run_id", "run_dir", "finished_at", "system", "model", "prompt_hash", "prompt_name", "prompt_leakage_suspected", "mcp_digest", "dataset_hash",
     "items", "snapshot_id", "benchmark_index", "ci", "ex", "ex_ci_95", "r_ves", "valid_sql_rate",
     "latency_p50_ms", "tokens", "tool_calls_mean", "reeval",
 )
@@ -30,6 +30,8 @@ def ledger_entry(summary: Record, run_meta: Record, run_dir: str, *, reeval: boo
                                            "valid_sql_rate", "tool_calls_mean")},
         "run_dir": run_dir, "mcp_digest": digest, "ci": overall.get("benchmark_index_ci_95"),
         "latency_p50_ms": overall["latency_ms"]["p50"], "tokens": overall["total_tokens"]["sum"],
+        "prompt_name": prompt_label(meta),
+        "prompt_leakage_suspected": bool(meta.get("prompt_leakage_suspected")),
         "reeval": reeval,
     }
 

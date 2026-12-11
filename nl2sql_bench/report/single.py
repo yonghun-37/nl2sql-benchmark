@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from nl2sql_bench.report.dashboard import single_run_page
-from nl2sql_bench.report.load import Record, Run, load_runs
+from nl2sql_bench.report.load import Record, Run, load_runs, prompt_label
 
 _MISSING = "–"
 
@@ -155,11 +155,23 @@ def build_run_reports(
     run, = load_runs([directory], redaction_sources=redaction_sources)
     run_id = _display(run, run.run_id)
     metadata = _metadata(run)
+    label = prompt_label(run.meta)
+    if label:
+        metadata["프롬프트"] = label
+    if run.meta.get("prompt_leakage_suspected"):
+        metadata["프롬프트 검사"] = "유출 의심"
+    if run.meta.get("reference_date"):
+        metadata["데이터 기준일"] = run.meta["reference_date"]
+    prompt_path = directory / "prompt.md"
+    disclosure = ""
+    if label and prompt_path.is_file() and not prompt_path.is_symlink():
+        text = prompt_path.read_bytes().decode("utf-8")
+        disclosure = f'<details><summary>프롬프트 보기</summary><pre>{escape(_display(run, text))}</pre></details>'
     tables = _tables(run)
     labels = "".join(f"<div><dt>{escape(key)}</dt><dd>{escape(value)}</dd></div>" for key, value in metadata.items())
     html = single_run_page(
         f'<header><div class="wrap"><h1>{escape(run_id)}</h1><dl class="single-meta">{labels}</dl></div></header>'
-        '<main class="wrap">' + "".join(_html_table(*table) for table in tables) + _wrong_items(run) + "</main>"
+        '<main class="wrap">' + disclosure + "".join(_html_table(*table) for table in tables) + _wrong_items(run) + "</main>"
     )
     markdown = "\n\n".join([
         f"# NL2SQL 평가 보고서 · {_markdown(run_id)}",

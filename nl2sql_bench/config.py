@@ -197,6 +197,8 @@ class SystemConfig:
     schema_file: str | None = None
     item_timeout_s: float = 300
     mcp_servers: dict[str, MCPConfig] = field(default_factory=dict)
+    _prompt_text: str | None = field(default=None, init=False, repr=False)
+    _reference_date: str = field(default="", init=False, repr=False)
 
 
 @dataclass
@@ -219,6 +221,8 @@ class Config:
         values = asdict(self)
         values["clickhouse"].pop("default_sources")
         values["clickhouse"].pop("host_sources")
+        for system in values["systems"]:
+            del system["_prompt_text"], system["_reference_date"]
         return mask_secrets(values, redact=secret_pattern(values))
 
 

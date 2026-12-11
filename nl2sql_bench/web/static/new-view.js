@@ -287,51 +287,108 @@ function mcpPicker(servers, saved, signal, onChange) {
 
 function promptPicker(prompts, defaults, saved, signal, onChange) {
   const select = $("prompt");
+  const version = $("new-prompt-version");
   const warning = $("prompt-warning");
   const preview = $("prompt-content");
-  const details = $("prompt-preview");
-  const available = new Set(prompts.map(({path}) => path));
+  const badge = $("new-prompt-leakage");
+  const byPath = new Map(prompts.map((entry) => [entry.path, entry]));
+  const identity = (ref) => ref?.replace(/@[0-9]+$/, "") ?? "";
+  let kind;
+  let chosen = saved;
   let automatic = !saved;
   let loading;
-  select.append(option("", "프롬프트 선택"), ...prompts.map(({path, name}) => option(path, name)));
-  if (saved) {
-    select.value = available.has(saved) ? saved : "";
-    if (!select.value) showMessage(warning, `저장된 프롬프트 ‘${saved}’을 찾을 수 없습니다. 새 템플릿을 선택하세요.`);
+
+  function availableVersions(entry) {
+    return (entry.versions ?? []).filter((item) => [kind, "any"].includes(item.kind ?? entry.kind));
+  }
+
+  function value() {
+    if (!select.value || (version.required && !version.value)) return "";
+    return version.value ? `${select.value}@${version.value}` : select.value;
   }
 
   async function loadPreview() {
     loading?.abort();
-    loading = new AbortController();
-    const requestSignal = AbortSignal.any([signal, loading.signal]);
-    const path = select.value;
+    badge.hidden = true;
+    const path = value();
     if (!path) {
       preview.textContent = "프롬프트를 선택하세요.";
       return;
     }
+    const entry = byPath.get(select.value);
+    const chosenVersion = entry.versions?.find((item) => String(item.version) === version.value);
+    const savedLeakage = !!(chosenVersion?.leakage_suspected ?? entry.leakage_suspected);
+    badge.hidden = !savedLeakage;
+    loading = new AbortController();
+    const requestSignal = AbortSignal.any([signal, loading.signal]);
     preview.textContent = "프롬프트를 불러오는 중입니다.";
     try {
       const payload = await get(`/api/prompts?${new URLSearchParams({path})}`, requestSignal);
-      if (!requestSignal.aborted) preview.textContent = payload.content;
+      if (!requestSignal.aborted) {
+        preview.textContent = payload.preview;
+        badge.hidden = !(savedLeakage || payload.leakage_suspected);
+      }
     } catch (error) {
-      if (!requestSignal.aborted) preview.textContent = errorText(error, "프롬프트 파일을 확인하세요.");
+      if (!requestSignal.aborted) preview.textContent = errorText(error, "프롬프트를 확인하세요.");
     }
+  }
+
+  function updateVersions(ref) {
+    const entry = byPath.get(select.value);
+    const latestAllowed = entry && [kind, "any"].includes(entry.kind);
+    const versions = entry ? availableVersions(entry) : [];
+    $("new-prompt-version-field").hidden = !versions.length;
+    version.required = versions.length > 0 && !latestAllowed;
+    version.replaceChildren(
+      ...(versions.length ? [option("", latestAllowed ? `최신 (v${entry.latest_version})` : "호환 버전 선택")] : []),
+      ...versions.slice().reverse().map((item) => option(item.version, `v${item.version}`)),
+    );
+    const pin = ref?.match(/@([0-9]+)$/)?.[1];
+    if (pin && versions.some((item) => String(item.version) === pin)) version.value = pin;
+    const invalidPin = pin && !versions.some((item) => String(item.version) === pin);
+    if (invalidPin) {
+      select.value = "";
+      $("new-prompt-version-field").hidden = true;
+      version.required = false;
+    }
+    void loadPreview();
   }
 
   select.addEventListener("change", () => {
     automatic = false;
     showMessage(warning);
-    if (details.open) void loadPreview();
+    updateVersions();
+    chosen = value();
     onChange();
   });
-  details.addEventListener("toggle", () => { if (details.open) void loadPreview(); });
-  return (withMCP) => {
-    if (!automatic) return;
-    const path = withMCP ? defaults.prompt_llm_mcp : defaults.prompt_llm_only;
-    if (select.value !== path) {
-      select.value = available.has(path) ? path : "";
-      showMessage(warning, select.value ? "" : "기본 프롬프트가 없습니다. 템플릿을 선택하세요.");
-      if (details.open) void loadPreview();
-    }
+  version.addEventListener("change", () => {
+    automatic = false;
+    chosen = value();
+    void loadPreview();
+    onChange();
+  });
+  return {
+    value,
+    update(withMCP) {
+      const nextKind = withMCP ? "llm_mcp" : "llm_only";
+      if (kind === nextKind) return;
+      kind = nextKind;
+      const ref = automatic ? defaults[`prompt_${kind}`] : chosen;
+      select.replaceChildren(option("", "프롬프트 선택"));
+      for (const [builtin, label] of [[true, "기본"], [false, "내 프롬프트"]]) {
+        const group = element("optgroup");
+        group.label = label;
+        for (const entry of prompts) {
+          if (entry.builtin !== builtin || (entry.archived && entry.path !== identity(saved))) continue;
+          if (![kind, "any"].includes(entry.kind) && !availableVersions(entry).length) continue;
+          group.append(option(entry.path, entry.archived ? `${entry.name} (보관됨)` : entry.name));
+        }
+        if (group.children.length) select.append(group);
+      }
+      select.value = identity(ref);
+      updateVersions(ref);
+      showMessage(warning, select.value ? "" : "이 유형에서 사용할 프롬프트를 선택하세요.");
+    },
   };
 }
 
@@ -344,7 +401,7 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
   const message = $("form-error");
   const [setup, connections, servers, defaults, prompts, presets, saved, initialGold] = await Promise.all([
     get("/api/setup", signal), get(settingsURL("connections"), signal), get(settingsURL("mcp"), signal),
-    get("/api/settings/defaults", signal), get("/api/prompts", signal), get("/api/questions/presets", signal),
+    get("/api/settings/defaults", signal), get("/api/prompts?include_archived=true", signal), get("/api/questions/presets", signal),
     rerun ? get(`/api/runs/${encodeURIComponent(rerun)}/spec?include_scoring=true`, signal) : null,
     get("/api/gold", signal).catch(() => null),
   ]);
@@ -402,12 +459,13 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
     const serverNames = mcp.map(({server_id}) => serversByID.get(server_id) ?? server_id);
     if (!customName) runName.value = model ? [model.name, ...serverNames].join("+") : "";
     const prompt = $("prompt").selectedOptions[0];
+    const promptVersion = $("new-prompt-version").selectedOptions[0]?.textContent;
     const toolCount = mcp.reduce((total, entry) => total + entry.tools.length, 0);
     $("run-spec-summary").replaceChildren(...[
       ["모델", model?.name ?? "선택하세요"],
       ["MCP 허가", mcp.length ? `${serverNames.join(", ")} · 도구 ${count(toolCount)}개` : "MCP 없이 (LLM 단독)"],
       ["문항", questionText],
-      ["프롬프트", prompt?.value ? prompt.textContent : "선택하세요"],
+      ["프롬프트", promptPickerState.value() ? [prompt.textContent, promptVersion].filter(Boolean).join(" · ") : "선택하세요"],
     ].map(([label, value]) => {
       const row = element("div");
       row.append(element("dt", "", label), element("dd", "", value));
@@ -416,7 +474,7 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
     $("gold-basis").textContent = goldBasis();
     showMessage($("clickhouse-account-warning"), Object.entries(clickhouseWarnings)
       .map(([host, warning]) => `${host} · ${warning}`).join("\n"));
-    start.disabled = submitting || !model || mcpInvalid || !questions?.ids.length || unknownQuestions || !$("prompt").value;
+    start.disabled = submitting || !model || mcpInvalid || !questions?.ids.length || unknownQuestions || !promptPickerState.value();
   }
 
   const goldBasisLine = $("gold-basis");
@@ -443,11 +501,11 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
   window.addEventListener("focus", refreshGoldBasis, {signal});
 
   fields.disabled = false;
-  const updatePrompt = promptPicker(prompts, defaults, saved?.prompt, signal, updateSummary);
+  const promptPickerState = promptPicker(prompts, defaults, saved?.prompt, signal, updateSummary);
   mcpPicker(servers, saved?.mcp, signal, (selection, invalid) => {
     mcp = selection;
     mcpInvalid = invalid;
-    updatePrompt(!!mcp.length);
+    promptPickerState.update(!!mcp.length);
     updateSummary();
   });
   modelPicker(connections, saved?.model, signal, (selection) => { model = selection; updateSummary(); });
@@ -484,7 +542,7 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
     if (seed.value !== "") params.seed = seed.valueAsNumber;
     const spec = {
       model: {connection_id: model.connection_id, model_id: model.model_id, params},
-      mcp, prompt: $("prompt").value, max_steps: maxSteps.valueAsNumber,
+      mcp, prompt: promptPickerState.value(), max_steps: maxSteps.valueAsNumber,
       item_timeout_s: timeout.valueAsNumber, questions,
     };
     const body = {spec, ves_enabled: ves.checked};

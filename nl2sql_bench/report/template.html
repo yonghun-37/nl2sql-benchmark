@@ -297,7 +297,10 @@
           accuracy.append(element("span", "(" + metrics.ex_ci_95.map(percent).join("–") + ")", "secondary"));
         }
         const latency = [metrics.latency_ms?.p50, metrics.latency_ms?.p90].map(showNumber).join(" / ");
-        const hash = element("code", run.prompt_hash ?? "—", "hash");
+        const prompt = run.prompt;
+        const name = prompt?.name && (prompt.resolved_version == null ? prompt.name : `${prompt.name} v${prompt.resolved_version}`);
+        const hash = element("span", name || run.prompt_hash || "—", "hash");
+        if (run.prompt_leakage_suspected) hash.append(" · 유출 의심");
         if (run.prompt_hash) hash.title = run.prompt_hash;
         const hashCell = element("td");
         hashCell.append(hash);

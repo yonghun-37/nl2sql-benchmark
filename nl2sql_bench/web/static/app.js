@@ -1,5 +1,7 @@
 import {$, button, count, element, errorText, get, option, post, request, showMessage} from "./ui.js";
 import {settingsView} from "./settings-view.js";
+import {promptsView} from "./prompts-view.js";
+import {leakageBadge, promptLabel, renderPromptDiff} from "./prompt-diff.js";
 import {newView} from "./new-view.js";
 
 const main = $("main");
@@ -49,6 +51,8 @@ let selected = new Set();
 let routeController;
 let currentDetail;
 let liveRun;
+let promptGuard;
+let lastRoute = location.hash;
 
 function enableThemeToggle() {
   const root = document.documentElement;
@@ -316,6 +320,26 @@ async function runView(id, signal) {
   if (payload.run_meta?.spec) {
     $("rerun").href = `#/new?${new URLSearchParams({rerun: id})}`;
     $("rerun-actions").hidden = false;
+  }
+  const promptDetails = $("run-prompt");
+  const prompt = payload.run_meta?.prompt;
+  if (prompt) {
+    const name = $("run-prompt-label");
+    name.textContent = promptLabel(prompt);
+    if (payload.run_meta.prompt_leakage_suspected) name.append(" ", leakageBadge());
+    promptDetails.hidden = false;
+    promptDetails.addEventListener("toggle", async () => {
+      if (!promptDetails.open || promptDetails.dataset.loaded) return;
+      const content = $("run-prompt-text");
+      content.textContent = "프롬프트를 불러오는 중입니다.";
+      try {
+        const {text} = await get(`${endpoint}/prompt`, signal);
+        content.textContent = text;
+        promptDetails.dataset.loaded = "true";
+      } catch (error) {
+        if (!signal.aborted) content.textContent = errorText(error, "실행의 프롬프트 파일을 확인하세요.");
+      }
+    });
   }
   $("run-report").href = `${endpoint}/report.html`;
   $("copy-summary").addEventListener("click", async () => {
@@ -650,7 +674,7 @@ function rowTitle(row, title) {
 function renderLeaderboard(leaders) {
   const body = tableAt($("leaderboard"), "leaderboard",
     ["시스템", "Benchmark Index", "EX · 95% CI", "R-VES", "도구 호출 평균", "최대 단계 도달률",
-      "유효 SQL", "p50 지연", "평균 토큰", "프롬프트 해시"], "리더보드");
+      "유효 SQL", "p50 지연", "평균 토큰", "프롬프트"], "리더보드");
   for (const run of leaders) {
     const row = body.insertRow();
     const name = run.system || run.run_id;
@@ -670,7 +694,8 @@ function renderLeaderboard(leaders) {
     row.insertCell().append(element("span", "num", count(metrics.total_tokens?.mean)));
     const hash = row.insertCell();
     hash.className = "prompt-hash";
-    hash.textContent = run.prompt_hash ? run.prompt_hash.slice(0, 10) : "—";
+    hash.textContent = promptLabel(run.prompt) || (run.prompt_hash ? run.prompt_hash.slice(0, 10) : "—");
+    if (run.prompt_leakage_suspected) hash.append(leakageBadge());
     if (run.prompt_hash) hash.title = run.prompt_hash;
   }
 }
@@ -890,6 +915,33 @@ async function compareView(ids, signal) {
     button.addEventListener("click", () => void download(ids, format, signal, button));
   }
   renderLeaderboard(leaders);
+  const [left, right] = leaders;
+  const differentPrompts = leaders.length === 2 && left.prompt && right.prompt &&
+    (left.prompt.sha256 !== right.prompt.sha256 || left.prompt.ref !== right.prompt.ref);
+  if (differentPrompts) {
+    const trigger = $("compare-prompts");
+    const target = $("compare-prompt-diff");
+    trigger.hidden = false;
+    trigger.addEventListener("click", async () => {
+      if (!target.hidden) {
+        target.hidden = true;
+        trigger.setAttribute("aria-expanded", "false");
+        return;
+      }
+      trigger.disabled = true;
+      try {
+        const [before, after] = await Promise.all([left, right].map(({run_id}) => get(`${runURL(run_id)}/prompt`, signal)));
+        if (signal.aborted) return;
+        renderPromptDiff(target, before.text, after.text,
+          `${left.label} · ${promptLabel(left.prompt)}`, `${right.label} · ${promptLabel(right.prompt)}`);
+      } catch (error) {
+        if (!signal.aborted) showMessage(target, errorText(error, "실행의 프롬프트 파일을 확인하세요."));
+      } finally {
+        trigger.disabled = false;
+        trigger.setAttribute("aria-expanded", String(!target.hidden));
+      }
+    });
+  }
   renderBars(data, leaders);
   renderMatrix(data, leaders);
   renderMismatches(data, leaders);
@@ -913,6 +965,8 @@ async function ledgerView(signal) {
     const title = rowTitle(row, "");
     title.append(link);
     if (run.system && run.system !== run.run_id) title.append(element("span", "muted", run.run_id));
+    if (run.prompt_name) title.append(element("span", "muted", run.prompt_name));
+    if (run.prompt_leakage_suspected) title.append(leakageBadge());
     const finish = new Date(run.finished_at);
     const date = element("time", "num", Number.isFinite(finish.getTime()) ? runTime.format(finish) : "–");
     if (run.finished_at) date.dateTime = run.finished_at;
@@ -1130,6 +1184,7 @@ detail.addEventListener("close", () => {
 });
 
 async function showRoute() {
+  promptGuard = undefined;
   if (detail.open) detail.close();
   routeController?.abort();
   routeController = new AbortController();
@@ -1137,7 +1192,7 @@ async function showRoute() {
   const [path, search] = (location.hash || "#/new").split("?", 2);
   const query = new URLSearchParams(search);
   const tabs = {"#/new": ["new-tab", "새 평가"], "#/compare": ["compare-tab", "결과 비교"],
-    "#/ledger": ["ledger-tab", "기록"], "#/settings": ["settings-tab", "설정"]};
+    "#/ledger": ["ledger-tab", "기록"], "#/prompts": ["prompts-tab", "프롬프트"], "#/settings": ["settings-tab", "설정"]};
   const tab = tabs[path];
   const title = tab?.[1] ?? "실행 기록";
   document.title = `${title} · NL2SQL 채점`;
@@ -1156,6 +1211,9 @@ async function showRoute() {
           void refreshRuns();
         },
       });
+    } else if (path === "#/prompts") {
+      showPageMessage(title, "프롬프트를 불러오는 중입니다.");
+      await promptsView(signal, (guard) => { promptGuard = guard; });
     } else if (path === "#/settings") {
       showPageMessage(title, "설정을 불러오는 중입니다.");
       await settingsView(signal, query);
@@ -1197,6 +1255,11 @@ document.querySelector(".skip-link").addEventListener("click", (event) => {
   main.focus();
 });
 function openRoute() {
+  if (promptGuard && !promptGuard()) {
+    window.history.replaceState(window.history.state, "", lastRoute || "#/prompts");
+    return;
+  }
+  lastRoute = location.hash;
   window.scrollTo(0, 0);
   main.focus({preventScroll: true});
   void showRoute();

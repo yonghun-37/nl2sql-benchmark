@@ -136,6 +136,24 @@ nlb run --config configs/local.yaml --model gpt-x-om/gpt-x --ids q0001,q0002
 
 사용자 프리셋은 YAML의 `question_presets`에 정의하거나 웹 새 평가 화면에서 **프리셋으로 저장**으로 현재 문항 ID를 저장한다. 실행의 `run_meta.json`에는 모델 파라미터, 프롬프트, 허가 도구와 서버별 카탈로그 해시, 해석된 문항 ID, 프리셋 정보가 기록된다.
 
+### 사용자 프롬프트
+
+상단 **프롬프트** 탭에서 새 프롬프트를 추가하거나 기본 템플릿을 **복제해서 편집**한다. 저장할 때마다 새 버전이 만들어진다. **새 평가**의 모델 단계에서는 실행 유형에 맞는 프롬프트를 고르고 최신 또는 이전 버전을 지정할 수 있다. YAML의 `systems[].prompt`와 설정의 `defaults.prompt_llm_only`, `defaults.prompt_llm_mcp`는 파일 경로와 사용자 프롬프트 참조를 지원한다. 예를 들어 `user:sample@2`는 2번 버전, `user:sample`은 실행 준비 시 최신 버전이다.
+
+`{db_host}`는 문항의 호스트로, `{reference_date}`는 **설정 → 프롬프트 기본값 → 데이터 기준일**의 값으로 치환된다. 기준일을 비우면 변수가 그대로 남는다. 편집기에서 경고와 예시 호스트로 치환한 미리보기를 확인할 수 있다. 정답이나 난이도 변수는 저장이 차단된다. 골든 문항이나 정답 SQL과 일치하는 내용이 있으면 **유출 의심**으로 표시되며 저장은 가능하다.
+
+실행 폴더의 `prompt.md`에는 사용한 템플릿 원문을 보존한다. 실행 화면과 HTML 보고서의 **프롬프트 보기**에서 확인한다. 서로 다른 템플릿을 쓴 두 실행을 선택하면 **프롬프트 비교**를 열 수 있다. 보관한 프롬프트는 새 평가 선택 목록에서 숨겨지며, 실행 참조가 없는 항목만 영구 삭제할 수 있다. 티켓 20 이전에 템플릿 원문을 저장하지 않은 실행은 당시 해시를 표시한다.
+
+```bash
+nlb prompts import prompt.md --name Sample --kind llm_mcp --config configs/local.yaml
+nlb prompts list
+nlb prompts show user:sample@1
+nlb prompts export user:sample@1 -o saved-prompt.md
+nlb prompts lint saved-prompt.md --kind llm_mcp --config configs/local.yaml
+```
+
+`import`와 `lint`에서 `--config`를 생략하면 `configs/local.yaml`, `configs/example.yaml` 순으로 찾는다. 설정 파일이 없으면 템플릿 자체를 검사한다. 웹에서 별도 `--settings PATH`를 사용했다면 CLI에서도 해당 경로를 지정한다.
+
 ## 5. 채점 기준
 
 - **EX(실행 정확도)**는 채점 대상 중 예측 SQL과 정답 SQL의 실행 결과가 일치한 비율이다. 정답 SQL 실행 실패(`gold_error`)와 스냅샷에 일치하는 정답이 없는 문항(`gold_missing`)은 EX 분모에서 제외한다.
@@ -217,6 +235,7 @@ nlb ch-check --config configs/local.yaml --host 192.0.2.10 --sample 1
 | `nlb generate` | `--config PATH --system NAME` `[--run-id ID]` `[--resume]` `[--limit N]` `[--difficulty LEVEL]` `[--ids ID1,ID2]` | SQL을 생성해 `runs/<id>/predictions.jsonl`에 저장한다. |
 | `nlb evaluate` | `--config PATH --run runs/<id>` | 예측 파일을 채점해 결과, 요약, 단일 실행 보고서와 원장 항목을 작성한다. |
 | `nlb run` | `--config PATH`, `--system NAME` 또는 `--model CONN/MODEL [--mcp IDS] [--settings PATH] [--preset NAME]`, 공통 문항 선택 옵션 | 생성과 채점을 순서대로 실행한다. |
+| `nlb prompts` | `list\|show\|export\|import\|lint` `[--settings PATH] [--config PATH]` | 프롬프트 버전을 조회하거나 UTF-8 파일로 가져오기, 내보내기, 검사를 수행한다. |
 | `nlb presets` | `--config PATH` `[--settings PATH]` | 프리셋과 현재 골든셋에서 선택되는 문항 수를 표시한다. |
 | `nlb report` | `--runs DIR [DIR ...] --out PATH` | 채점된 실행을 비교하는 단일 HTML 대시보드를 만든다. |
 | `nlb report-run` | `RUN_DIR` | 기존 채점 결과로 `report.html`과 `report.md`를 재생성한다. |

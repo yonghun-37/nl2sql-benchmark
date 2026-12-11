@@ -20,28 +20,29 @@ from fastapi.staticfiles import StaticFiles
 
 from nl2sql_bench.ch_settings import merge_clickhouse
 from nl2sql_bench.config import ClickHouseConfig, Config, ConfigError, load_config, mask_secrets, secret_pattern
-from nl2sql_bench.dataset import dataset_hash, load_dataset
+from nl2sql_bench.dataset import load_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor, Executor
 from nl2sql_bench.gold.snapshot import DEFAULT_SNAPSHOTS_DIR, SnapshotError, load_current, verify_snapshot
 from nl2sql_bench.mcp_client import MCPError
 from nl2sql_bench.pipeline.evaluate import evaluation_items
-from nl2sql_bench.pipeline.generate import SystemFactory
+from nl2sql_bench.pipeline.generate import SystemFactory, pin_prompt
+from nl2sql_bench.prompts import PromptStore, read_prompt
 from nl2sql_bench.report.export import export_runs
 from nl2sql_bench.report.ledger import LEDGER_NAME, read_ledger
 from nl2sql_bench.report.load import Record
 from nl2sql_bench.run_spec import benchmark_items, prepare_run
 from nl2sql_bench.scoring.metrics import order_difficulties
 from nl2sql_bench.settings import DEFAULT_SETTINGS_PATH, SettingsEntryNotFound, SettingsStore
-from nl2sql_bench.systems.base import system_prompt_path
 from nl2sql_bench.types import GoldenItem
 from nl2sql_bench.web.jobs import ACTIVE, ExecutorFactory, GenerationOptions, Job, JobManager
 from nl2sql_bench.web.runs import (
     ITEM_FIELDS, METRIC_FIELDS, compare_runs, legacy_job, prediction_states, read_item, read_metadata,
     read_report_runs, result_states, trace_summary,
 )
+from nl2sql_bench.web.prompts import prompt_routes
 from nl2sql_bench.web.settings import settings_routes
 from nl2sql_bench.web.storage import (
-    InvalidRunPath, artifact, mask_run_data, read_object, run_directories, run_path, write_run_object,
+    InvalidRunPath, artifact, mask_run_data, read_object, run_directories, run_path,
 )
 
 _LOCAL_HOST = re.compile(r"(?:127\.0\.0\.1|localhost)(?::[0-9]+)?", re.IGNORECASE | re.ASCII)
@@ -77,6 +78,7 @@ def create_app(
     redact = secret_pattern(config_values)
     root = Path(runs_dir).resolve()
     snapshots = Path(snapshots_dir).resolve()
+    library = PromptStore(store.path.parent / "prompts")
     executor_lock = Lock()
     cached_executor: tuple[ClickHouseConfig, ClickHouseExecutor] | None = None
 
@@ -96,7 +98,7 @@ def create_app(
 
     manager = JobManager(
         config, root, redact=redact, system_factory=system_factory, executor_factory=scoring_executor,
-        snapshots_dir=snapshots, scoring_config=scoring_config,
+        snapshots_dir=snapshots, scoring_config=scoring_config, settings_store=store,
     )
 
     @asynccontextmanager
@@ -200,12 +202,16 @@ def create_app(
             raise HTTPException(422, f"Golden dataset has {len(errors)} error(s). {errors[0]}")
         difficulties = Counter(item.difficulty for item in items)
         order = order_difficulties(difficulties, config.scoring.difficulty_weights)
+        systems = []
+        for system in config.systems:
+            try:
+                template = library.resolve(system.prompt or f"prompts/{system.type}.md", allow_file=True)
+                digest = template.sha256
+            except ConfigError:
+                digest = None
+            systems.append({"name": system.name, "type": system.type, "model": system.llm.model, "prompt_hash": digest})
         return reply({
-            "systems": [
-                {"name": system.name, "type": system.type, "model": system.llm.model,
-                 "prompt_hash": dataset_hash(system_prompt_path(system))}
-                for system in config.systems
-            ],
+            "systems": systems,
             "ves": asdict(config.scoring.ves),
             "dataset": {
                 "total": len(items), "difficulty_order": order,
@@ -285,18 +291,27 @@ def create_app(
         try:
             if (prepared := options.prepared) is not None:
                 pattern = secret_pattern([config_values, asdict(prepared.system), *store.redaction_sources()])
-                write_run_object(path, "run_meta.json", {
+                initial = {
                     "run_id": run_id, "system": system,
                     "model": mask_secrets(prepared.spec.model.model_id, redact=pattern),
                     "filters": {"ids": prepared.spec.questions.ids, "limit": None, "difficulty": None},
                     **prepared.metadata(pattern),
-                })
+                }
+            else:
+                initial = {"run_id": run_id, "system": system}
+                system_config = next(entry for entry in config.systems if entry.name == system)
+                pattern = secret_pattern([config_values, *store.redaction_sources()])
+            if not options.resume:
+                pin_prompt(
+                    prepared.system if prepared is not None else system_config, store, benchmark_items(config),
+                    path, pattern, initial=initial,
+                )
             job = manager.enqueue(path, system, options)
-        except OSError:
+        except (OSError, ConfigError):
             if not options.resume:
                 with suppress(OSError):
-                    if options.prepared is not None:
-                        artifact(path, "run_meta.json").unlink(missing_ok=True)
+                    for name in ("prompt.md", "run_meta.json"):
+                        artifact(path, name).unlink(missing_ok=True)
                     path.rmdir()
             raise
         return reply({"run_id": run_id, "job_status": job.status}, status_code=202)
@@ -355,6 +370,15 @@ def create_app(
                 "has_predictions": artifact(path, "predictions.jsonl").is_file(),
             }
         return reply(payload)
+
+    @app.get("/api/runs/{run_id}/prompt")
+    def run_prompt(run_id: str) -> JSONResponse:
+        path = directory(run_id)
+        metadata = read_object(artifact(path, "run_meta.json")) or {}
+        prompt_path = artifact(path, "prompt.md")
+        if not prompt_path.is_file():
+            raise HTTPException(404, "Saved prompt not found")
+        return reply({"prompt": metadata.get("prompt"), "text": read_prompt(prompt_path)}, metadata)
 
     @app.get("/api/runs/{run_id}/spec")
     async def run_spec(run_id: str, include_scoring: bool = False) -> JSONResponse:
@@ -541,4 +565,5 @@ def create_app(
 
     app.mount("/static", StaticFiles(directory=_STATIC), name="static")
     app.include_router(settings_routes(store, config, directory, reply, scoring_executor))
+    app.include_router(prompt_routes(store, config, tuple({root, Path("runs").resolve()}), reply))
     return app

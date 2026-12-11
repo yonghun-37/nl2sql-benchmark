@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import json
 import os
 import re
 import sys
@@ -23,6 +24,7 @@ from nl2sql_bench.gold.snapshot import create_snapshot, load_current, verify_sna
 from nl2sql_bench.mcp_client import filter_tools, open_mcp
 from nl2sql_bench.pipeline.evaluate import evaluate
 from nl2sql_bench.pipeline.generate import generate
+from nl2sql_bench.prompts import KINDS, PromptStore, lint_prompt, read_prompt, reference_date, write_prompt
 from nl2sql_bench.pipeline.locking import acquire_prediction_lock
 from nl2sql_bench.questions import preset_list, question_presets, resolve_questions
 from nl2sql_bench.report.dashboard import build_dashboard
@@ -56,7 +58,7 @@ def _build_parser() -> argparse.ArgumentParser:
             questions = generate_command.add_mutually_exclusive_group()
             questions.add_argument("--preset", help="Question preset name")
             generate_command.add_argument("--mcp", help="Comma-separated MCP server IDs using their default tools")
-            generate_command.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
+        generate_command.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
         system.add_argument("--system", required=command == "generate")
         generate_command.add_argument("--run-id")
         generate_command.add_argument("--resume", action="store_true")
@@ -114,6 +116,23 @@ def _build_parser() -> argparse.ArgumentParser:
     presets = commands.add_parser("presets", help="List question presets and their question counts")
     presets.add_argument("--config", required=True)
     presets.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
+
+    prompts = commands.add_parser("prompts", help="List, inspect and manage prompt templates")
+    prompt_commands = prompts.add_subparsers(dest="prompt_command", required=True)
+    for action in ("list", "show", "export", "import", "lint"):
+        command = prompt_commands.add_parser(action)
+        command.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
+        command.add_argument("--config", type=Path, help="Benchmark config for linting and credential masking")
+        if action in {"show", "export", "lint"}:
+            command.add_argument("ref")
+        if action == "export":
+            command.add_argument("-o", "--out", type=Path, required=True)
+        if action == "import":
+            command.add_argument("file", type=Path)
+            command.add_argument("--name", required=True)
+            command.add_argument("--kind", choices=KINDS, required=True)
+        if action == "lint":
+            command.add_argument("--kind", choices=KINDS)
 
     gold = commands.add_parser("gold", help="Manage gold result snapshots")
     gold_commands = gold.add_subparsers(dest="gold_command", required=True)
@@ -224,8 +243,8 @@ def _generate(args: argparse.Namespace) -> int:
     config = None
     try:
         config = load_config(args.config)
+        store = SettingsStore(args.settings, args.config)
         if args.command == "run":
-            store = SettingsStore(args.settings, args.config)
             config = _with_clickhouse_settings(config, store)
         if args.command == "run" and args.model is not None:
             assert store is not None
@@ -243,7 +262,7 @@ def _generate(args: argparse.Namespace) -> int:
                 ))
             run_dir = asyncio.run(generate(
                 config, args.system, run_id=args.run_id, resume=args.resume, limit=args.limit,
-                difficulty=args.difficulty, ids=ids,
+                difficulty=args.difficulty, ids=ids, settings_store=store,
             ))
     except (OSError, ValueError) as exc:
         sources = [asdict(config)] if config is not None else []
@@ -275,16 +294,76 @@ async def _generate_from_spec(args: argparse.Namespace, config: Config, store: S
         questions["ids"] = args.ids
     if args.difficulty is not None:
         questions["difficulty"] = [args.difficulty]
-    run = await prepare_run(config, store, {
-        "model": {"connection_id": connection_id, "model_id": model_id}, "mcp": servers, "questions": questions,
-    }, question_limit=args.limit)
+    spec = {"model": {"connection_id": connection_id, "model_id": model_id}, "mcp": servers, "questions": questions}
+    if args.resume:
+        run_id = args.run_id
+        if run_id in {".", "..", ""} or any(char in run_id for char in ("/", "\\", "\0")):
+            raise ConfigError("run_id must be a single non-empty directory name")
+        try:
+            previous = json.loads((Path("runs") / run_id / "run_meta.json").read_bytes())
+        except FileNotFoundError:
+            previous = {}
+        saved_prompt = previous.get("prompt")
+        if isinstance(saved_prompt, dict) and isinstance(saved_prompt.get("ref"), str):
+            spec["prompt"] = saved_prompt["ref"]
+    run = await prepare_run(config, store, spec, question_limit=args.limit)
     _warn_clickhouse_accounts(config, filter_items(benchmark_items(config), ids=run.spec.questions.ids))
     prefix = re.sub(r"[^A-Za-z0-9._+-]+", "-", run.system.name)[:64]
     run_id = args.run_id if args.run_id is not None else f"{prefix}-{datetime.now(UTC):%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
     redact = secret_pattern([asdict(config), asdict(run.system), *store.redaction_sources()])
     if any(mask_secrets(value, redact=redact) != value for value in (run.system.name, run_id)):
         raise ConfigError("Choose a run name and ID that do not contain credentials")
-    return await generate(config, run.system.name, run_id=run_id, resume=args.resume, prepared=run)
+    return await generate(config, run.system.name, run_id=run_id, resume=args.resume, prepared=run, settings_store=store)
+
+
+def _prompts(args: argparse.Namespace) -> int:
+    store = SettingsStore(args.settings, args.config)
+    library = PromptStore(store.path.parent / "prompts")
+    action = args.prompt_command
+    redact = secret_pattern(store.redaction_sources())
+    try:
+        config_path = args.config
+        if config_path is None:
+            config_path = next((path for path in map(Path, ("configs/local.yaml", "configs/example.yaml"))
+                                if path.is_file()), None)
+        config = load_config(config_path) if config_path is not None else None
+        redact = secret_pattern([asdict(config) if config else {}, *store.redaction_sources()])
+        if action == "list":
+            for entry in library.list():
+                suffix = f" (v{entry['latest_version']})" if not entry["builtin"] else ""
+                badge = " · 유출 의심" if entry.get("leakage_suspected") else ""
+                print(mask_secrets(f"{entry['path']}\t{entry['name']}{suffix}\t{entry['kind']}{badge}", redact=redact))
+            return 0
+        items = benchmark_items(config) if config is not None and action in {"import", "lint"} else []
+        date = reference_date(store) if action in {"import", "lint"} else ""
+        if action == "import":
+            entry = library.save(
+                {"name": args.name, "kind": args.kind, "text": read_prompt(args.file)},
+                items=items, reference_date=date, redact=redact,
+            )
+            print(f"{entry['path']}@{entry['latest_version']}")
+            if entry["leakage_suspected"]:
+                print("유출 의심")
+            return 0
+        if action == "lint" and not args.ref.startswith("user:") and Path(args.ref).is_file():
+            template = library.resolve(args.ref, allow_file=True)
+        else:
+            template = library.resolve(args.ref)
+        if action == "lint":
+            issues = lint_prompt(template.text, args.kind or template.kind, items, date)
+            for issue in issues:
+                print(mask_secrets(f"{issue.severity} · {issue.message}", redact=redact))
+            return int(any(issue.severity == "error" for issue in issues))
+        if redact and redact.search(template.text):
+            raise ConfigError("프롬프트에 저장된 인증 정보가 포함되어 있습니다.")
+        if action == "export":
+            write_prompt(args.out, template.text)
+        else:
+            sys.stdout.write(template.text)
+        return 0
+    except (OSError, ValueError) as exc:
+        print(mask_secrets(str(exc), redact=redact), file=sys.stderr)
+        return 1
 
 
 def _presets(args: argparse.Namespace) -> int:
@@ -472,11 +551,12 @@ def _ledger(args: argparse.Namespace) -> int:
     def score(value: float | None, *, rate: bool = False) -> str:
         return "–" if value is None else f"{value:.1%}" if rate else f"{value:.1f}"
 
-    table = [("Run", "Finished (UTC)", "System", "Items", "Index", "EX", "R-VES", "Valid SQL", "p50 ms", "Tools")]
+    table = [("Run", "Finished (UTC)", "System", "Items", "Index", "EX", "R-VES", "Valid SQL", "p50 ms", "Tools", "Prompt leakage")]
     table.extend((
         row["run_id"], row["finished_at"], row.get("system") or "–", str(row.get("items", "–")),
         score(row.get("benchmark_index")), score(row.get("ex"), rate=True), score(row.get("r_ves")),
         score(row.get("valid_sql_rate"), rate=True), score(row.get("latency_p50_ms")), score(row.get("tool_calls_mean")),
+        "유출 의심" if row.get("prompt_leakage_suspected") else "–",
     ) for row in rows)
     widths = [max(map(len, column)) for column in zip(*table, strict=True)]
     for row in table:
@@ -520,6 +600,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _mcp_import_opencode(args)
     if args.command == "serve":
         return _serve(args)
+    if args.command == "prompts":
+        return _prompts(args)
     if args.command == "presets":
         return _presets(args)
     if args.command == "gold":

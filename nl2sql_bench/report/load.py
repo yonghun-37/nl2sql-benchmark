@@ -61,6 +61,7 @@ def _metadata(*sources: Record, default_id: str) -> Record:
         for key in fields
     }
     for key, kind in {
+        "prompt": dict, "prompt_leakage_suspected": bool, "reference_date": str,
         "gold_source": str, "snapshot_id": str, "snapshot_items": int, "live_items": int, "missing_items": int,
     }.items():
         for source in sources:
@@ -69,6 +70,14 @@ def _metadata(*sources: Record, default_id: str) -> Record:
                 break
     meta["run_id"] = meta["run_id"] or default_id
     return meta
+
+
+def prompt_label(meta: Record) -> str | None:
+    prompt = meta.get("prompt")
+    if not isinstance(prompt, dict) or not isinstance(name := prompt.get("name"), str):
+        return None
+    version = prompt.get("resolved_version")
+    return f"{name} v{version}" if type(version) is int else name
 
 
 def _system_config(summary_meta: Record, run_meta: Record, name: str | None) -> Record | None:

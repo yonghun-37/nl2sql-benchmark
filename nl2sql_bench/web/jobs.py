@@ -16,6 +16,7 @@ from nl2sql_bench.pipeline.evaluate import EvaluationCancelled, EvaluationError,
 from nl2sql_bench.pipeline.generate import GenerationError, SystemFactory, generate
 from nl2sql_bench.report.load import Record
 from nl2sql_bench.run_spec import PreparedRun
+from nl2sql_bench.settings import SettingsStore
 from nl2sql_bench.web.storage import InvalidRunPath, artifact, read_object, run_directories, write_job
 
 type JobStatus = Literal["queued", "running", "done", "failed", "cancelled", "interrupted"]
@@ -85,12 +86,13 @@ class JobManager:
         self, config: Config, runs_dir: Path, *, redact: re.Pattern[str] | None = None,
         system_factory: SystemFactory | None = None, executor_factory: ExecutorFactory = ClickHouseExecutor,
         snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR,
-        scoring_config: Callable[[], Config] | None = None,
+        scoring_config: Callable[[], Config] | None = None, settings_store: SettingsStore | None = None,
     ) -> None:
         self.config = config
         self.runs_dir = runs_dir
         self.redact = redact
         self.system_factory = system_factory
+        self.settings_store = settings_store
         self.executor_factory = executor_factory
         self.scoring_config = scoring_config or (lambda: config)
         self.jobs: dict[str, Job] = {}
@@ -222,13 +224,13 @@ class JobManager:
         options = job.generation
         if options is not None:
             assert job.system is not None
-            for name in ("run_meta.json", "predictions.jsonl", "traces"):
+            for name in ("run_meta.json", "prompt.md", "predictions.jsonl", "traces"):
                 artifact(job.directory, name)
             job.generation_task = asyncio.create_task(generate(
                 self.config, job.system, run_id=job.directory.name, runs_dir=self.runs_dir,
                 resume=options.resume, limit=options.limit, difficulty=options.difficulty, ids=options.ids,
                 on_progress=job.add_progress, system_factory=self.system_factory, reserved_run_dir=True,
-                prepared=options.prepared,
+                prepared=options.prepared, settings_store=self.settings_store,
             ))
             try:
                 await job.generation_task

@@ -4,8 +4,8 @@ import json
 import re
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractAsyncContextManager, contextmanager
-from dataclasses import asdict
+from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext
+from dataclasses import asdict, replace
 from datetime import datetime
 from math import isfinite
 from pathlib import Path
@@ -14,10 +14,15 @@ from time import perf_counter
 from typing import Any, BinaryIO
 from urllib.parse import quote
 
-from nl2sql_bench.config import Config, SystemConfig, mask_secrets, require_resolved, secret_pattern
+from nl2sql_bench.config import Config, ConfigError, SystemConfig, mask_secrets, require_resolved, secret_pattern
 from nl2sql_bench.dataset import dataset_hash, filter_items, load_dataset
 from nl2sql_bench.pipeline.locking import acquire_prediction_lock
+from nl2sql_bench.prompts import (
+    PromptStore, PromptTemplate, has_leakage, lint_prompt, prompt_identity, read_prompt,
+    reference_date, validate_reference_date, write_prompt,
+)
 from nl2sql_bench.run_spec import PreparedRun
+from nl2sql_bench.settings import DEFAULT_SETTINGS_PATH, SettingsStore
 from nl2sql_bench.systems.base import NL2SQLSystem, build_system
 from nl2sql_bench.systems.llm_mcp import LLMMCPSystem
 from nl2sql_bench.types import GenerationTrace, GoldenItem, Prediction, Question
@@ -80,34 +85,41 @@ def _locked_predictions(path: Path, *, resume: bool) -> Iterator[BinaryIO]:
         yield output  # Closing the handle releases the lock, including after a process crash.
 
 
-def _save_run_meta(path: Path, metadata: dict[str, Any], resume: bool) -> None:
-    if resume and path.exists():
-        current = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(current, dict) or any(
-            current.get(key) != metadata[key]
-            for key in metadata.keys() - {"filters", "hidden_tools", "mcp_tools_hash", "mcp_servers", "mcp_allowed_tools"}
-        ):
-            raise GenerationError("Run metadata differs from the current system, prompt, schema, or dataset")
-        if current.get("mcp_tools_hash") != metadata.get("mcp_tools_hash"):
-            raise GenerationError("MCP tool catalog differs from the catalog recorded at generation")
-        filters = metadata["filters"]
-        previous = current.get("resume_filters", [])
-        updated = current.copy()
-        if filters != current.get("filters") and filters not in previous:
-            updated["resume_filters"] = [*previous, filters]
-        if "hidden_tools" in metadata:
-            updated["hidden_tools"] = sorted(set(current.get("hidden_tools", [])) | set(metadata["hidden_tools"]))
-        for key in ("mcp_servers", "mcp_allowed_tools"):
-            if key in metadata:
-                updated[key] = metadata[key]
-        if updated == current:
-            return
-        metadata = updated
-    _write_json(path, metadata)
+def _resume_run_meta(current: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
+    mutable = {"filters", "hidden_tools", "mcp_tools_hash", "mcp_servers", "mcp_allowed_tools",
+               "prompt_leakage_suspected"}
+    if "prompt" not in current:
+        mutable.update(("prompt", "reference_date"))
+    if any(current.get(key) != metadata[key] for key in metadata.keys() - mutable):
+        raise GenerationError("Run metadata differs from the current system, prompt, schema, or dataset")
+    if current.get("mcp_tools_hash") != metadata.get("mcp_tools_hash"):
+        raise GenerationError("MCP tool catalog differs from the catalog recorded at generation")
+    filters = metadata["filters"]
+    previous = current.get("resume_filters", [])
+    updated = current.copy()
+    if filters != current.get("filters") and filters not in previous:
+        updated["resume_filters"] = [*previous, filters]
+    if "hidden_tools" in metadata:
+        updated["hidden_tools"] = sorted(set(current.get("hidden_tools", [])) | set(metadata["hidden_tools"]))
+    for key in ("mcp_servers", "mcp_allowed_tools", "prompt", "reference_date", "prompt_leakage_suspected"):
+        if key in metadata:
+            updated[key] = metadata[key]
+    return updated
+
+
+def _read_run_meta(path: Path) -> dict[str, Any]:
+    try:
+        current = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return {}
+    if not isinstance(current, dict):
+        raise GenerationError("Invalid run metadata")
+    return current
 
 
 def _system_snapshot(config: SystemConfig, redact: re.Pattern[str] | None) -> dict[str, Any]:
     snapshot = asdict(config)
+    del snapshot["_prompt_text"], snapshot["_reference_date"]
     # Keep the legacy serialized defaults so existing run metadata still matches on resume.
     if not config.llm.headers:
         del snapshot["llm"]["headers"]
@@ -149,12 +161,65 @@ async def _solve(
         return item.id, prediction, trace, int((perf_counter() - started) * 1_000)
 
 
+def pin_prompt(
+    system: SystemConfig, store: SettingsStore, items: Sequence[GoldenItem], run_dir: Path,
+    redact: re.Pattern[str] | None, *, current: dict[str, Any] | None = None,
+    initial: dict[str, Any] | None = None, publish: bool = True,
+) -> tuple[PromptTemplate, dict[str, Any]]:
+    """Freeze the prompt before a job can outlive edits to the source or the settings."""
+    require_resolved((system.type, system.prompt))
+    library = PromptStore(store.path.parent / "prompts")
+    ref = system.prompt or f"prompts/{system.type}.md"
+    if not isinstance(ref, str):
+        raise ConfigError("유효하지 않은 프롬프트 참조입니다.")
+    path = run_dir / "prompt.md"
+    meta_path = run_dir / "run_meta.json"
+    if path.is_symlink() or meta_path.is_symlink():
+        raise GenerationError("Invalid run prompt artifact path")
+    current = current or {}
+    with library.lock() if ref.startswith("user:") else nullcontext():
+        saved = current.get("prompt")
+        if isinstance(saved, dict):
+            pinned = saved["ref"]
+            if ref not in {pinned, prompt_identity(pinned)}:
+                raise GenerationError("Run metadata differs from the requested prompt")
+            template = PromptTemplate(pinned, saved["name"], system.type, read_prompt(path), saved["resolved_version"])
+            if template.sha256 != saved["sha256"] or template.sha256 != current.get("prompt_hash"):
+                raise GenerationError("Saved prompt text differs from the recorded hash")
+            date = validate_reference_date(current.get("reference_date", ""))
+        else:
+            template = library.resolve(ref, kind=system.type, allow_file=True)
+            if current.get("prompt_hash") not in {None, template.sha256}:
+                raise GenerationError("Run metadata differs from the current system, prompt, schema, or dataset")
+            date = "" if current.get("system_config") else reference_date(store)
+        if redact and any(redact.search(value) for value in (template.text, template.ref, template.name)):
+            raise ConfigError("프롬프트에 저장된 인증 정보가 포함되어 있습니다.")
+        issues = lint_prompt(template.text, system.type, items, date)
+        if template.version is not None and any(issue.severity == "error" for issue in issues):
+            raise ConfigError("프롬프트에 사용할 수 없는 변수가 있습니다.")
+        fields = {"prompt": template.metadata(), "prompt_hash": template.sha256, "reference_date": date}
+        if current.get("prompt_leakage_suspected") or template.leakage_suspected or has_leakage(issues):
+            fields["prompt_leakage_suspected"] = True
+        if publish:
+            if template.version is not None:
+                library.remember_run_root(run_dir.parent)
+            if not isinstance(saved, dict):
+                write_prompt(path, template.text)
+            updated = {**(initial or {}), **current, **fields}
+            if isinstance(updated.get("spec"), dict):
+                updated["spec"] = {**updated["spec"], "prompt": template.ref}
+            if updated != current:
+                _write_json(meta_path, updated)
+    return template, fields
+
+
 async def generate(
     config: Config, system_name: str, *, run_id: str | None = None, resume: bool = False,
     limit: int | None = None, difficulty: str | None = None, ids: Sequence[str] | None = None,
     runs_dir: str | Path = "runs",
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     system_factory: SystemFactory | None = None, reserved_run_dir: bool = False, prepared: PreparedRun | None = None,
+    settings_store: SettingsStore | None = None,
 ) -> Path:
     """Generate and append predictions to one run directory."""
     if prepared is None:
@@ -188,38 +253,58 @@ async def generate(
     selected = filter_items(items, limit=limit, difficulty=difficulty, ids=ids)
     if prepared is not None and [item.id for item in selected] != prepared.spec.questions.ids:
         raise GenerationError("The selected questions changed after submission. Resolve the question set again.")
-    redact = secret_pattern([asdict(config), asdict(system_config)])
+    store = settings_store or SettingsStore(DEFAULT_SETTINGS_PATH, None)
+    redact = secret_pattern([asdict(config), asdict(system_config), *store.redaction_sources()])
     run_dir = Path(runs_dir) / run_id
-
-    async with (system_factory or build_system)(system_config) as system:
-        metadata = {
-            "run_id": run_id, "system": system_name,
-            "model": mask_secrets(system_config.llm.model, redact=redact),
-            "system_config": _system_snapshot(system_config, redact),
-            "prompt_hash": system.prompt_hash, "schema_hash": system.schema_hash,
-            "dataset_hash": dataset_hash(config.dataset.path),
-            "dataset_field_map": config.dataset.field_map,
-            "filters": {"limit": limit, "difficulty": difficulty, "ids": list(ids) if ids is not None else None},
-        }
-        if isinstance(system, LLMMCPSystem):
-            metadata["hidden_tools"] = mask_secrets(system.hidden_tools, redact=redact)
-            metadata["mcp_tools_hash"] = system.mcp_tools_hash
-            metadata["mcp_allowed_tools"] = mask_secrets(system.allowed_tools, redact=redact)
-        if prepared is not None:
-            hashes = system.catalog_hashes if isinstance(system, LLMMCPSystem) else None
-            metadata.update(prepared.metadata(redact, catalog_hashes=hashes))
-        if isinstance(system, LLMMCPSystem) and system.mcp_servers:
-            metadata["mcp_servers"] = mask_secrets(
-                {name: asdict(connection) for name, connection in system.mcp_servers.items()},
-                redact=redact, redact_keys=True, label_maps={"mcp_servers"},
-            )
-        try:
-            run_dir.mkdir(parents=True, exist_ok=resume or reserved_run_dir)
-        except FileExistsError:
-            raise GenerationError(f"Run {run_id} already exists. Use --resume or choose a new --run-id") from None
-        with _locked_predictions(run_dir / "predictions.jsonl", resume=resume) as output:
+    try:
+        run_dir.mkdir(parents=True, exist_ok=resume or reserved_run_dir)
+    except FileExistsError:
+        raise GenerationError(f"Run {run_id} already exists. Use --resume or choose a new --run-id") from None
+    with _locked_predictions(run_dir / "predictions.jsonl", resume=resume) as output:
+        path = run_dir / "run_meta.json"
+        current = _read_run_meta(path) if resume or reserved_run_dir else {}
+        verify_resume = resume and bool(current.get("system_config"))
+        template, prompt_fields = pin_prompt(
+            system_config, store, items, run_dir, redact, current=current, publish=not verify_resume,
+        )
+        original = system_config
+        # Factories still receive a single system configuration. Runtime-only fields are never serialized.
+        system_config = replace(original, prompt=template.ref)
+        system_config._prompt_text = template.text
+        system_config._reference_date = prompt_fields["reference_date"]
+        async with (system_factory or build_system)(system_config) as system:
+            snapshot = _system_snapshot(original, redact)
+            if template.version is not None:
+                snapshot["prompt"] = template.ref
+            metadata = {
+                "run_id": run_id, "system": system_name,
+                "model": mask_secrets(system_config.llm.model, redact=redact),
+                "system_config": snapshot,
+                **prompt_fields, "schema_hash": system.schema_hash,
+                "dataset_hash": dataset_hash(config.dataset.path),
+                "dataset_field_map": config.dataset.field_map,
+                "filters": {"limit": limit, "difficulty": difficulty, "ids": list(ids) if ids is not None else None},
+            }
+            if isinstance(system, LLMMCPSystem):
+                metadata["hidden_tools"] = mask_secrets(system.hidden_tools, redact=redact)
+                metadata["mcp_tools_hash"] = system.mcp_tools_hash
+                metadata["mcp_allowed_tools"] = mask_secrets(system.allowed_tools, redact=redact)
+            if prepared is not None:
+                hashes = system.catalog_hashes if isinstance(system, LLMMCPSystem) else None
+                metadata.update(prepared.metadata(redact, catalog_hashes=hashes))
+                metadata["spec"]["prompt"] = template.ref
+            if isinstance(system, LLMMCPSystem) and system.mcp_servers:
+                metadata["mcp_servers"] = mask_secrets(
+                    {name: asdict(connection) for name, connection in system.mcp_servers.items()},
+                    redact=redact, redact_keys=True, label_maps={"mcp_servers"},
+                )
+            if verify_resume:
+                metadata = _resume_run_meta(current, metadata)
+                if "prompt" not in current:
+                    write_prompt(run_dir / "prompt.md", template.text)
             completed = _completed_ids(output, run_id, system_name) if resume else set()
-            _save_run_meta(run_dir / "run_meta.json", metadata, resume)
+            if metadata != current:
+                _write_json(path, metadata)
             (run_dir / "traces").mkdir(exist_ok=True)
             pending = [item for item in selected if item.id not in completed]
             await _generate_pending(

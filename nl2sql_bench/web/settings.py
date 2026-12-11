@@ -15,7 +15,8 @@ from nl2sql_bench.mcp_client import MCPError
 from nl2sql_bench.mcp_registry import discover, server_config
 from nl2sql_bench.model_registry import ModelRegistry
 from nl2sql_bench.questions import parse_preset, preset_list, question_presets, resolve_questions
-from nl2sql_bench.run_spec import benchmark_items, prompt_paths
+from nl2sql_bench.prompts import PromptStore, validate_reference_date
+from nl2sql_bench.run_spec import benchmark_items
 from nl2sql_bench.settings import (
     DEFAULTS, Record, SettingsStore, normalize_secret, public_entry, registry_entry, token_summary,
 )
@@ -111,6 +112,27 @@ def settings_routes(
         defaults = store.load()["defaults"]
         return reply({key: defaults[key] for key in DEFAULTS})
 
+    @router.put("/settings/defaults")
+    def edit_defaults(body: Record) -> JSONResponse:
+        if not body or body.keys() - {"reference_date", "prompt_llm_only", "prompt_llm_mcp"}:
+            raise ConfigError("Invalid prompt defaults")
+        if "reference_date" in body:
+            body["reference_date"] = validate_reference_date(body["reference_date"])
+        library = PromptStore(store.path.parent / "prompts")
+        for kind in ("llm_only", "llm_mcp"):
+            key = f"prompt_{kind}"
+            if key in body:
+                if not isinstance(body[key], str):
+                    raise ConfigError("Invalid prompt reference")
+                library.resolve(body[key], kind=kind)
+
+        def edit(settings: Record) -> Record:
+            settings["defaults"].update(body)
+            return settings["defaults"]
+
+        defaults = store.update(edit)
+        return reply({key: defaults[key] for key in DEFAULTS})
+
     @router.post("/settings/connections/{entry_id}/verify")
     async def verify_connection(entry_id: str) -> JSONResponse:
         settings = store.load()
@@ -149,15 +171,6 @@ def settings_routes(
             "token_info": token_info,
             **asdict(connection),
         }, *sources)
-
-    @router.get("/prompts")
-    def prompts(path: str | None = None) -> JSONResponse:
-        available = prompt_paths()
-        if path is None:
-            return reply([{"path": name, "name": file.stem} for name, file in available.items()])
-        if path not in available:
-            raise HTTPException(404, "Prompt template not found")
-        return reply({"path": path, "content": available[path].read_text(encoding="utf-8")})
 
     @router.get("/questions/presets")
     def list_presets() -> JSONResponse:

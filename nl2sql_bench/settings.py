@@ -19,7 +19,7 @@ type Record = dict[str, Any]
 DEFAULT_SETTINGS_PATH = Path(".nlb/settings.json")
 DEFAULTS = {
     "temperature": 0, "max_tokens": None, "prompt_llm_only": "prompts/llm_only.md",
-    "prompt_llm_mcp": "prompts/llm_mcp.md", "max_steps": 15, "item_timeout_s": 300,
+    "prompt_llm_mcp": "prompts/llm_mcp.md", "reference_date": "", "max_steps": 15, "item_timeout_s": 300,
 }
 _CONNECTION = {
     "name": "", "base_url": "", "api_key": "", "enabled": True, "model_ids": [],
@@ -358,9 +358,21 @@ class SettingsStore:
         except (OSError, ConfigError):
             return []
         try:
-            return [raw, resolve_env(raw)]
+            resolved = resolve_env(raw)
         except ConfigError:
             return [raw]
+        normalized: list[Record] = []
+        for registry, key in (("connections", "api_key"), ("mcp_servers", "token")):
+            for entry in resolved.get(registry, []):
+                value = entry.get(key)
+                if not isinstance(value, str):
+                    continue
+                try:
+                    require_resolved(value)
+                    normalized.append({key: normalize_secret(value, bearer=key == "token")})
+                except ConfigError:
+                    continue
+        return [raw, resolved, *normalized]
 
     def edit(self, registry: str, body: Record, entry_id: str | None = None) -> Record:
         defaults = _REGISTRIES[registry]

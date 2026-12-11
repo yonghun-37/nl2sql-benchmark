@@ -2,13 +2,13 @@ import re
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from math import isfinite
-from pathlib import Path
 from typing import Any
 
 from nl2sql_bench.config import Config, ConfigError, LLMConfig, SystemConfig, mask_secrets
 from nl2sql_bench.dataset import load_dataset
 from nl2sql_bench.mcp_registry import MCPConnection, server_config, verify_servers
 from nl2sql_bench.model_registry import resolve_connection
+from nl2sql_bench.prompts import PromptStore
 from nl2sql_bench.questions import QuestionSelection, question_presets, resolve_questions
 from nl2sql_bench.settings import Record, SettingsStore, registry_entry, string_list
 from nl2sql_bench.types import GoldenItem
@@ -69,14 +69,6 @@ def benchmark_items(config: Config) -> list[GoldenItem]:
     if errors:
         raise ConfigError(f"Golden dataset has {len(errors)} error(s). {errors[0]}")
     return items
-
-
-def prompt_paths() -> dict[str, Path]:
-    root = Path("prompts").resolve()
-    return {
-        f"prompts/{path.name}": path.resolve() for path in sorted(root.glob("*.md"))
-        if path.is_file() and path.resolve().parent == root
-    }
 
 
 def _name(value: Any, label: str) -> str:
@@ -151,8 +143,7 @@ async def prepare_run(
 
     system_type = "llm_mcp" if servers else "llm_only"
     prompt = _name(body.get("prompt", defaults[f"prompt_{system_type}"]), "prompt")
-    if prompt not in prompt_paths():
-        raise ConfigError("Select an available Markdown template from prompts/")
+    PromptStore(store.path.parent / "prompts").resolve(prompt, kind=system_type)
     max_steps = body.get("max_steps", defaults["max_steps"])
     if type(max_steps) is not int or max_steps <= 0:
         raise ConfigError("max_steps must be a positive integer")

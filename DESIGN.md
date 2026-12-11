@@ -118,13 +118,17 @@ class NL2SQLSystem(Protocol):
   - 루프: LLM → tool_call → MCP 실행 → 결과 반환, 최대 `max_steps`(기본 15)회. 종료는 LLM이 내장 툴 `submit_sql(sql)`을 호출할 때. 마지막 응답에 ```sql 블록만 있으면 그것도 추출.
   - **풀이 시스템에는 DB 실행 권한을 주지 않는다.** `run_sql` 같은 실행 툴은 만들지 않으며, ClickHouse 접속정보는 generate 단계 코드에 전달하지 않는다 (executor는 evaluate 단계 전용). MCP 툴 중 쿼리 실행 계열이 있으면 `mcp.tool_denylist`로 차단하고, 허용 툴은 `mcp.tool_allowlist`로 지정 가능.
 - LLM 어댑터: 사내 **LiteLLM 프록시**(OpenAI 호환 API) 경유. `openai_compat` 어댑터 하나로 모든 모델을 호출하고, 모델 구분은 LiteLLM의 model alias로 한다. 응답의 `usage`로 토큰 집계.
-- 시스템 프롬프트는 `prompts/*.md` 파일로 관리하고, 파일 해시를 summary에 기록 (프롬프트 변경 추적).
+- 기본 시스템 프롬프트는 `prompts/*.md`의 읽기 전용 항목으로 제공한다. 사용자 프롬프트는 웹 라이브러리에서 새로 만들거나 기본 항목을 복제해 관리한다.
 
 ### 5.3 평가 단위와 프롬프트
 - 평가 대상 = **시스템** = (모델, 시스템 프롬프트, 툴 구성, 파라미터) 묶음. 프롬프트는 시스템의 일부로 함께 평가된다.
 - 모델 간 비교 시에는 프롬프트·툴·파라미터를 고정하고 모델만 바꾼다. 프롬프트 비교 시에는 반대로 모델을 고정한다.
 - 프롬프트/설정이 바뀌면 다른 시스템 버전으로 취급 (summary에 프롬프트 해시, config 스냅샷 기록 → 대시보드에 표시).
 - 프롬프트에 골든셋 문항·정답을 few-shot으로 넣지 않는다. 프롬프트 튜닝은 골든셋의 dev 분할(`dataset.split`)에서만 하고, 최종 점수는 test 분할로 보고한다.
+
+- 참조는 `prompts/llm_only.md` 같은 파일 경로, `user:<id>@<version>`, `user:<id>`를 지원한다. 마지막 형식은 실행 준비 시 최신 버전으로 고정한다. 실행별 `prompt.md`에 실제 사용한 UTF-8 템플릿 원문을 보존한다. `run_meta.json`에는 `prompt: {ref, resolved_version, sha256, name}`, 같은 값의 `prompt_hash`, 적용한 `reference_date`를 저장한다. 이어하기는 저장된 원문과 기준일을 사용한다.
+- 템플릿의 `{db_host}`, `{reference_date}`는 한 번에 치환한다. 기준일이 비어 있으면 해당 변수는 그대로 두고 경고한다. LLM 단독 템플릿의 기존 `{question}`, `{schema}` 구문을 지원한다. 사용자 템플릿에 이 구문이 없으면 질문과 설정된 스키마가 생성 요청에 별도로 포함된다. 다른 중괄호는 보존한다.
+- 저장 시 정답, 난이도 등 보호된 변수는 오류로 처리한다. 알 수 없는 변수, 빈 템플릿, 20,000자 초과, SQL 반환 방식 또는 `submit_sql` 지시 누락은 경고한다. 실행 지시는 정보로 표시한다. 저장할 때와 실행을 시작할 때 설정된 골든셋을 대조해 그대로 포함된 질문, 공백과 대소문자를 정규화한 정답 SQL, 40자 이상 일치하는 정규화된 구간을 검사한다. 유출이 의심되면 버전에 표시하고 해당 실행 메타데이터, 원장, 리더보드에도 기록한다.
 
 ### 5.4 실행 관리
 - `asyncio` + 동시성 제한(`concurrency`, 기본 4), 재시도(지수 백오프, 429/5xx만).
@@ -162,6 +166,7 @@ nlb ch-check   --config cfg.yaml [--host HOST] [--sample N]
 nlb report     --runs runs/* --out reports/dashboard.html
 nlb report-run runs/<id>
 nlb ledger     [--runs-dir runs] [--csv reports/ledger.csv]
+nlb prompts    list | show REF | export REF -o FILE | import FILE --name NAME --kind KIND | lint REF_OR_FILE
 nlb export     --runs runs/* --format xlsx --out reports/raw.xlsx
 ```
 
@@ -245,7 +250,7 @@ runs/  reports/  tests/
 - 취소: 생성 단계는 asyncio 취소 → 이미 기록된 predictions는 남고 `--resume`으로 이어갈 수 있음. 평가 단계는 `concurrency`까지 문항을 병렬 채점하며, 취소 요청 시 새 문항 제출을 중단하고 진행 중인 문항의 채점을 마친다.
 - 서버 재시작 시 실행 중이던 작업은 `interrupted`로 표시 (run 디렉터리에 `job.json` 상태 기록).
 
-API (모두 JSON, POST는 `X-NLB: 1` 헤더 필수 + Host 헤더가 localhost인지 확인):
+API (쓰기 요청은 `X-NLB: 1`과 localhost Host 헤더를 확인):
 | Method | Path | 내용 |
 |---|---|---|
 | GET | `/api/setup` | 시스템 목록(이름, 타입, 모델 alias, 프롬프트 해시 — 비밀값 제외), 골든셋 요약(문항 수, 난이도 순서·개수, 호스트별 개수) |
@@ -254,11 +259,16 @@ API (모두 JSON, POST는 `X-NLB: 1` 헤더 필수 + Host 헤더가 localhost인
 | POST | `/api/runs/{id}/cancel` | 취소 |
 | POST | `/api/runs/{id}/evaluate` | 재채점만 다시 실행 |
 | GET | `/api/runs/{id}` | summary + run_meta(마스킹) + job 상태 + 모델 별칭. `?sheet=true`이면 답안지 문항, 난이도 순서, 예측 파일 유무 포함 |
+| GET | `/api/runs/{id}/prompt` | 실행에 보존된 프롬프트 원문과 버전 정보 |
 | GET | `/api/runs/{id}/report.html`, `/api/runs/{id}/report.md` | 실행 폴더의 보고서 읽기 전용 제공 |
 | GET | `/api/runs/{id}/events` | SSE: 진행 이벤트 (접속 시 현재까지의 상태 스냅샷 먼저 전송) |
 | GET | `/api/runs/{id}/items?qid=…` 또는 `/api/runs/{id}/items/{qid}` | 문항 상세: 질문, gold/pred SQL, gold/pred 실행 요약, 판정 사유, trace 요약(툴 호출 순서·인자·결과 앞부분). `live=true`이면 진행 중인 실행의 현재 예측을 조회 |
 | GET | `/api/compare?runs=a,b,c` | 비교용 데이터 (report/load.py 재사용): 리더보드, 난이도별, 오류 유형, 문항×run 매트릭스 |
 | GET | `/api/ledger` | 실행별 최신 원장 기록. 최신 항목과 골든셋 해시 또는 스냅샷이 다른 항목 표시 |
+| GET, POST | `/api/prompts` | 기본 및 사용자 프롬프트 조회, 사용자 프롬프트 등록. `path`를 주면 해당 참조를 조회 |
+| PUT, DELETE | `/api/prompts/{id}` | 새 버전 저장 또는 보관. `DELETE /api/prompts/{id}/purge?confirm=true`는 참조가 없는 보관 항목 영구 삭제 |
+| POST | `/api/prompts/lint` | 입력 템플릿 검사 결과와 표본 호스트·기준일 미리보기 |
+| GET, PUT | `/api/settings/defaults` | 실행 기본값 조회, 프롬프트 참조와 데이터 기준일 변경 |
 | GET | `/api/export?runs=...&format=xlsx\|csv` | 파일 다운로드 (report/export.py 재사용) |
 
 ### 12.3 디자인 방향: "채점 답안지"
@@ -309,6 +319,11 @@ API (모두 JSON, POST는 `X-NLB: 1` 헤더 필수 + Host 헤더가 localhost인
 
 품질 기준: 키보드로 모든 조작 가능, 포커스 링 보임(`--grader` 2px), 버블에 `aria-label`("q0007 오답, 값 불일치"), 대비 WCAG AA, 1024px 이하에서 왼쪽 목록은 상단 드롭다운으로 접힘. 2000문항 × 10 run 매트릭스도 끊김 없이 (가상 스크롤 또는 페이지).
 
+### 12.4 프롬프트 라이브러리
+
+- 상단 **프롬프트** 탭에서 기본, 내 프롬프트, 보관함을 조회한다. 편집기는 줄 번호, 변수 강조, 글자 수와 예상 토큰 수, 실시간 검사 및 미리보기를 제공한다. 사용자는 버전 메모를 남기고 이전 버전과 줄 단위로 비교할 수 있다.
+- 실행 화면과 단일 실행 HTML 보고서의 **프롬프트 보기**에서 저장된 템플릿을 연다. 결과 비교는 실행별 프롬프트 이름과 버전을 표시한다. 서로 다른 프롬프트를 사용한 두 실행을 고르면 **프롬프트 비교**에서 줄 단위 차이를 보여준다.
+
 ## 13. 웹 설정: 모델·MCP 선택 (Open WebUI 방식)
 
 ### 13.1 개념
@@ -329,12 +344,16 @@ API (모두 JSON, POST는 `X-NLB: 1` 헤더 필수 + Host 헤더가 localhost인
                   "transport": "auto", "use_env_proxy": true,
                   "default_tools": ["search_metadata", "get_entity_details"]}],
  "defaults": {"temperature": 0, "max_tokens": null, "prompt_llm_only": "prompts/llm_only.md",
-              "prompt_llm_mcp": "prompts/llm_mcp.md", "max_steps": 15, "item_timeout_s": 300}}
+              "prompt_llm_mcp": "prompts/llm_mcp.md", "reference_date": "",
+              "max_steps": 15, "item_timeout_s": 300}}
 ```
 - 비밀값(`api_key`, `token`)은 API 응답에서 절대 원문을 보내지 않는다: `{"set": true, "env": "LITELLM_API_KEY"|null}` 형태. 수정 시 빈 값 = 기존 값 유지, `${VAR}` = 환경변수 참조.
 - 설정 저장, YAML 로드와 인증 헤더 생성 시 API 키와 MCP 토큰의 앞뒤 공백 및 짝이 맞는 바깥 따옴표 한 쌍을 제거한다. MCP 토큰은 대소문자와 관계없이 앞의 `Bearer `도 제거한다. 내부 스페이스와 줄바꿈은 제거 후 토큰 문자 집합(`[A-Za-z0-9._~+/=-]`)에 맞을 때만 정리한다. 환경변수 참조는 값을 해석한 뒤 적용한다.
 - 첫 실행 시 settings.json이 없으면 YAML config의 기존 `systems`에서 연결·MCP를 가져와 초기화(가져오기 1회).
 - `clickhouse.default`와 `clickhouse.hosts`에는 웹에서 저장한 접속 프로필 필드만 기록한다. 설정 화면은 골든셋의 호스트와 문항 수, 필드별 유효값의 출처를 표시한다. 비밀번호는 쓰기 전용이며 `${VAR}`를 지원한다. 기본 계정으로 접속하는 경우 설정, 새 평가 확인 단계, `nlb run`, `nlb ch-check`에 안내를 표시한다.
+
+- `defaults.prompt_llm_only`와 `defaults.prompt_llm_mcp`는 §5.3의 프롬프트 참조를 받는다. `defaults.reference_date`는 ISO 날짜(`YYYY-MM-DD`) 또는 빈 문자열이다. 설정의 **데이터 기준일**에서 변경한다.
+- 사용자 프롬프트는 설정 파일과 같은 디렉터리의 `prompts/<id>.json`에 저장한다. 기본 위치는 `.nlb/prompts/`다. 디렉터리는 700, 파일은 600으로 생성하며 잠금과 원자적 교체를 적용한다. 저장은 버전 목록에 원문, 해시, 생성 시각, 메모를 추가한다. 보관하면 새 평가 선택 목록에서 숨겨지며, 영구 삭제는 보관했고 알려진 실행 디렉터리에 참조가 없을 때 다시 확인한 뒤 수행한다.
 
 ### 13.3 연결 관리 (설정 화면)
 OpenAI 호환 연결:
@@ -354,7 +373,7 @@ MCP 서버:
 
 ### 13.4 새 평가 흐름
 한 화면, 위에서 아래로 4단계(순서가 있는 과정이므로 번호 사용):
-1. **모델**: 켜진 연결들의 모델을 연결별 그룹으로 검색 가능한 선택창. 파라미터: temperature, max_tokens, (고급) seed, max_steps, 문항별 timeout. 프롬프트 템플릿 선택(`prompts/*.md`) + 미리보기.
+1. **모델**: 켜진 연결들의 모델을 연결별 그룹으로 검색 가능한 선택창. 파라미터: temperature, max_tokens, (고급) seed, max_steps, 문항별 timeout. 실행 유형에 맞는 기본·사용자 프롬프트 선택, 최신 또는 특정 버전 지정, 미리보기.
 2. **MCP 허가**: 켜진 MCP 서버 체크박스. 서버를 펼치면 도구 체크박스(기본값 = `default_tools`, 차단 도구는 비활성). "MCP 없이 (LLM 단독)" 상태를 명확히 표시.
 3. **문항** (§13.5).
 4. **확인**: 실행 이름(자동 `모델+MCP서버들`, 수정 가능), 요약(모델, 허가 도구 수, 문항 수·난이도 분포, 프롬프트), **효율(R-VES) 측정**(기본 켜짐, 정답 문항당 양쪽 SQL의 추가 실행 횟수 안내) → **평가 시작**. 시작 직전 서버가 MCP 도구 목록을 다시 확인해 허가 도구가 사라졌으면 오류로 알림.

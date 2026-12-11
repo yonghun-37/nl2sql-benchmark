@@ -8,6 +8,7 @@ from nl2sql_bench.llm.base import ToolSpec
 from nl2sql_bench.llm.openai_compat import OpenAICompatClient
 from nl2sql_bench.mcp_client import MCPClient, filter_tools, open_mcp
 from nl2sql_bench.mcp_registry import MCPConnection, open_multiple
+from nl2sql_bench.prompts import PromptStore
 from nl2sql_bench.systems.llm_mcp import LLMMCPSystem
 from nl2sql_bench.systems.llm_only import LLMOnlySystem
 from nl2sql_bench.types import GenerationTrace, Prediction, Question
@@ -19,11 +20,6 @@ class NL2SQLSystem(Protocol):
     schema_hash: str | None
 
     async def generate(self, item: Question, *, trace: GenerationTrace | None = None) -> Prediction: ...
-
-
-def system_prompt_path(config: SystemConfig) -> Path:
-    require_resolved((config.type, config.prompt))
-    return Path(config.prompt or f"prompts/{config.type}.md")
 
 
 @asynccontextmanager
@@ -44,12 +40,19 @@ async def build_system(config: SystemConfig) -> AsyncIterator[NL2SQLSystem]:
         raise ConfigError(f"Unsupported system type {config.type}")
     if config.llm.provider != "openai_compat":
         raise ConfigError(f"Unsupported LLM provider {config.llm.provider}")
-    prompt = system_prompt_path(config).read_bytes().decode("utf-8")
+    prompt = config._prompt_text
+    if prompt is None:
+        prompt = PromptStore(Path(".nlb/prompts")).resolve(
+            config.prompt or f"prompts/{config.type}.md", kind=config.type, allow_file=True,
+        ).text
     if config.type == "llm_only":
         require_resolved(config.schema_file)
         schema = Path(config.schema_file).read_bytes().decode("utf-8") if config.schema_file else None
         async with OpenAICompatClient(config.llm) as llm:
-            yield LLMOnlySystem(config.name, llm, prompt, schema)
+            yield LLMOnlySystem(
+                config.name, llm, prompt, schema, reference_date=config._reference_date,
+                custom=(config.prompt or "").startswith("user:"),
+            )
         return
 
     require_resolved(config.max_steps)
@@ -65,11 +68,11 @@ async def build_system(config: SystemConfig) -> AsyncIterator[NL2SQLSystem]:
                 yield LLMMCPSystem(
                     config.name, llm, mcp, prompt, mcp.tools, max_steps=max_steps,
                     hidden_tools=mcp.hidden, catalog_hashes=mcp.catalog_hashes,
-                    mcp_servers=mcp.connections,
+                    mcp_servers=mcp.connections, reference_date=config._reference_date,
                 )
         else:
             async with open_system_mcp(config) as (mcp, tools, hidden):
                 yield LLMMCPSystem(
                     config.name, llm, mcp, prompt, tools, max_steps=max_steps, hidden_tools=hidden,
-                    mcp_servers={config.name: MCPConnection(mcp.transport, mcp.url)},
+                    mcp_servers={config.name: MCPConnection(mcp.transport, mcp.url)}, reference_date=config._reference_date,
                 )

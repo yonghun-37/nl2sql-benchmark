@@ -7,6 +7,7 @@ from typing import Any, Protocol
 from nl2sql_bench.llm.base import LLMClient, Message, ToolCall, ToolSpec
 from nl2sql_bench.mcp_client import SUBMIT_SQL_NAME
 from nl2sql_bench.mcp_registry import MCPConnection
+from nl2sql_bench.prompts import render_prompt
 from nl2sql_bench.sql_extract import extract_sql
 from nl2sql_bench.types import GenerationTrace, Prediction, Question
 
@@ -33,7 +34,7 @@ class LLMMCPSystem:
     def __init__(
         self, name: str, llm: LLMClient, mcp: MCPToolCaller, prompt: str, tools: Sequence[ToolSpec],
         *, max_steps: int = 15, hidden_tools: Sequence[str] = (), catalog_hashes: Mapping[str, str] | None = None,
-        mcp_servers: Mapping[str, MCPConnection] | None = None,
+        mcp_servers: Mapping[str, MCPConnection] | None = None, reference_date: str = "",
     ) -> None:
         self.name = name
         self.prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
@@ -45,6 +46,7 @@ class LLMMCPSystem:
         self._llm = llm
         self._mcp = mcp
         self._prompt = prompt
+        self._reference_date = reference_date
         self._mcp_names = {tool.name for tool in tools}
         self.allowed_tools = sorted(self._mcp_names)
         self._tools = (*tools, _SUBMIT_SQL)
@@ -54,7 +56,7 @@ class LLMMCPSystem:
         if trace is None:
             trace = GenerationTrace()
         messages = [
-            Message("system", self._prompt.replace("{db_host}", item.db_host)),
+            Message("system", render_prompt(self._prompt, item.db_host, self._reference_date)),
             Message("user", item.question),
         ]
         trace.messages.extend(messages)

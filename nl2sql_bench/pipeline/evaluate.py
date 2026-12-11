@@ -476,7 +476,8 @@ def _evaluate(
             "finished_at": datetime.now(UTC).isoformat(),
             **{
                 field: mask_secrets(run_meta[field])
-                for field in ("system_config", "schema_hash", "mcp_tools_hash", "filters", "resume_filters")
+                for field in ("system_config", "schema_hash", "mcp_tools_hash", "filters", "resume_filters",
+                              "prompt", "prompt_leakage_suspected", "reference_date")
                 if field in run_meta
             },
         },
