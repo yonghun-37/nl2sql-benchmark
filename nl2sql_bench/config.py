@@ -13,10 +13,16 @@ _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _SECRET_FIELDS = {"password", "api_key", "token", "access_token", "authorization"}
 _URL_FIELDS = {"base_url", "url"}
+MCP_TRANSPORTS = ("auto", "streamable_http", "sse")
 
 
 class ConfigError(ValueError):
     """A configuration could not be loaded."""
+
+
+def validate_mcp_transport(value: object) -> None:
+    if value not in MCP_TRANSPORTS:
+        raise ConfigError("mcp.transport must be auto, streamable_http, or sse")
 
 
 class _UnresolvedEnv(str):
@@ -110,6 +116,11 @@ class LLMConfig:
     extra: dict[str, Any] = field(default_factory=dict, repr=False)
     headers: dict[str, str] = field(default_factory=dict, repr=False)
     api_key_optional: bool = False
+    use_env_proxy: bool = True
+
+    def __post_init__(self) -> None:
+        if type(self.use_env_proxy) is not bool:
+            raise ConfigError("llm.use_env_proxy must be a boolean")
 
 
 @dataclass
@@ -119,6 +130,13 @@ class MCPConfig:
     tool_allowlist: list[str] | None = None
     tool_denylist: list[str] = field(default_factory=list)
     auth: str = "bearer"
+    transport: str = "auto"
+    use_env_proxy: bool = True
+
+    def __post_init__(self) -> None:
+        validate_mcp_transport(self.transport)
+        if type(self.use_env_proxy) is not bool:
+            raise ConfigError("mcp.use_env_proxy must be a boolean")
 
 
 @dataclass

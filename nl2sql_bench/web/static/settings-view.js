@@ -73,9 +73,15 @@ function editor(kind, entry, signal, begin, end, saved, closed) {
   const name = textInput(entry?.name);
   const url = textInput(isConnection ? entry?.base_url : entry?.url);
   const enabled = checkLabel("사용", entry?.enabled ?? true);
+  const proxy = checkLabel("시스템 프록시 사용 (HTTP_PROXY)", entry?.use_env_proxy ?? true);
   const fields = element("div", "split-fields");
   name.required = url.required = true;
-  fields.append(field("이름", name), field(isConnection ? "Base URL" : "URL", url));
+  const urlField = field(isConnection ? "Base URL" : "URL", url);
+  if (!isConnection) {
+    url.placeholder = "http://host:8585/mcp";
+    urlField.append(element("span", "hint", "OpenMetadata 주소 뒤에 /mcp. 토큰은 프로필 → Access Token에서 발급"));
+  }
+  fields.append(field("이름", name), urlField);
   form.append(element("h3", "", `${noun} ${entry ? "수정" : "추가"}`), fields);
   let readFields;
   if (isConnection) {
@@ -93,6 +99,9 @@ function editor(kind, entry, signal, begin, end, saved, closed) {
       model_ids: models.value.split(",").map((id) => id.trim()).filter(Boolean), headers: headers.values(),
     });
   } else {
+    const transport = element("select");
+    transport.append(option("auto", "자동 (권장)"), option("streamable_http", "Streamable HTTP"), option("sse", "SSE"));
+    transport.value = entry?.transport ?? "auto";
     const auth = element("select");
     auth.append(option("none", "없음"), option("bearer", "Bearer"));
     auth.value = entry?.auth ?? "none";
@@ -103,8 +112,11 @@ function editor(kind, entry, signal, begin, end, saved, closed) {
     syncAuth();
     const extra = element("div", "split-fields");
     extra.append(field("인증", auth), tokenField);
-    form.append(extra);
-    readFields = () => ({url: url.value.trim(), auth: auth.value, token: auth.value === "bearer" ? token.value : ""});
+    form.append(field("전송 방식", transport), extra);
+    readFields = () => ({
+      url: url.value.trim(), transport: transport.value, auth: auth.value,
+      token: auth.value === "bearer" ? token.value : "",
+    });
   }
   const message = element("p", "error");
   message.setAttribute("role", "alert");
@@ -115,13 +127,15 @@ function editor(kind, entry, signal, begin, end, saved, closed) {
   const cancel = button("취소");
   cancel.addEventListener("click", closed);
   actions.append(save, cancel);
-  form.append(enabled.label, message, actions);
+  form.append(proxy.label, enabled.label, message, actions);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (save.disabled) return;
     let json;
     try {
-      json = {name: name.value.trim(), enabled: enabled.input.checked, ...readFields()};
+      json = {
+        name: name.value.trim(), enabled: enabled.input.checked, use_env_proxy: proxy.input.checked, ...readFields(),
+      };
       if (!json.name) throw new Error("이름을 입력하세요.");
     } catch (error) {
       showMessage(message, error.message);
@@ -264,8 +278,12 @@ function registry(kind, entries, signal, addOnOpen) {
           result.textContent = verifyError(catalog.error);
         } else {
           result.classList.remove("error");
-          result.textContent = catalog ? `✓ ${isConnection ? "모델" : "도구"} ${count(isConnection ?
-            catalog.count : catalog.tools.length)}개` : "확인 전";
+          if (!catalog) result.textContent = "확인 전";
+          else if (isConnection) result.textContent = `✓ 모델 ${count(catalog.count)}개`;
+          else {
+            const transport = catalog.transport === "sse" ? `SSE (${new URL(catalog.url).pathname})` : "Streamable HTTP";
+            result.textContent = `연결됨 · ${transport} · 도구 ${count(catalog.tools.length)}개`;
+          }
         }
         expansion.hidden = isConnection && (!catalog || !!catalog.error);
         expansionTitle.textContent = isConnection ? "모델 목록" : "기본 도구";

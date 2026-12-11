@@ -55,6 +55,7 @@ def test_connection_masking_filter_and_refresh(settings_client: TestClient, monk
 
     monkeypatch.setenv("TEST_WEB_NLB_KEY", _KEY)
     requests: list[httpx.Request] = []
+    proxy_options: list[bool] = []
     status = 200
     now = 0
     rotate_key = False
@@ -71,21 +72,26 @@ def test_connection_masking_filter_and_refresh(settings_client: TestClient, monk
             {"id": "filtered", "object": "model", "owned_by": "fixture"},
         ], "message": _KEY})
 
-    monkeypatch.setattr(model_registry, "AsyncClient",
-                        lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(server), **kwargs))
+    def http_client(*, timeout: float, trust_env: bool = True) -> httpx.AsyncClient:
+        proxy_options.append(trust_env)
+        return httpx.AsyncClient(transport=httpx.MockTransport(server), timeout=timeout, trust_env=trust_env)
+
+    monkeypatch.setattr(model_registry, "AsyncClient", http_client)
     monkeypatch.setattr(model_registry, "monotonic", lambda: now)
     client = settings_client
     entry = request(client, "POST", "/api/settings/connections", 201, json={
         **_CONNECTION, "api_key": "${TEST_WEB_NLB_KEY}", "headers": {"X-Extra": _HEADER},
-        "model_ids": ["kept"], "prefix_id": "work",
+        "model_ids": ["kept"], "prefix_id": "work", "use_env_proxy": False,
     })
     assert entry["api_key"] == {"set": True, "env": "TEST_WEB_NLB_KEY"}
     assert entry["headers"]["X-Extra"] == {"set": True, "env": None}
     request(client, "GET", "/api/settings/connections")
-    assert request(client, "GET", "/api/settings/connections/fixture")["id"] == "fixture"
+    saved = request(client, "GET", "/api/settings/connections/fixture")
+    assert saved["id"] == "fixture" and saved["use_env_proxy"] is False
     verified = request(client, "POST", "/api/settings/connections/fixture/verify")
     assert verified["models"] == [{"id": "kept", "name": "work/kept"}]
     assert len(requests) == 1
+    assert proxy_options == [False]
     assert str(requests[0].url) == "https://models.test/v1/models"
     assert requests[0].headers["authorization"] == f"Bearer {_KEY}"
     assert requests[0].headers["x-extra"] == _HEADER
@@ -114,6 +120,8 @@ def test_connection_masking_filter_and_refresh(settings_client: TestClient, monk
 
 class Catalog:
     def __init__(self) -> None:
+        self.transport = "sse"
+        self.url = "https://tools.test/mcp/sse"
         self.tools = [
             ToolSpec("lookup", f"Read metadata {_TOKEN}.", {"type": "object"}),
             ToolSpec("run_sql", "Execute SQL.", {"type": "object"}),
@@ -133,6 +141,7 @@ def test_mcp_and_spec_reverify_and_save_snapshot(
     @asynccontextmanager
     async def open_catalog(config: MCPConfig) -> AsyncIterator[Catalog]:
         assert config.token == _TOKEN
+        assert config.transport == "auto" and config.use_env_proxy is False
         yield catalog
 
     monkeypatch.setattr(mcp_registry, "open_mcp", open_catalog)
@@ -141,9 +150,15 @@ def test_mcp_and_spec_reverify_and_save_snapshot(
     server = request(client, "POST", "/api/settings/mcp", 201, json={
         "id": "meta", "name": "Metadata", "url": "https://tools.test/mcp",
         "auth": "bearer", "token": _TOKEN, "default_tools": ["lookup", "run_sql"],
+        "transport": "sse", "use_env_proxy": False,
     })
     assert server["token"] == {"set": True, "env": None}
+    saved = request(client, "GET", "/api/settings/mcp/meta")
+    assert saved["transport"] == "sse" and saved["use_env_proxy"] is False
+    request(client, "PUT", "/api/settings/mcp/meta", 422, json={"transport": "websocket"})
+    assert request(client, "PUT", "/api/settings/mcp/meta", json={"transport": "auto"})["transport"] == "auto"
     verified = request(client, "POST", "/api/settings/mcp/meta/verify")
+    assert (verified["transport"], verified["url"]) == ("sse", catalog.url)
     assert {entry["name"]: entry["blocked"] for entry in verified["tools"]} == {"lookup": False, "run_sql": True}
     assert next(entry["reason"] for entry in verified["tools"] if entry["blocked"])
     for url in ("/api/settings/mcp", "/api/settings/mcp/meta", "/api/settings/defaults", "/api/prompts"):
@@ -167,6 +182,7 @@ def test_mcp_and_spec_reverify_and_save_snapshot(
     assert snap["model"]["model_id"] == "org/model"
     assert snap["questions"] == {"ids": ["q/2"], "preset": "전체", "rule": None}
     assert len(state["run_meta"]["mcp_catalog_hashes"]["meta"]) == 64
+    assert state["run_meta"]["mcp_servers"]["meta"] == {"transport": "sse", "url": catalog.url}
     assert len((paths[1] / run_id / "results.jsonl").read_text().splitlines()) == 1
     for url in ("/api/setup", "/api/runs", f"/api/runs/{run_id}?sheet=1",
                 f"/api/runs/{run_id}/items/q%2F2", f"/api/compare?runs={run_id}"):
@@ -240,10 +256,12 @@ def test_cli_runs_same_spec_with_two_servers_and_lists_yaml_presets(
         })
 
     calls: list[tuple[str, str]] = []
+    verified_urls: set[str] = set()
 
     class Remote:
-        def __init__(self, url: str) -> None:
+        def __init__(self, url: str, transport: str) -> None:
             self.url = url
+            self.transport = transport
 
         async def list_tools(self) -> list[ToolSpec]:
             return [ToolSpec("lookup", f"Find assets. {_TOKEN}", {
@@ -257,7 +275,11 @@ def test_cli_runs_same_spec_with_two_servers_and_lists_yaml_presets(
     @asynccontextmanager
     async def open_remote(config: MCPConfig) -> AsyncIterator[Remote]:
         assert config.auth == "bearer" and config.token == _TOKEN
-        yield Remote(config.url)
+        if config.url in verified_urls:
+            yield Remote(f"{config.url}/sse", "sse")
+        else:
+            verified_urls.add(config.url)
+            yield Remote(config.url, "streamable_http")
 
     async def chat(self: OpenAICompatClient, messages: Sequence[Message],
                    tools: Sequence[ToolSpec] | None = None) -> LLMResponse:
@@ -286,10 +308,13 @@ def test_cli_runs_same_spec_with_two_servers_and_lists_yaml_presets(
     meta = json.loads((run / "run_meta.json").read_text())
     assert meta["spec"]["questions"] == {"preset": "Small set", "ids": ["q1"], "rule": None}
     assert set(meta["mcp_catalog_hashes"]) == {"east", "west"}
+    assert meta["mcp_servers"] == {
+        name: {"transport": "sse", "url": f"https://{name}.test/mcp/sse"} for name in ("east", "west")
+    }
     assert _KEY not in (run / "run_meta.json").read_text()
     prediction = json.loads((run / "predictions.jsonl").read_text())
     assert prediction["tool_calls_by_name"] == {"east__lookup": 1, "west__lookup": 1, "submit_sql": 1}
-    assert calls == [("https://east.test/mcp", "lookup"), ("https://west.test/mcp", "lookup")]
+    assert calls == [("https://east.test/mcp/sse", "lookup"), ("https://west.test/mcp/sse", "lookup")]
     assert json.loads((run / "results.jsonl").read_text())["ex"] is True
 
 

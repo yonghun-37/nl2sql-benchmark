@@ -22,7 +22,16 @@ def server_config(store: SettingsStore, entry: Record, allowed: list[str] | None
         values["token"] = entry["token"]
     resolved = store.resolve(values)
     validate_url(resolved["url"], "url")
-    return MCPConfig(**resolved, auth=entry["auth"], tool_allowlist=allowed, tool_denylist=entry["tool_denylist"])
+    return MCPConfig(
+        **resolved, auth=entry["auth"], tool_allowlist=allowed, tool_denylist=entry["tool_denylist"],
+        transport=entry["transport"], use_env_proxy=entry["use_env_proxy"],
+    )
+
+
+@dataclass(frozen=True)
+class MCPConnection:
+    transport: str
+    url: str
 
 
 @dataclass(frozen=True)
@@ -71,9 +80,9 @@ def inspect_catalog(tools: list[ToolSpec], config: MCPConfig) -> Catalog:
     return Catalog(tools, blocked)
 
 
-async def discover(config: MCPConfig) -> Catalog:
+async def discover(config: MCPConfig) -> tuple[Catalog, MCPConnection]:
     async with open_mcp(config) as client:
-        return inspect_catalog(await client.list_tools(), config)
+        return inspect_catalog(await client.list_tools(), config), MCPConnection(client.transport, client.url)
 
 
 def namespaced_tool(server_id: str, tool: str) -> str:
@@ -95,6 +104,7 @@ class MultiMCP:
         self.tools: list[ToolSpec] = []
         self.hidden: list[str] = []
         self.catalog_hashes: dict[str, str] = {}
+        self.connections: dict[str, MCPConnection] = {}
         self._routes: dict[str, tuple[ToolCaller, str]] = {}
 
     def add(self, server_id: str, client: ToolCaller, tools: Sequence[ToolSpec]) -> None:
@@ -123,17 +133,19 @@ async def open_multiple(servers: Mapping[str, MCPConfig]) -> AsyncIterator[Multi
                 for tool in catalog.allowed(server_id, config.tool_allowlist)
             ]
             router.catalog_hashes[server_id] = catalog.digest
+            router.connections[server_id] = MCPConnection(client.transport, client.url)
             router.hidden.extend(namespaced_tool(server_id, name) for name in catalog.blocked)
             router.add(server_id, client, tools)
         yield router
 
 
-async def verify_servers(servers: Mapping[str, MCPConfig]) -> dict[str, str]:
+async def verify_servers(servers: Mapping[str, MCPConfig]) -> tuple[dict[str, str], dict[str, MCPConnection]]:
     hashes: dict[str, str] = {}
+    connections: dict[str, MCPConnection] = {}
     names: dict[str, None] = {}
     for server_id, config in servers.items():
         try:
-            catalog = await discover(config)
+            catalog, connections[server_id] = await discover(config)
             hashes[server_id] = catalog.digest
             for tool in catalog.allowed(server_id, config.tool_allowlist):
                 name = namespaced_tool(server_id, tool.name)
@@ -141,4 +153,4 @@ async def verify_servers(servers: Mapping[str, MCPConfig]) -> dict[str, str]:
                 names[name] = None
         except (ConfigError, MCPError) as exc:
             raise ConfigError(mask_secrets(str(exc), redact=secret_pattern(asdict(config)))) from None
-    return hashes
+    return hashes, connections

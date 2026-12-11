@@ -71,7 +71,7 @@ dataset:
    nlb validate --config configs/local.yaml --exec
    ```
 
-3. **MCP 도구 확인.** 명령은 풀이 모델에 노출되는 MCP 도구를 출력한다. 필요한 메타데이터 조회 도구가 있고, 숨겨야 할 쿼리 실행 및 쓰기 도구가 목록에 없는지 확인한다. 사내 도구 이름에 맞춰 `mcp.tool_allowlist`와 `mcp.tool_denylist`를 설정한다. `llm_only` 시스템은 이 단계를 건너뛴다.
+3. **MCP 도구 확인.** 필요한 메타데이터 조회 도구가 허용되고 쿼리 실행 및 쓰기 도구에 `(hidden)` 표시가 있는지 확인한다. 사내 도구 이름에 맞춰 `mcp.tool_allowlist`와 `mcp.tool_denylist`를 설정한다. `llm_only` 시스템은 이 단계를 건너뛴다.
 
    ```bash
    nlb mcp-tools --config configs/local.yaml --system gpt-x+om
@@ -114,6 +114,8 @@ nlb report --runs runs/compare-a runs/compare-b --out reports/comparison.html
 
 실행 기록의 **이 설정으로 다시 실행**은 저장된 실행 사양을 새 평가에 채운다. 비교 화면에서는 채점 결과를 살펴보고 매트릭스에서 고른 문항으로 새 평가를 시작할 수 있다. XLSX 통합 문서나 CSV 결과와 요약을 담은 ZIP도 내려받을 수 있다.
 
+상단 테마 버튼을 누르면 **시스템 → 라이트 → 다크** 순서로 바뀐다. 선택은 브라우저에 저장되며, 기본값인 **시스템**과 `nlb report`의 오프라인 HTML은 운영체제 테마를 따른다.
+
 ### 연결, MCP 서버, 문항 프리셋
 
 `nlb serve`는 프로젝트의 `.nlb/settings.json`을 처음 만들 때 YAML `systems`에서 OpenAI 호환 연결과 MCP 서버 설정을 가져온다. 연결과 서버의 ID는 가져온 시스템 이름에서 파생된다. `serve`, `run --model`, `presets`에 `--settings PATH`를 지정하면 같은 별도 설정 파일을 사용할 수 있다. 새 디렉터리와 파일 권한은 각각 `700`, `600`이다. 비밀값은 `${LITELLM_API_KEY}`처럼 참조로 저장할 수 있으며 연결을 사용할 때 프로세스 환경변수와 `.env`에서 찾는다.
@@ -152,7 +154,20 @@ nlb gold verify --config configs/local.yaml
 
 채점 결과의 앞 20행은 웹 문항 상세에서 확인할 수 있다. 결과 미리보기까지 내보내려면 웹 **결과 미리보기 포함** 또는 CLI `--include-previews`를 사용한다.
 
-## 6. 보안 및 데이터 보관
+## 6. MCP 연결 문제 해결
+
+사내 PC에서 연결에 실패하면 먼저 `OM_TOKEN`을 현재 셸의 환경변수로 설정하고 아래 명령을 실행한다. 이 점검에는 벤치마크 설정 파일이 필요 없다.
+
+```bash
+nlb mcp-tools --url http://host:8585/mcp --token-env OM_TOKEN
+```
+
+- 명령은 시도한 전송 방식, URL, 결과를 줄마다 출력한다. 연결되면 찾은 도구를 출력하고 차단된 도구에 `(hidden)`을 붙인다. YAML의 허용·차단 목록도 확인하려면 `--config configs/local.yaml --system gpt-x+om`을 사용한다.
+- `404` 또는 웹 페이지 응답이면 URL에 `/mcp`가 포함되는지 확인한다. 배포 경로가 있는 경우 `http://host:8585/openmetadata/mcp`처럼 배포 경로까지 입력한다. OpenMetadata에서 **Settings → Applications**에 MCP Server 앱이 설치되어 있어야 한다. `401`·`403`이면 프로필의 **Access Token**에서 새 개인 토큰을 발급하거나 봇 JWT의 권한을 확인한다. [OpenMetadata 연결 가이드](https://docs.open-metadata.org/v1.12.x/how-to-guides/mcp/connect), [MCP 서버 설치 및 인증](https://docs.open-metadata.org/v1.12.x/how-to-guides/mcp)
+- 기본 `auto`는 Streamable HTTP를 먼저 시도하고, 전송 방식 또는 경로가 맞지 않으면 같은 URL에서 SSE를 시도한 뒤 필요하면 `/sse`를 붙여 시도한다. 서버 설정을 알고 있으면 `--transport streamable_http` 또는 `--transport sse`를 지정한다. 명시 모드는 입력한 URL을 사용한다. 웹에서는 **전송 방식**, YAML에서는 `mcp.transport`를 사용한다.
+- 사내 주소로 연결할 때 프록시 진단이 나오면 같은 명령에 `--no-proxy`를 추가해 비교한다. 웹 설정에서 해당 MCP 서버나 모델 연결의 **시스템 프록시 사용 (HTTP_PROXY)**을 끄거나 `NO_PROXY`에 호스트를 추가할 수 있다. YAML에서 끄려면 `mcp.use_env_proxy` 또는 `llm.use_env_proxy`를 `false`로 지정한다.
+
+## 7. 보안 및 데이터 보관
 
 - 풀이 모델은 ClickHouse 접속정보나 쿼리 실행 도구를 받지 않는다. 정답 SQL 검증과 채점에서만 읽기 전용 ClickHouse 계정과 실행 시간 제한을 사용한다.
 - `data/`의 실제 골든셋, `runs/`, `reports/`, `gold_snapshots/`, `.env`, `.nlb/`, `configs/local*.yaml`은 Git에 커밋하지 않는다. 결과와 트레이스에도 실제 질문, SQL, 도구 응답이 포함될 수 있으므로 사내 PC에 보관한다. 저장소에는 합성 샘플 `data/sample_golden.jsonl`만 둔다.
@@ -162,7 +177,7 @@ nlb gold verify --config configs/local.yaml
 | 명령 | 주요 옵션 | 동작 |
 | --- | --- | --- |
 | `nlb validate` | `--config PATH` `[--exec]` | 골든셋 스키마를 검증한다. `--exec`를 지정하면 정답 SQL도 실행한다. |
-| `nlb mcp-tools` | `--config PATH --system NAME` | 해당 시스템에 노출되는 OpenMetadata 도구를 확인한다. |
+| `nlb mcp-tools` | `--config PATH --system NAME` 또는 `--url URL [--token-env VAR]`, `[--transport MODE] [--no-proxy]` | MCP 연결을 점검하고 도구 목록을 표시한다. |
 | `nlb generate` | `--config PATH --system NAME` `[--run-id ID]` `[--resume]` `[--limit N]` `[--difficulty LEVEL]` `[--ids ID1,ID2]` | SQL을 생성해 `runs/<id>/predictions.jsonl`에 저장한다. |
 | `nlb evaluate` | `--config PATH --run runs/<id>` | 기존 또는 외부에서 만든 예측 파일을 채점해 `results.jsonl`과 `summary.json`을 작성한다. |
 | `nlb run` | `--config PATH`, `--system NAME` 또는 `--model CONN/MODEL [--mcp IDS] [--settings PATH] [--preset NAME]`, 공통 문항 선택 옵션 | 생성과 채점을 순서대로 실행한다. |

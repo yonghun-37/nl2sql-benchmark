@@ -1,5 +1,6 @@
 import asyncio
 import json
+import ssl
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -169,7 +170,7 @@ def test_sdk_session_paginates_and_routes_concurrent_tool_results(monkeypatch: p
                     return_exceptions=True,
                 )
             assert isinstance(errors[0], MCPError) and "HTTP 500" in str(errors[0])
-            assert isinstance(errors[1], MCPError) and "ConnectError" in str(errors[1])
+            assert isinstance(errors[1], MCPError) and "서버에 연결할 수 없습니다" in str(errors[1])
             assert isinstance(errors[2], MCPError) and "ReadError" in str(errors[2])
             assert isinstance(errors[3], MCPError) and "HTTP 302" in str(errors[3])
             assert errors[4:] == ["same-origin\n[image]\ncolumns", "sibling\n[image]\ncolumns"]
@@ -218,3 +219,302 @@ def test_mcp_rejects_url_credentials_before_contacting_sdk(
 
         asyncio.run(exercise())
     assert _TOKEN not in caplog.text
+
+
+class LegacyEventStream(httpx.AsyncByteStream):
+    def __init__(self, endpoint: str = "/messages") -> None:
+        self.events: asyncio.Queue[bytes] = asyncio.Queue()
+        self.endpoint = endpoint
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield f"event: endpoint\ndata: {self.endpoint}\n\n".encode()
+        while True:
+            yield await self.events.get()
+
+
+@pytest.mark.parametrize("sse_path", ["/mcp", "/mcp/sse"])
+def test_auto_negotiates_legacy_sse(monkeypatch: pytest.MonkeyPatch, sse_path: str) -> None:
+    from nl2sql_bench.mcp_client import _MCPHTTPClient, open_mcp
+
+    clients: list[bool] = []
+    attempts: list[tuple[str, str, str]] = []
+    stream = LegacyEventStream()
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == f"Bearer {_TOKEN}"
+        if request.url.path == sse_path and request.method == "GET":
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream)
+        if request.url.path == "/messages":
+            payload = json.loads(request.content)
+            if payload["method"] == "initialize":
+                result = {"protocolVersion": payload["params"]["protocolVersion"], "capabilities": {},
+                          "serverInfo": {"name": "legacy", "version": "1"}}
+                message = json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": result})
+                await stream.events.put(f"event: message\ndata: {message}\n\n".encode())
+            return httpx.Response(202)
+        return httpx.Response(404)
+
+    def make_client(**options: Any) -> _MCPHTTPClient:
+        clients.append(options["trust_env"])
+        return _MCPHTTPClient(transport=httpx.MockTransport(handle), **options)
+
+    async def exercise() -> None:
+        def record(label: str, url: str, result: str) -> None:
+            attempts.append((label, url, result))
+
+        async with open_mcp(MCPConfig(_URL, token=_TOKEN, use_env_proxy=False), on_attempt=record) as client:
+            assert client.transport == "sse"
+            assert client.url == f"https://metadata.example{sse_path}"
+
+    monkeypatch.setattr("nl2sql_bench.mcp_client._MCPHTTPClient", make_client)
+    asyncio.run(exercise())
+    expected = [("Streamable HTTP", _URL, "HTTP 404"), ("SSE", _URL, "연결됨")]
+    if sse_path.endswith("/sse"):
+        expected[-1] = ("SSE", _URL, "HTTP 404")
+        expected.append(("SSE(/sse)", f"{_URL}/sse", "연결됨"))
+    assert attempts == expected
+    assert clients == [False] * len(expected)
+
+
+def _http_error(status: int, content_type: str = "application/json") -> httpx.HTTPStatusError:
+    response = httpx.Response(status, headers={"content-type": content_type}, request=httpx.Request("POST", _URL))
+    return httpx.HTTPStatusError("synthetic error", request=response.request, response=response)
+
+
+@pytest.mark.parametrize(("error", "message"), [
+    (httpx.ConnectError("connection refused"), "IP·포트와 방화벽"),
+    (httpx.ReadTimeout("read timeout"), "응답 시간 초과"),
+    (ssl.SSLCertVerificationError("certificate verify failed"), "TLS 인증서 오류"),
+    (_http_error(401), "인증 실패 (HTTP 401)"),
+    (_http_error(403), "인증 실패 (HTTP 403)"),
+    (_http_error(404), "MCP 서버 앱이 설치"),
+    (_http_error(405), "전송 방식을 SSE로"),
+    (_http_error(406), "전송 방식을 SSE로"),
+    (_http_error(200, "text/html"), "웹 페이지가 응답"),
+])
+def test_diagnose_unwraps_sdk_errors(error: Exception, message: str) -> None:
+    from nl2sql_bench.mcp_client import diagnose
+
+    wrapped = RuntimeError("wrapper")
+    wrapped.__cause__ = error
+    assert message in diagnose(ExceptionGroup("SDK", [wrapped]), _URL, use_env_proxy=False)
+
+
+def test_diagnose_matches_proxy_routes_and_masks_unknown_details(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nl2sql_bench.mcp_client import diagnose
+
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy",
+                "no_proxy", "REQUEST_METHOD"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.example:8080")
+    url = "http://metadata.example:8585/mcp"
+    error = httpx.ConnectError("connect")
+    assert "NO_PROXY" in diagnose(error, url)
+    assert "NO_PROXY" not in diagnose(error, url, use_env_proxy=False)
+    monkeypatch.setenv("NO_PROXY", ".example")
+    assert "NO_PROXY" not in diagnose(error, url)
+
+    detail = diagnose(RuntimeError(f"{_TOKEN} " + "x" * 300), url, token=_TOKEN)
+    assert detail.startswith("RuntimeError: *** ")
+    assert _TOKEN not in detail
+    assert len(detail.removeprefix("RuntimeError: ")) <= 200
+
+
+@pytest.mark.parametrize("failure", [401, 403, httpx.ConnectError("refused"), httpx.ConnectTimeout("timed out")])
+def test_auto_does_not_retry_auth_or_network_failures(monkeypatch: pytest.MonkeyPatch, failure: int | Exception) -> None:
+    from nl2sql_bench.mcp_client import MCPError, open_mcp
+
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if isinstance(failure, Exception):
+            raise failure
+        return httpx.Response(failure)
+
+    async def exercise() -> None:
+        with pytest.raises(MCPError):
+            async with open_mcp(MCPConfig(_URL, token=_TOKEN)):
+                pytest.fail("The failed session was yielded")
+
+    _mock_http(monkeypatch, httpx.MockTransport(handle))
+    asyncio.run(exercise())
+    assert [(req.method, req.url.path) for req in requests] == [("POST", "/mcp")]
+
+
+def test_auto_stops_when_legacy_sse_message_endpoint_rejects_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nl2sql_bench.mcp_client import MCPError, open_mcp
+
+    requests: list[tuple[str, str]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.url.path == "/messages":
+            return httpx.Response(401)
+        if request.method == "GET":
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=LegacyEventStream())
+        return httpx.Response(405)
+
+    async def exercise() -> None:
+        async with asyncio.timeout(2):
+            with pytest.raises(MCPError, match="인증 실패 \\(HTTP 401\\)"):
+                async with open_mcp(MCPConfig(_URL, token=_TOKEN)):
+                    pytest.fail("The failed session was yielded")
+
+    _mock_http(monkeypatch, httpx.MockTransport(handle))
+    asyncio.run(exercise())
+    assert requests == [("POST", "/mcp"), ("GET", "/mcp"), ("POST", "/messages")]
+
+
+def test_auto_keeps_html_diagnosis_when_alternate_path_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nl2sql_bench.mcp_client import MCPError, open_mcp
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/mcp/sse":
+            return httpx.Response(404)
+        return httpx.Response(200, headers={"content-type": "text/html"}, text=f"<html>{_TOKEN}</html>")
+
+    async def exercise() -> None:
+        with pytest.raises(MCPError, match="웹 페이지가 응답") as failure:
+            async with open_mcp(MCPConfig(_URL, token=_TOKEN)):
+                pytest.fail("HTML response accepted")
+        assert "Streamable HTTP: HTML 응답 · SSE: HTML 응답 · SSE(/sse): HTTP 404" in str(failure.value)
+        assert _TOKEN not in str(failure.value)
+
+    _mock_http(monkeypatch, httpx.MockTransport(handle))
+    asyncio.run(exercise())
+
+
+def test_auto_switches_to_sse_when_initialize_post_returns_legacy_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nl2sql_bench.mcp_client import open_mcp
+
+    stream = LegacyEventStream()
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/messages":
+            payload = json.loads(request.content)
+            if payload["method"] == "initialize":
+                result = {"protocolVersion": payload["params"]["protocolVersion"], "capabilities": {},
+                          "serverInfo": {"name": "legacy", "version": "1"}}
+                message = json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": result})
+                await stream.events.put(f"event: message\ndata: {message}\n\n".encode())
+            return httpx.Response(202)
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              stream=stream if request.method == "GET" else LegacyEventStream())
+
+    async def exercise() -> None:
+        async with asyncio.timeout(2):
+            async with open_mcp(MCPConfig(_URL, token=_TOKEN)) as client:
+                assert client.transport == "sse"
+
+    _mock_http(monkeypatch, httpx.MockTransport(handle))
+    asyncio.run(exercise())
+
+
+def test_streamable_http_accepts_initialize_over_sse_after_redirect(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nl2sql_bench.mcp_client import open_mcp
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/mcp":
+            return httpx.Response(307, headers={"location": "/mcp/"})
+        payload = json.loads(request.content)
+        if payload["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        result = {"protocolVersion": payload["params"]["protocolVersion"], "capabilities": {},
+                  "serverInfo": {"name": "streamable", "version": "1"}}
+        message = json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": result})
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              text=f": keep-alive\n\nevent: message\ndata: {message}\n\n")
+
+    async def exercise() -> None:
+        async with open_mcp(MCPConfig(_URL, token=_TOKEN)) as client:
+            assert client.transport == "streamable_http"
+            assert client.url == f"{_URL}/"
+
+    _mock_http(monkeypatch, httpx.MockTransport(handle))
+    asyncio.run(exercise())
+
+
+def test_sse_discovery_reports_http_failure_and_keeps_session_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    from nl2sql_bench.mcp_client import MCPError, open_mcp
+
+    stream = LegacyEventStream()
+    discovery_requests = 0
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream)
+        payload = json.loads(request.content)
+        if payload["method"] == "initialize":
+            result = {"protocolVersion": payload["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "legacy", "version": "1"}}
+        elif payload["method"] == "tools/list":
+            nonlocal discovery_requests
+            discovery_requests += 1
+            if discovery_requests == 1:
+                return httpx.Response(401)
+            result = {"tools": []}
+        else:
+            return httpx.Response(202)
+        message = json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": result})
+        await stream.events.put(f"event: message\ndata: {message}\n\n".encode())
+        return httpx.Response(202)
+
+    async def exercise() -> None:
+        async with asyncio.timeout(2):
+            async with open_mcp(MCPConfig(_URL, token=_TOKEN, transport="sse")) as client:
+                with pytest.raises(MCPError, match="인증 실패"):
+                    await client.list_tools()
+                assert await client.list_tools() == []
+
+    _mock_http(monkeypatch, httpx.MockTransport(handle))
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("transport", ["streamable_http", "sse"])
+def test_mcp_hides_reflected_credentials_in_sdk_failures(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, transport: str,
+) -> None:
+    from nl2sql_bench.mcp_client import MCPError, open_mcp
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if transport == "sse":
+            assert request.method == "GET"
+            return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                                  stream=LegacyEventStream(f"/messages?token={_TOKEN}"))
+        return httpx.Response(200, headers={"content-type": "application/json"}, text=f'{{"{_TOKEN}":')
+
+    async def exercise() -> None:
+        async with asyncio.timeout(2):
+            with pytest.raises(MCPError) as failure:
+                async with open_mcp(MCPConfig(_URL, token=_TOKEN, transport=transport)):
+                    pytest.fail("The failed session was yielded")
+        assert _TOKEN not in str(failure.value)
+
+    _mock_http(monkeypatch, httpx.MockTransport(handle))
+    with caplog.at_level("DEBUG"):
+        asyncio.run(exercise())
+    assert _TOKEN not in caplog.text
+
+
+def test_cli_probes_without_config_and_prints_each_attempt(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from nl2sql_bench.cli import main
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == f"Bearer {_TOKEN}"
+        return httpx.Response(404, text=f"untrusted body {_TOKEN}")
+
+    _mock_http(monkeypatch, httpx.MockTransport(handle))
+    monkeypatch.setenv("NLB_TEST_MCP_TOKEN", _TOKEN)
+    assert main(["mcp-tools", "--url", _URL, "--token-env", "NLB_TEST_MCP_TOKEN", "--no-proxy"]) == 1
+    output = capsys.readouterr()
+    assert output.out.splitlines() == [
+        f"Streamable HTTP · {_URL} · HTTP 404", f"SSE · {_URL} · HTTP 404", f"SSE(/sse) · {_URL}/sse · HTTP 404",
+    ]
+    assert "MCP 서버 앱이 설치" in output.err
+    assert "untrusted body" not in output.err
+    assert _TOKEN not in output.out + output.err

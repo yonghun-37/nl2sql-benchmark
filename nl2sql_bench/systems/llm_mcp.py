@@ -6,6 +6,7 @@ from typing import Any, Protocol
 
 from nl2sql_bench.llm.base import LLMClient, Message, ToolCall, ToolSpec
 from nl2sql_bench.mcp_client import SUBMIT_SQL_NAME
+from nl2sql_bench.mcp_registry import MCPConnection
 from nl2sql_bench.sql_extract import extract_sql
 from nl2sql_bench.types import GenerationTrace, Prediction, Question
 
@@ -32,11 +33,13 @@ class LLMMCPSystem:
     def __init__(
         self, name: str, llm: LLMClient, mcp: MCPToolCaller, prompt: str, tools: Sequence[ToolSpec],
         *, max_steps: int = 15, hidden_tools: Sequence[str] = (), catalog_hashes: Mapping[str, str] | None = None,
+        mcp_servers: Mapping[str, MCPConnection] | None = None,
     ) -> None:
         self.name = name
         self.prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
         self.hidden_tools = tuple(hidden_tools)
         self.catalog_hashes = dict(catalog_hashes or {})
+        self.mcp_servers = dict(mcp_servers or {})
         catalog = json.dumps([asdict(tool) for tool in tools], sort_keys=True)
         self.mcp_tools_hash = hashlib.sha256(catalog.encode("utf-8")).hexdigest()
         self._llm = llm

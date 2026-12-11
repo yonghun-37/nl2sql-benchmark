@@ -37,6 +37,11 @@ const markPaths = {
   missing: "M8 12h8",
   generated: "M12 5a7 7 0 0 0 0 14z",
 };
+const themeChoices = [
+  {value: "system", label: "시스템", icon: "M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM7 22h10m-5-4v4"},
+  {value: "light", label: "라이트", icon: "M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"},
+  {value: "dark", label: "다크", icon: "M20.8 14.8A9 9 0 0 1 9.2 3.2 9 9 0 1 0 20.8 14.8Z"},
+];
 
 let runs = [];
 let runSignature;
@@ -44,6 +49,26 @@ let selected = new Set();
 let routeController;
 let currentDetail;
 let liveRun;
+
+function enableThemeToggle() {
+  const root = document.documentElement;
+  const button = $("theme-toggle");
+  const icon = button.querySelector("path");
+  let index = Math.max(0, themeChoices.findIndex(({value}) => value === root.dataset.theme));
+  const sync = () => {
+    const {value, label, icon: path} = themeChoices[index];
+    root.dataset.theme = value;
+    button.title = `테마 · ${label}`;
+    button.setAttribute("aria-label", button.title);
+    icon.setAttribute("d", path);
+  };
+  button.addEventListener("click", () => {
+    index = (index + 1) % themeChoices.length;
+    sync();
+    try { localStorage.setItem("nlb-theme", root.dataset.theme); } catch {}
+  });
+  sync();
+}
 
 function svgElement(tag, attributes) {
   const node = document.createElementNS(svgNS, tag);
@@ -1007,6 +1032,7 @@ function openRoute() {
   main.focus({preventScroll: true});
   void showRoute();
 }
+enableThemeToggle();
 window.addEventListener("hashchange", openRoute);
 void showRoute();
 void refreshRuns();

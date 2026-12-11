@@ -57,7 +57,12 @@ class OpenAICompatClient:
             for key, value in config.headers.items()
         }
         self._omit_auth = not config.api_key and "Authorization" not in headers
-        http_client = DefaultAsyncHttpxClient(follow_redirects=False) if config.api_key_optional or headers else None
+        restrict_redirects = config.api_key_optional or bool(headers)
+        http_client = None
+        if restrict_redirects or not config.use_env_proxy:
+            http_client = DefaultAsyncHttpxClient(
+                follow_redirects=not restrict_redirects, trust_env=config.use_env_proxy,
+            )
         self._client = AsyncOpenAI(
             base_url=config.base_url, api_key=config.api_key or "unused", max_retries=0,
             default_headers=headers, **({"http_client": http_client} if http_client is not None else {}),

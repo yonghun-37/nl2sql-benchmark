@@ -20,6 +20,8 @@ _TOKEN = "synthetic-catalog-secret"
 
 class FakeMCP:
     def __init__(self) -> None:
+        self.transport = "sse"
+        self.url = "https://metadata.example/mcp/sse"
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.hidden_tool = "run_sql"
         self.visible_tool = _LOOKUP
@@ -161,7 +163,7 @@ def test_cli_lists_filtered_tools_and_generation_records_one_session(
     lifetimes: list[str] = []
 
     @asynccontextmanager
-    async def connect(config: MCPConfig) -> AsyncIterator[FakeMCP]:
+    async def connect(config: MCPConfig, *, on_attempt: object = None) -> AsyncIterator[FakeMCP]:
         assert config.token == _TOKEN
         lifetimes.append("open")
         try:
@@ -170,9 +172,10 @@ def test_cli_lists_filtered_tools_and_generation_records_one_session(
             lifetimes.append("close")
 
     monkeypatch.setattr("nl2sql_bench.systems.base.open_mcp", connect)
+    monkeypatch.setattr("nl2sql_bench.cli.open_mcp", connect, raising=False)
     args = ["--config", "config.yaml", "--system", "sample"]
     assert main(["mcp-tools", *args]) == 0
-    assert capsys.readouterr().out.splitlines() == ["search_metadata"]
+    assert capsys.readouterr().out.splitlines() == ["search_metadata", "run_sql (hidden)"]
     assert lifetimes == ["open", "close"]
     lifetimes.clear()
 
@@ -195,6 +198,7 @@ def test_cli_lists_filtered_tools_and_generation_records_one_session(
     run = Path("runs/mcp")
     metadata = json.loads((run / "run_meta.json").read_text())
     assert metadata["hidden_tools"] == ["run_sql"]
+    assert metadata["mcp_servers"]["sample"] == {"transport": "sse", "url": mcp.url}
     assert metadata["system_config"]["mcp"]["token"] == "***"
     assert "auth" not in metadata["system_config"]["mcp"]
     assert "mcp_servers" not in metadata["system_config"]
@@ -208,11 +212,15 @@ def test_cli_lists_filtered_tools_and_generation_records_one_session(
     for artifact in run.rglob("*.json*"):
         assert _TOKEN not in artifact.read_text()
 
+    # Artifacts created before transport negotiation lack the runtime metadata.
+    metadata.pop("mcp_servers")
+    (run / "run_meta.json").write_text(json.dumps(metadata), encoding="utf-8")
     mcp.hidden_tool = "delete_entity"
     assert main(["generate", *args, "--run-id", "mcp", "--resume", "--limit", "2"]) == 0
     assert len(mcp.calls) == 2
     metadata = json.loads((run / "run_meta.json").read_text())
     assert metadata["hidden_tools"] == ["delete_entity", "run_sql"]
+    assert metadata["mcp_servers"]["sample"] == {"transport": "sse", "url": mcp.url}
 
     mcp.visible_tool = ToolSpec("search_metadata", "Find relevant assets.", {"type": "object"})
     assert main(["generate", *args, "--run-id", "mcp", "--resume"]) == 1

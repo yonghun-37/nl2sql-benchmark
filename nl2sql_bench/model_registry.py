@@ -44,7 +44,7 @@ class ModelRegistry:
         try:
             endpoint = URL(connection["base_url"])
             url = endpoint.copy_with(path=f"{endpoint.path.rstrip('/')}/models")
-            async with AsyncClient(timeout=10) as client:
+            async with AsyncClient(timeout=10, trust_env=connection["use_env_proxy"]) as client:
                 async with asyncio.timeout(10):
                     response = await client.get(url, headers=headers)
                     response.raise_for_status()

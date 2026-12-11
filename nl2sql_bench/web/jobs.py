@@ -11,6 +11,7 @@ from uuid import uuid4
 from nl2sql_bench.config import ClickHouseConfig, Config, ConfigError, mask_secrets, secret_pattern
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor, Executor
 from nl2sql_bench.gold.snapshot import DEFAULT_SNAPSHOTS_DIR, SnapshotCancelled, SnapshotError, create_snapshot
+from nl2sql_bench.mcp_client import MCPError
 from nl2sql_bench.pipeline.evaluate import EvaluationCancelled, EvaluationError, evaluate
 from nl2sql_bench.pipeline.generate import GenerationError, SystemFactory, generate
 from nl2sql_bench.report.load import Record
@@ -191,7 +192,7 @@ class JobManager:
                 await self._run_evaluation(job, executor, progress)
         except (asyncio.CancelledError, EvaluationCancelled, SnapshotCancelled):
             self._finish(job, "interrupted" if self._stopping else "cancelled")
-        except (ConfigError, EvaluationError, GenerationError, SnapshotError) as exc:
+        except (ConfigError, EvaluationError, GenerationError, MCPError, SnapshotError) as exc:
             detail = mask_secrets(str(exc), redact=self.redact)
             if options is not None and options.prepared is not None:
                 detail = mask_secrets(detail, redact=secret_pattern(asdict(options.prepared.system)))

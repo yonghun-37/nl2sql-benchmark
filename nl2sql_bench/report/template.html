@@ -7,24 +7,49 @@
   <style>
     :root {
       color-scheme: light;
-      --paper: #f2f6fb;
-      --surface: #ffffff;
-      --muted-surface: #f5f8fc;
-      --ink: #172743;
-      --muted: #465976;
-      --line: #d8e2ef;
-      --blue: #204ba1;
-      --good: #175f4e;
-      --good-bg: #def4eb;
-      --bad: #9a3528;
-      --bad-bg: #fce9e5;
+      --paper: #FCFCFD;
+      --rule: #EFB7AF;
+      --rule-soft: #F8E1DD;
+      --ink: #1E2230;
+      --grader: #D3263A;
+      --muted: #6B7080;
+      --surface: color-mix(in srgb, var(--paper) 98%, var(--ink));
+      --muted-surface: color-mix(in srgb, var(--paper) 74%, var(--rule-soft));
+      --line: color-mix(in srgb, var(--paper) 40%, var(--rule));
+      --control-line: color-mix(in srgb, var(--muted) 80%, var(--rule));
+      --neutral-fill: color-mix(in srgb, var(--paper) 96%, var(--muted));
+      --backdrop: color-mix(in srgb, var(--ink) 28%, transparent);
+      --chart-1: var(--grader);
+      --chart-2: #078075;
+      --chart-3: #A7520A;
+      --chart-4: #8544A2;
+      --chart-5: #2454AC;
+      --chart-6: #306A90;
+      --chart-7: #617B25;
+      --chart-8: #946000;
+      --chart-9: #6C63AD;
+      --chart-10: #9C415A;
+      --chart-tint: 0%;
       --mono: ui-monospace, "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
       font-family: system-ui, "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        color-scheme: dark;
+        --paper: #15171E;
+        --rule: #7A3F3A;
+        --rule-soft: #2A1E21;
+        --ink: #E7E8EE;
+        --grader: #FF5B6B;
+        --muted: #9BA1B0;
+        --backdrop: color-mix(in srgb, var(--paper) 82%, transparent);
+        --chart-tint: 36%;
+      }
     }
     *, *::before, *::after { box-sizing: border-box; }
     body { margin: 0; background: var(--paper); color: var(--ink); line-height: 1.5; }
     .wrap { width: min(100% - 2rem, 92rem); margin-inline: auto; }
-    header { border-top: .35rem solid var(--blue); background: var(--surface); border-bottom: 1px solid var(--line); }
+    header { border-top: .35rem solid var(--grader); background: var(--surface); border-bottom: 1px solid var(--line); }
     header .wrap { padding-block: clamp(1.4rem, 4vw, 3rem); }
     h1, h2, h3, p { margin: 0; }
     h1 { font-size: clamp(1.65rem, 4vw, 2.75rem); line-height: 1.15; letter-spacing: -.04em; }
@@ -52,7 +77,7 @@
     .settings pre { max-width: 16rem; max-height: 14rem; overflow: auto; white-space: pre-wrap; }
     .hash, .qid { font: .82rem var(--mono); }
     .hash { display: inline-block; max-width: 14ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    #leaderboard tr:first-child th[scope="row"], .index { color: var(--blue); }
+    #leaderboard tr:first-child th[scope="row"], .index { color: var(--grader); }
     .charts { display: grid; gap: 1.2rem; grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .chart-scroll { max-height: 34rem; margin: 0 .5rem .5rem; }
     svg { display: block; width: 100%; min-width: 28rem; height: auto; }
@@ -66,12 +91,12 @@
     .filters label { display: grid; flex: 1 1 9rem; gap: .2rem; font-size: .82rem; color: var(--muted); min-width: 0; }
     select, button { font: inherit; color: var(--ink); cursor: pointer; }
     select, .button {
-      min-height: 2.75rem; min-width: 0; max-width: 100%; border: 1px solid #a9bdd8;
+      min-height: 2.75rem; min-width: 0; max-width: 100%; border: 1px solid var(--control-line);
       border-radius: .35rem; background: var(--surface); padding: .35rem .65rem;
     }
-    .button:hover:not(:disabled), select:hover { border-color: var(--blue); }
+    .button:hover:not(:disabled), select:hover { border-color: var(--grader); }
     button:disabled { opacity: .53; cursor: default; }
-    :focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+    :focus-visible { outline: 2px solid var(--grader); outline-offset: -2px; }
     .matrix-label { min-width: 11rem; max-width: clamp(13rem, 25vw, 25rem); }
     #matrix-scroll { max-height: min(65vh, 37rem); }
     #matrix-head th { position: sticky; top: 0; z-index: 1; }
@@ -82,16 +107,16 @@
       border-radius: .35rem; font-size: .8rem; font-weight: 650;
     }
     .status:hover { border-color: currentColor; }
-    .correct { background: var(--good-bg); color: var(--good); }
-    .wrong { background: var(--bad-bg); color: var(--bad); }
-    .unscored { background: #e8eef6; color: var(--muted); }
+    .correct { background: var(--paper); color: var(--grader); }
+    .wrong { background: var(--muted-surface); color: var(--grader); }
+    .unscored { background: var(--neutral-fill); color: var(--muted); }
     .pager { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem; padding: .7rem 1.15rem; border-top: 1px solid var(--line); }
     .pager .hint { margin-right: auto; }
     dialog {
       width: min(70rem, 100% - 1.5rem); max-height: calc(100% - 1.5rem); padding: 0; overflow: auto;
       background: var(--surface); border: 1px solid var(--line); border-radius: .7rem; color: var(--ink);
     }
-    dialog::backdrop { background: rgb(21 38 66 / 55%); }
+    dialog::backdrop { background: var(--backdrop); }
     .detail-head {
       position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between;
       gap: 1rem; padding: .8rem 1.15rem; border-bottom: 1px solid var(--line); background: var(--surface);
@@ -103,8 +128,8 @@
     .sql { margin: .3rem 0 0; padding: .75rem; border: 1px solid var(--line); border-radius: .35rem;
       background: var(--muted-surface); max-height: 24rem; overflow: auto; font: .85rem/1.55 var(--mono); }
     .changed { display: inline-block; min-width: 100%; }
-    .sql-gold .changed { background: var(--bad-bg); }
-    .sql-pred .changed { background: var(--good-bg); }
+    .sql-gold .changed { background: var(--rule-soft); }
+    .sql-pred .changed { background: var(--neutral-fill); }
     dl { display: grid; grid-template-columns: minmax(6rem, max-content) minmax(0, 1fr); gap: .45rem 1rem; margin: 0; font-size: .9rem; }
     dt { color: var(--muted); }
     dd { margin: 0; }
@@ -217,8 +242,6 @@
     const {runs, difficulties: difficultyOrder} = JSON.parse(byId("report-data").textContent);
     const number = new Intl.NumberFormat("ko-KR", {maximumFractionDigits: 1});
     const date = new Intl.DateTimeFormat("ko-KR", {dateStyle: "medium", timeZone: "UTC"});
-    const palette = ["#2454ac", "#078075", "#a7520a", "#8544a2", "#b8375c",
-      "#306a90", "#617b25", "#946000", "#6c63ad", "#9c415a"];
     const reasons = new Map([
       ["pred_error", "예측 SQL 오류"], ["gold_error", "정답 SQL 오류"], ["gold_missing", "스냅샷 정답 없음"], ["row_count", "행 수 불일치"],
       ["values", "값 불일치"], ["column_count", "열 수 불일치"], ["order", "순서 불일치"],
@@ -229,7 +252,7 @@
     const percent = value => Number.isFinite(value) ? showNumber(value * 100) + "%" : "—";
     const reasonLabel = value => reasons.get(value) ?? value;
     const shorten = (value, length) => value.length > length ? value.slice(0, length - 1) + "…" : value;
-    const runColor = index => palette[index % palette.length];
+    const runColor = index => `color-mix(in srgb, var(--chart-${index % 10 + 1}), var(--ink) var(--chart-tint))`;
 
     function element(tag, text, className) {
       const node = document.createElement(tag);
@@ -339,7 +362,7 @@
           const width = Number.isFinite(value) ? Math.min(Math.max(value, 0), 1) * plotWidth : 0;
           const top = y + 21 + index * 21;
           const bar = svg(chart, "rect", {x: plotStart, y: top, width: Math.max(width, 2), height: 13,
-            rx: 2, fill: Number.isFinite(value) ? runColor(index) : "#d8e2ef"});
+            rx: 2, fill: Number.isFinite(value) ? runColor(index) : "var(--line)"});
           svg(bar, "title", {}, run.label + " · " + percent(value));
           svg(chart, "text", {x: plotStart + width + 6, y: top + 11, class: "axis"}, percent(value));
           return run.label + " " + percent(value);

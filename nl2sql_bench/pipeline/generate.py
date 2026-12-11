@@ -85,7 +85,7 @@ def _save_run_meta(path: Path, metadata: dict[str, Any], resume: bool) -> None:
         current = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(current, dict) or any(
             current.get(key) != metadata[key]
-            for key in metadata.keys() - {"filters", "hidden_tools", "mcp_tools_hash"}
+            for key in metadata.keys() - {"filters", "hidden_tools", "mcp_tools_hash", "mcp_servers"}
         ):
             raise GenerationError("Run metadata differs from the current system, prompt, schema, or dataset")
         if current.get("mcp_tools_hash") != metadata.get("mcp_tools_hash"):
@@ -97,6 +97,8 @@ def _save_run_meta(path: Path, metadata: dict[str, Any], resume: bool) -> None:
             updated["resume_filters"] = [*previous, filters]
         if "hidden_tools" in metadata:
             updated["hidden_tools"] = sorted(set(current.get("hidden_tools", [])) | set(metadata["hidden_tools"]))
+        if "mcp_servers" in metadata:
+            updated["mcp_servers"] = metadata["mcp_servers"]
         if updated == current:
             return
         metadata = updated
@@ -110,10 +112,20 @@ def _system_snapshot(config: SystemConfig, redact: re.Pattern[str] | None) -> di
         del snapshot["llm"]["headers"]
     if not config.llm.api_key_optional:
         del snapshot["llm"]["api_key_optional"]
+    if config.llm.use_env_proxy:
+        del snapshot["llm"]["use_env_proxy"]
     if not config.mcp_servers:
         del snapshot["mcp_servers"]
     if config.mcp is not None and config.mcp.auth == "bearer":
         del snapshot["mcp"]["auth"]
+    servers = list(snapshot.get("mcp_servers", {}).values())
+    if snapshot["mcp"] is not None:
+        servers.append(snapshot["mcp"])
+    for server in servers:
+        if server["transport"] == "auto":
+            del server["transport"]
+        if server["use_env_proxy"]:
+            del server["use_env_proxy"]
     return mask_secrets(snapshot, redact=redact, label_maps={"mcp_servers"})
 
 
@@ -194,6 +206,11 @@ async def generate(
         if prepared is not None:
             hashes = system.catalog_hashes if isinstance(system, LLMMCPSystem) else None
             metadata.update(prepared.metadata(redact, catalog_hashes=hashes))
+        if isinstance(system, LLMMCPSystem) and system.mcp_servers:
+            metadata["mcp_servers"] = mask_secrets(
+                {name: asdict(connection) for name, connection in system.mcp_servers.items()},
+                redact=redact, redact_keys=True, label_maps={"mcp_servers"},
+            )
         try:
             run_dir.mkdir(parents=True, exist_ok=resume or reserved_run_dir)
         except FileExistsError:

@@ -21,3 +21,12 @@ nlb generate --config configs/example.yaml --system gpt-x+om --run-id sample-mcp
 ## 검증
 
 가짜 LLM, 가짜 MCP 클라이언트와 SDK의 HTTP 모의 전송으로 제출, 폴백, 재요청, 단계 제한, 필터링, 트레이스와 이어하기를 검증했다. 모의 전송은 세션 초기화, 인증과 URL 검증, 동시 호출, 도구 오류 격리를 확인한다. `.venv/bin/pytest -q`에서 155개 테스트가 통과했다. 실제 OpenMetadata와 LiteLLM 연동은 검증하지 않았다.
+
+## 티켓 15 전송 방식 및 연결 진단
+
+- `auto`는 Streamable HTTP, 현재 URL의 SSE, `/sse`를 붙인 URL의 SSE 순서로 시도한다. 초기화에 실패한 세션은 닫고, 인증·네트워크·타임아웃·TLS 오류는 다음 시도를 중단한다. 명시한 전송 방식은 입력 URL을 사용한다.
+- MCP의 두 전송 방식과 OpenAI 호환 모델 조회·생성에서 연결별 프록시 설정을 적용한다. 연결 확인은 성공한 전송 방식과 URL 또는 한국어 진단을 반환한다. `mcp-tools --url`은 설정 파일 없이 같은 점검을 제공한다. 도구 목록의 차단 항목은 `(hidden)`으로 표시한다.
+- `run_meta.json`의 `mcp_servers`는 실제 생성 세션에서 연결된 전송 방식과 URL을 서버별로 저장한다. 단일 YAML MCP는 시스템 이름을 키로 사용한다. 웹에서 대기 중인 실행에는 사전 확인 결과를 기록한다.
+- MCP SDK 1.30의 Streamable HTTP는 초기화 404를 세션 만료로 바꾼다. SSE는 메시지 POST 오류를 목록 조회나 도구 호출에 전달하지 않는다. HTTP 클라이언트에서 원인을 판별하고 SDK의 요청 ID로 돌려줘 공유 세션에서 오류를 격리한다.
+
+가짜 HTTP 전송, SDK 세션, 설정 API 및 실행으로 두 SSE 주소, 401·연결 실패의 중단, 초기 응답 형식, 프록시 우회, 토큰 마스킹, 카탈로그 조회 오류 격리, 실행 메타데이터를 검증했다. [전체 검증 결과](../web-dark/result.md)

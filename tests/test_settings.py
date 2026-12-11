@@ -18,9 +18,9 @@ def test_settings_import_preserves_references_and_only_runs_once(
         "dataset: {path: unused}\nsystems:\n"
         "  - name: legacy\n    type: llm_mcp\n"
         "    llm: {provider: openai_compat, model: fixture, base_url: 'https://models.test/v1',"
-        " api_key: '${TEST_NLB_KEY}'}\n"
+        " api_key: '${TEST_NLB_KEY}', use_env_proxy: false}\n"
         "    mcp: {url: 'https://tools.test/mcp', token: '${TEST_NLB_TOKEN}',"
-        " tool_allowlist: ['lookup']}\n",
+        " tool_allowlist: ['lookup'], transport: sse, use_env_proxy: false}\n",
         encoding="utf-8",
     )
     path = tmp_path / "custom" / "settings.json"
@@ -29,7 +29,10 @@ def test_settings_import_preserves_references_and_only_runs_once(
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert settings["connections"][0]["api_key"] == "${TEST_NLB_KEY}"
+    assert settings["connections"][0]["use_env_proxy"] is False
     assert settings["mcp_servers"][0]["default_tools"] == ["lookup"]
+    assert settings["mcp_servers"][0]["use_env_proxy"] is False
+    assert settings["mcp_servers"][0]["transport"] == "sse"
     monkeypatch.setenv("TEST_NLB_KEY", "synthetic-rotated-key")
     assert store.resolve(settings["connections"][0])["api_key"] == "synthetic-rotated-key"
     config.unlink()

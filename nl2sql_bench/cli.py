@@ -1,18 +1,22 @@
 import argparse
 import asyncio
+import os
 import re
 import sys
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from nl2sql_bench.config import Config, ConfigError, SystemConfig, load_config, mask_secrets, secret_pattern
+from nl2sql_bench.config import (
+    MCP_TRANSPORTS, Config, ConfigError, MCPConfig, SystemConfig, load_config, mask_secrets, secret_pattern,
+)
 from nl2sql_bench.dataset import load_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
 from nl2sql_bench.gold.snapshot import create_snapshot, load_current, verify_snapshot
+from nl2sql_bench.mcp_client import filter_tools, open_mcp
 from nl2sql_bench.pipeline.evaluate import evaluate
 from nl2sql_bench.pipeline.generate import generate
 from nl2sql_bench.questions import preset_list, question_presets, resolve_questions
@@ -22,7 +26,6 @@ from nl2sql_bench.report.load import Record, load_runs
 from nl2sql_bench.run_spec import benchmark_items, prepare_run
 from nl2sql_bench.scoring.metrics import order_difficulties
 from nl2sql_bench.settings import DEFAULT_SETTINGS_PATH, SettingsStore
-from nl2sql_bench.systems.base import open_system_mcp
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -56,9 +59,14 @@ def _build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--config", required=True)
     evaluate.add_argument("--run", required=True)
 
-    mcp_tools = commands.add_parser("mcp-tools", help="List the OpenMetadata tools exposed to a system")
-    mcp_tools.add_argument("--config", required=True)
-    mcp_tools.add_argument("--system", required=True)
+    mcp_tools = commands.add_parser("mcp-tools", help="Check an MCP server and list its tools")
+    mcp_source = mcp_tools.add_mutually_exclusive_group(required=True)
+    mcp_source.add_argument("--config", help="Use the MCP settings for a configured system")
+    mcp_source.add_argument("--url", help="Probe this MCP endpoint directly")
+    mcp_tools.add_argument("--system", help="System name for --config")
+    mcp_tools.add_argument("--token-env", metavar="VAR", help="Read the Bearer token from this environment variable")
+    mcp_tools.add_argument("--transport", choices=MCP_TRANSPORTS)
+    mcp_tools.add_argument("--no-proxy", action="store_true", help="Ignore system HTTP proxy settings")
 
     report = commands.add_parser("report", help="Build an offline HTML dashboard")
     report.add_argument("--runs", nargs="+", required=True)
@@ -224,22 +232,46 @@ def _presets(args: argparse.Namespace) -> int:
     return 0
 
 
-async def _mcp_tool_names(system: SystemConfig) -> list[str]:
-    async with open_system_mcp(system) as (_, tools, _):
-        return [tool.name for tool in tools]
+async def _mcp_tool_names(config: MCPConfig) -> list[str]:
+    def print_attempt(label: str, url: str, result: str) -> None:
+        print(f"{label} · {url} · {result}", flush=True)
+
+    async with open_mcp(config, on_attempt=print_attempt) as client:
+        tools, hidden = filter_tools(await client.list_tools(), config)
+        return [tool.name for tool in tools] + [f"{name} (hidden)" for name in hidden]
 
 
-def _mcp_tools(config_path: str, system_name: str) -> int:
+def _mcp_tools(args: argparse.Namespace) -> int:
+    config: Config | None = None
     try:
-        config = load_config(config_path)
-        systems = [system for system in config.systems if system.name == system_name]
-        if len(systems) != 1:
-            raise ConfigError(f"Expected one configured system named {system_name}")
-        tools = asyncio.run(_mcp_tool_names(systems[0]))
+        if args.config:
+            if not args.system:
+                raise ConfigError("--config requires --system")
+            config = load_config(args.config)
+            systems = [system for system in config.systems if system.name == args.system]
+            if len(systems) != 1:
+                raise ConfigError("Expected one configured system matching --system")
+            mcp = systems[0].mcp
+            if systems[0].type != "llm_mcp" or mcp is None:
+                raise ConfigError("The system must be llm_mcp and have an mcp configuration")
+        else:
+            if args.system:
+                raise ConfigError("--system is only available with --config")
+            mcp = MCPConfig(args.url, auth="none")
+        if args.token_env:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.token_env):
+                raise ConfigError("--token-env requires an environment variable name")
+            token = os.environ.get(args.token_env)
+            if not token or not token.strip():
+                raise ConfigError(f"Missing environment variable {args.token_env}")
+            mcp = replace(mcp, token=token, auth="bearer")
+        mcp = replace(mcp, transport=args.transport or mcp.transport,
+                      use_env_proxy=mcp.use_env_proxy and not args.no_proxy)
+        tools = asyncio.run(_mcp_tool_names(mcp))
     except (OSError, ValueError) as exc:
         print(f"MCP tool inspection failed. {exc}", file=sys.stderr)
         return 1
-    redact = secret_pattern(asdict(config))
+    redact = secret_pattern([asdict(config) if config is not None else {}, asdict(mcp)])
     for name in mask_secrets(tools, redact=redact):
         print(name)
     return 0
@@ -339,7 +371,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command in ("generate", "run"):
         return _generate(args)
     if args.command == "mcp-tools":
-        return _mcp_tools(args.config, args.system)
+        return _mcp_tools(args)
     if args.command == "serve":
         return _serve(args)
     if args.command == "presets":

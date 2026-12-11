@@ -90,13 +90,14 @@ def settings_routes(
         try:
             mcp = server_config(store, entry)
             sources.append(asdict(mcp))
-            catalog = await discover(mcp)
+            catalog, connection = await discover(mcp)
         except (ConfigError, MCPError) as exc:
             return reply({"tools": [], "error": str(exc)}, *sources)
         return reply({
             "tools": [{"name": tool.name, "description": tool.description, "blocked": tool.name in catalog.blocked,
                        "reason": catalog.blocked.get(tool.name)} for tool in catalog.tools],
             "error": None,
+            **asdict(connection),
         }, *sources)
 
     @router.get("/prompts")

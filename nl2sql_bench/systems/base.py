@@ -7,7 +7,7 @@ from nl2sql_bench.config import ConfigError, SystemConfig, require_resolved
 from nl2sql_bench.llm.base import ToolSpec
 from nl2sql_bench.llm.openai_compat import OpenAICompatClient
 from nl2sql_bench.mcp_client import MCPClient, filter_tools, open_mcp
-from nl2sql_bench.mcp_registry import open_multiple
+from nl2sql_bench.mcp_registry import MCPConnection, open_multiple
 from nl2sql_bench.systems.llm_mcp import LLMMCPSystem
 from nl2sql_bench.systems.llm_only import LLMOnlySystem
 from nl2sql_bench.types import GenerationTrace, Prediction, Question
@@ -65,7 +65,11 @@ async def build_system(config: SystemConfig) -> AsyncIterator[NL2SQLSystem]:
                 yield LLMMCPSystem(
                     config.name, llm, mcp, prompt, mcp.tools, max_steps=max_steps,
                     hidden_tools=mcp.hidden, catalog_hashes=mcp.catalog_hashes,
+                    mcp_servers=mcp.connections,
                 )
         else:
             async with open_system_mcp(config) as (mcp, tools, hidden):
-                yield LLMMCPSystem(config.name, llm, mcp, prompt, tools, max_steps=max_steps, hidden_tools=hidden)
+                yield LLMMCPSystem(
+                    config.name, llm, mcp, prompt, tools, max_steps=max_steps, hidden_tools=hidden,
+                    mcp_servers={config.name: MCPConnection(mcp.transport, mcp.url)},
+                )

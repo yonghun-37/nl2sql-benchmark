@@ -19,6 +19,8 @@ systems:
     mcp:
       url: "${OM_MCP_URL}"
       token: "${OM_TOKEN}"
+      transport: auto  # auto | streamable_http | sse
+      use_env_proxy: true
       tool_allowlist: [search_metadata, get_entity_details, get_entity_lineage]
       # Optional tool_denylist entries further restrict the tool set.
     prompt: prompts/llm_mcp.md

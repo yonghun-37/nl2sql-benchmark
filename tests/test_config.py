@@ -52,6 +52,9 @@ systems:
     config = load_config(path, env_file=None)
 
     require_resolved(config.systems[0].llm)
+    assert config.systems[0].llm.use_env_proxy is True
+    assert config.systems[0].mcp and config.systems[0].mcp.transport == "auto"
+    assert config.systems[0].mcp.use_env_proxy is True
     assert config.masked_dump()["systems"][0]["mcp"]["url"] == "https://${NLB_TEST_MCP_URL}/mcp"
     with pytest.raises(ConfigError, match="Missing environment variable NLB_TEST_MCP_URL"):
         require_resolved(config.systems[0].mcp)
@@ -113,3 +116,21 @@ def test_invalid_yaml_error_excludes_source_values(tmp_path: Path) -> None:
         load_config(path, env_file=None)
 
     assert "fake-private" not in str(error.value)
+
+
+def test_mcp_transport_and_proxy_configuration(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    template = (
+        "dataset: {path: golden.jsonl}\nsystems:\n"
+        "  - name: sample\n    type: llm_mcp\n"
+        "    llm: {provider: openai_compat, model: sample, use_env_proxy: false}\n"
+        "    mcp: {url: 'https://metadata.example.test/mcp', transport: TRANSPORT, use_env_proxy: false}\n"
+    )
+    path.write_text(template.replace("TRANSPORT", "sse"), encoding="utf-8")
+    system = load_config(path).systems[0]
+    assert system.mcp and system.mcp.transport == "sse" and system.mcp.use_env_proxy is False
+    assert system.llm.use_env_proxy is False
+
+    path.write_text(template.replace("TRANSPORT", "synthetic-invalid-transport"), encoding="utf-8")
+    with pytest.raises(ConfigError, match="transport must be auto, streamable_http, or sse"):
+        load_config(path)

@@ -7,7 +7,7 @@ from typing import Any
 
 from nl2sql_bench.config import Config, ConfigError, LLMConfig, SystemConfig, mask_secrets
 from nl2sql_bench.dataset import load_dataset
-from nl2sql_bench.mcp_registry import server_config, verify_servers
+from nl2sql_bench.mcp_registry import MCPConnection, server_config, verify_servers
 from nl2sql_bench.model_registry import resolve_connection
 from nl2sql_bench.questions import QuestionSelection, question_presets, resolve_questions
 from nl2sql_bench.settings import Record, SettingsStore, registry_entry, string_list
@@ -49,13 +49,18 @@ class PreparedRun:
     spec: RunSpec
     system: SystemConfig
     catalog_hashes: dict[str, str]
+    mcp_servers: dict[str, MCPConnection]
 
     def metadata(self, redact: re.Pattern[str] | None, *,
                  catalog_hashes: Mapping[str, str] | None = None) -> Record:
+        metadata: Record = {
+            "spec": self.spec.snapshot(),
+            "mcp_catalog_hashes": self.catalog_hashes if catalog_hashes is None else dict(catalog_hashes),
+        }
+        if self.mcp_servers:
+            metadata["mcp_servers"] = {name: asdict(connection) for name, connection in self.mcp_servers.items()}
         return mask_secrets(
-            {"spec": self.spec.snapshot(),
-             "mcp_catalog_hashes": self.catalog_hashes if catalog_hashes is None else dict(catalog_hashes)},
-            redact=redact, redact_keys=True, label_maps={"mcp_catalog_hashes"},
+            metadata, redact=redact, redact_keys=True, label_maps={"mcp_catalog_hashes", "mcp_servers"},
         )
 
 
@@ -174,8 +179,9 @@ async def prepare_run(
         llm=LLMConfig(
             provider="openai_compat", model=model_id, base_url=connection["base_url"], api_key=connection["api_key"],
             temperature=temperature, extra={key: params[key] for key in ("max_tokens", "seed") if params.get(key) is not None},
-            headers=connection["headers"], api_key_optional=True,
+            headers=connection["headers"], api_key_optional=True, use_env_proxy=connection["use_env_proxy"],
         ),
         mcp_servers=servers,
     )
-    return PreparedRun(spec, system, await verify_servers(servers))
+    hashes, connections = await verify_servers(servers)
+    return PreparedRun(spec, system, hashes, connections)

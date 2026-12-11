@@ -8,7 +8,9 @@ from tempfile import NamedTemporaryFile
 from typing import Any, NoReturn
 from urllib.parse import urlsplit
 
-from nl2sql_bench.config import ConfigError, load_config, mask_secrets, require_resolved, resolve_env
+from nl2sql_bench.config import (
+    ConfigError, load_config, mask_secrets, require_resolved, resolve_env, validate_mcp_transport,
+)
 
 type Record = dict[str, Any]
 
@@ -19,11 +21,11 @@ DEFAULTS = {
 }
 _CONNECTION = {
     "name": "", "base_url": "", "api_key": "", "enabled": True, "model_ids": [],
-    "prefix_id": "", "headers": {},
+    "prefix_id": "", "headers": {}, "use_env_proxy": True,
 }
 _SERVER = {
     "name": "", "url": "", "auth": "none", "token": "", "enabled": True,
-    "default_tools": [], "tool_denylist": [],
+    "default_tools": [], "tool_denylist": [], "transport": "auto", "use_env_proxy": True,
 }
 _REGISTRIES = {"connections": _CONNECTION, "mcp_servers": _SERVER}
 _ENTRY_ID = re.compile(r"[A-Za-z0-9_-]+")
@@ -107,13 +109,16 @@ def _import_settings(config_path: Path) -> Record:
             continue
         llm, mcp = system.llm, system.mcp
         if llm.provider == "openai_compat" and llm.base_url:
-            fields = {"base_url": llm.base_url, "api_key": llm.api_key or "", "headers": llm.headers}
+            fields = {
+                "base_url": llm.base_url, "api_key": llm.api_key or "", "headers": llm.headers,
+                "use_env_proxy": llm.use_env_proxy,
+            }
             if not any(all(entry[key] == value for key, value in fields.items()) for entry in connections):
                 add(connections, "connections", fields, system.name)
         if mcp is not None:
             fields = {
                 "url": mcp.url, "token": mcp.token or "", "auth": mcp.auth if mcp.token else "none",
-                "tool_denylist": mcp.tool_denylist,
+                "tool_denylist": mcp.tool_denylist, "transport": mcp.transport, "use_env_proxy": mcp.use_env_proxy,
             }
             entry = next(
                 (entry for entry in servers if all(entry[key] == value for key, value in fields.items())), None,
@@ -177,8 +182,10 @@ def _validate_entry(entry: Record, registry: str) -> None:
         for name, value in entry["headers"].items():
             if not _HEADER_NAME.fullmatch(name) or not isinstance(value, str) or "\r" in value or "\n" in value:
                 raise ConfigError("headers must map valid HTTP header names to single-line strings")
-    elif entry["auth"] not in {"none", "bearer"}:
-        raise ConfigError("auth must be none or bearer")
+    else:
+        if entry["auth"] not in {"none", "bearer"}:
+            raise ConfigError("auth must be none or bearer")
+        validate_mcp_transport(entry["transport"])
 
 
 def public_entry(entry: Record, registry: str, redact: re.Pattern[str] | None) -> Record:

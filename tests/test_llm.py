@@ -111,6 +111,19 @@ def _mock_transport(
     monkeypatch.setattr("nl2sql_bench.llm.openai_compat.AsyncOpenAI", client)
 
 
+def test_llm_can_disable_environment_proxy() -> None:
+    from nl2sql_bench.llm.openai_compat import OpenAICompatClient
+
+    async def check_client() -> None:
+        config = LLMConfig(
+            "openai_compat", "fixture", "https://models.test/v1", "synthetic-key", use_env_proxy=False,
+        )
+        async with OpenAICompatClient(config) as client:
+            assert client._client._client.trust_env is False
+
+    asyncio.run(check_client())
+
+
 @pytest.mark.parametrize(("text", "fenced_only", "expected"), [
     ("Answer below\n```SQL\nSELECT 1\n```\nEnd", False, "SELECT 1"),
     ("  SELECT 2\n ", False, "SELECT 2"),

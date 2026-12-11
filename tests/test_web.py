@@ -17,6 +17,7 @@ from openpyxl import load_workbook
 
 from nl2sql_bench.config import ClickHouseConfig, ConfigError, SystemConfig
 from nl2sql_bench.llm.base import Message, ToolCall
+from nl2sql_bench.mcp_client import MCPError
 from nl2sql_bench.systems.base import NL2SQLSystem
 from nl2sql_bench.types import ExecResult, GenerationTrace, Prediction, Question
 from tests.fakes import FakeExecutor
@@ -153,6 +154,7 @@ def test_serves_frontend_assets_locally(client: TestClient) -> None:
     for asset in (index, styles, *scripts):
         assert asset.status_code == 200
         source = asset.text.replace("http://www.w3.org/2000/svg", "")
+        source = source.replace('url.placeholder = "http://host:8585/mcp";', "")
         assert not re.search(r"https?://|(?<=['\"])//[\w.-]+", source, re.IGNORECASE)
     fonts = re.findall(r"url\(['\"]?(fonts/[^'\")]+\.woff2)", styles.text)
     assert len(set(fonts)) >= 5
@@ -430,20 +432,26 @@ def test_item_query_supports_question_ids_that_normalize_as_path_segments(
         assert response.json()["question"] == f"question {qid}"
 
 
-def test_failed_job_and_invalid_requests_do_not_expose_secrets(paths: tuple[Path, Path]) -> None:
+@pytest.mark.parametrize(("exception", "reason"), [
+    (ConfigError, "Missing environment variable DEMO_API_KEY"),
+    (MCPError, "서버에 연결할 수 없습니다."),
+])
+def test_failed_job_and_invalid_requests_do_not_expose_secrets(
+    paths: tuple[Path, Path], exception: type[ValueError], reason: str,
+) -> None:
     from nl2sql_bench.web.app import create_app
 
     @asynccontextmanager
     async def broken(config: SystemConfig) -> AsyncIterator[NL2SQLSystem]:
         if config.llm.api_key == _SECRET:
-            raise ConfigError(f"Missing environment variable DEMO_API_KEY (previous key: {_SECRET})")
+            raise exception(f"{reason} (fixture secret: {_SECRET})")
         yield Solver()
 
     with TestClient(create_app(*paths, system_factory=broken), base_url="http://localhost") as client:
         response = client.post("/api/runs", headers=_HEADERS, json={**_DATA, "limit": {"input": _SECRET}})
         assert response.status_code == 422 and _SECRET not in response.text
         post(client, "/api/runs", _DATA)
-        assert "DEMO_API_KEY" in await_state(client, "run+one", "failed")["job"]["error"]
+        assert reason in await_state(client, "run+one", "failed")["job"]["error"]
         for url in ("/api/setup", "/api/runs", "/api/runs/run+one", "/api/runs/run+one/events"):
             assert _SECRET not in client.get(url).text
     assert _SECRET not in (paths[1] / "run+one" / "job.json").read_text()

@@ -97,7 +97,7 @@ class NL2SQLSystem(Protocol):
 ### 5.2 구현체
 - `llm_only`: 질문(+ 선택적으로 정적 스키마 텍스트)만으로 SQL 생성. 베이스라인.
 - `llm_mcp`: LLM + MCP 툴 루프.
-  - MCP 클라이언트: 공식 `mcp` Python SDK, OpenMetadata MCP 서버(streamable HTTP, Bearer JWT)에 연결. `list_tools()` 결과를 LLM tool 스키마로 변환.
+  - MCP 클라이언트: 공식 `mcp` Python SDK로 OpenMetadata MCP 서버에 연결한다. Streamable HTTP와 SSE를 지원하고 Bearer JWT를 사용한다 (§13.3). `list_tools()` 결과를 LLM tool 스키마로 변환한다.
   - 루프: LLM → tool_call → MCP 실행 → 결과 반환, 최대 `max_steps`(기본 15)회. 종료는 LLM이 내장 툴 `submit_sql(sql)`을 호출할 때. 마지막 응답에 ```sql 블록만 있으면 그것도 추출.
   - **풀이 시스템에는 DB 실행 권한을 주지 않는다.** `run_sql` 같은 실행 툴은 만들지 않으며, ClickHouse 접속정보는 generate 단계 코드에 전달하지 않는다 (executor는 evaluate 단계 전용). MCP 툴 중 쿼리 실행 계열이 있으면 `mcp.tool_denylist`로 차단하고, 허용 툴은 `mcp.tool_allowlist`로 지정 가능.
 - LLM 어댑터: 사내 **LiteLLM 프록시**(OpenAI 호환 API) 경유. `openai_compat` 어댑터 하나로 모든 모델을 호출하고, 모델 구분은 LiteLLM의 model alias로 한다. 응답의 `usage`로 토큰 집계.
@@ -159,7 +159,7 @@ systems:
   - name: gpt-x+om
     type: llm_mcp
     llm: {provider: openai_compat, base_url: ${LITELLM_BASE_URL}, api_key: ${LITELLM_API_KEY}, model: gpt-x, temperature: 0}
-    mcp: {url: ${OM_MCP_URL}, token: ${OM_TOKEN}}
+    mcp: {url: ${OM_MCP_URL}, token: ${OM_TOKEN}, transport: auto, use_env_proxy: true}
     prompt: prompts/llm_mcp.md
     max_steps: 15
     # mcp.tool_allowlist / mcp.tool_denylist 로 노출 툴 제한
@@ -245,6 +245,8 @@ API (모두 JSON, POST는 `X-NLB: 1` 헤더 필수 + Host 헤더가 localhost인
 | `--muted` | `#6B7080` | 보조 텍스트 |
 (성공에 초록을 쓰지 않는다. 정답·오답 모두 빨간 펜으로, 모양(○ vs ╱)으로 구분 + 텍스트 대체 제공. 회색 점선 버블에는 오류를 ×, 미제출을 짧은 가로선으로 표시한다.)
 
+상단 테마 버튼으로 **시스템 → 라이트 → 다크**를 순환한다. 선택은 `localStorage`의 `nlb-theme`에 저장하고, 기본값인 시스템은 `prefers-color-scheme`을 따른다. 페이지는 CSS를 불러오기 전에 저장된 선택을 적용한다. 다크 테마는 `--paper: #15171E`, `--ink: #E7E8EE`, `--muted: #9BA1B0`, `--rule: #7A3F3A`, `--rule-soft: #2A1E21`, `--grader: #FF5B6B`를 사용한다. 주요 버튼의 글자는 두 테마 모두 `--paper`를 사용한다. 오프라인 대시보드는 운영체제 테마를 따른다.
+
 실행 답안지와 비교 매트릭스의 행은 `--rule`을 배경색과 반씩 섞은 1px 선으로 구분한다. 선택한 행의 왼쪽에는 2px `--grader` 선을 표시한다.
 
 글꼴: IBM Plex Sans KR (UI 전체, 400/500/600) + IBM Plex Mono (SQL과 숫자 지표만). woff2를 `web/static/fonts/`에 번들 (OFL, 라이선스 파일 포함). 크기 단계: 13 / 15(본문) / 18 / 24 / 36. 지표 숫자는 `font-variant-numeric: tabular-nums`.
@@ -289,9 +291,10 @@ API (모두 JSON, POST는 `X-NLB: 1` 헤더 필수 + Host 헤더가 localhost인
 {"version": 1,
  "connections": [{"id": "litellm", "name": "사내 LiteLLM", "base_url": "http://...:4000/v1",
                   "api_key": "sk-... 또는 ${LITELLM_API_KEY}", "enabled": true,
-                  "model_ids": [], "prefix_id": "", "headers": {}}],
+                  "model_ids": [], "prefix_id": "", "headers": {}, "use_env_proxy": true}],
  "mcp_servers": [{"id": "openmetadata", "name": "OpenMetadata", "url": "http://.../mcp",
                   "auth": "bearer", "token": "... 또는 ${OM_TOKEN}", "enabled": true,
+                  "transport": "auto", "use_env_proxy": true,
                   "default_tools": ["search_metadata", "get_entity_details"]}],
  "defaults": {"temperature": 0, "max_tokens": null, "prompt_llm_only": "prompts/llm_only.md",
               "prompt_llm_mcp": "prompts/llm_mcp.md", "max_steps": 15, "item_timeout_s": 300}}
@@ -301,13 +304,16 @@ API (모두 JSON, POST는 `X-NLB: 1` 헤더 필수 + Host 헤더가 localhost인
 
 ### 13.3 연결 관리 (설정 화면)
 OpenAI 호환 연결:
-- 목록 + 추가/수정/삭제/켜기·끄기. 필드: 이름, Base URL, API Key, 모델 ID 필터(비우면 전체), Prefix ID(선택), 추가 헤더(선택).
+- 목록 + 추가/수정/삭제/켜기·끄기. 필드: 이름, Base URL, API Key, 모델 ID 필터(비우면 전체), Prefix ID(선택), 추가 헤더(선택), 시스템 프록시 사용.
 - **연결 확인**: `GET {base_url}/models` (timeout 10s) → 성공 시 모델 수와 목록, 실패 시 원인(HTTP 401 → "API Key를 확인하세요", 연결 거부/timeout → "URL에 접근할 수 없습니다") 표시. 결과는 메모리 캐시(5분) + "새로고침".
 - 모델 표시 이름: `prefix_id`가 있으면 `prefix/model`.
 
-MCP 서버 (Streamable HTTP):
-- 필드: 이름, URL, 인증(없음 / Bearer), 토큰, 켜기·끄기.
+MCP 서버:
+- 필드: 이름, URL, 인증(없음 / Bearer), 토큰, 전송 방식(`auto` / `streamable_http` / `sse`), 시스템 프록시 사용, 켜기·끄기. OpenMetadata 주소의 기본 포트는 `8585`이고, 배포 경로 뒤에 `/mcp`를 붙인다. Bearer 인증에는 개인 액세스 토큰 또는 봇 JWT를 사용한다.
+- `auto`는 Streamable HTTP를 먼저 시도한다. HTTP 400·404·405·406이나 응답 형식 불일치가 발생하면 같은 주소에서 SSE를 시도한 뒤 필요하면 경로에 `/sse`를 붙인다. 인증, 연결, 시간 초과, TLS 오류가 발생하면 즉시 중단한다. 명시한 전송 방식은 입력한 주소에서 한 번 시도한다.
+- 시스템 프록시는 기본적으로 사용한다. OpenAI 호환 연결(`llm`)과 MCP(`mcp`)의 YAML 설정, 웹 설정에서 `use_env_proxy: false`로 끌 수 있다. 모델 목록 확인과 생성, 두 MCP 전송 방식에 각 연결의 설정을 적용한다.
 - **연결 확인**: 세션 열고 `list_tools` → 도구 목록 표시. 각 도구: 이름, 설명, 상태(허가 가능 / **차단됨**: 기본 차단 규칙(§5.2) 또는 실행·변경 계열). 체크박스로 `default_tools` 지정. 차단된 도구는 체크 불가 + 사유 표시. 하드 차단은 설정으로 해제할 수 없다.
+- 연결에 성공하면 사용한 전송 방식과 최종 URL을 반환하고, 실행의 `run_meta.json`에는 서버별로 두 값을 기록한다. 실패 시 한국어 진단과 자동 모드에서 시도한 전송 방식을 표시한다. CLI에서 `nlb mcp-tools --url URL --token-env VAR`로 독립 점검할 수 있다.
 
 ### 13.4 새 평가 흐름
 한 화면, 위에서 아래로 4단계(순서가 있는 과정이므로 번호 사용):
