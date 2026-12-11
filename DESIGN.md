@@ -23,7 +23,7 @@ ClickHouse (readonly) ◄── [evaluate] ┘──► runs/<run_id>/results.js
 ## 3. 데이터 스키마
 
 ### 3.1 골든셋 입력
-필드명은 회사 파일에 맞춰 config로 매핑한다 (`dataset.field_map`).
+파일 경로와 필드명은 웹 설정 또는 YAML의 `dataset`에서 지정한다 (§13.2).
 
 | 내부 필드 | 의미 | 필수 |
 |---|---|---|
@@ -163,6 +163,8 @@ nlb generate   --config cfg.yaml --system NAME [--run-id ID] [--resume] [--limit
 nlb evaluate   --config cfg.yaml --run runs/<id>
 nlb run        --config cfg.yaml --system NAME      # generate + evaluate
 nlb ch-check   --config cfg.yaml [--host HOST] [--sample N]
+nlb dataset show [--config cfg.yaml] [--settings PATH]
+nlb serve      [--config cfg.yaml] [--settings PATH]
 nlb report     --runs runs/* --out reports/dashboard.html
 nlb report-run runs/<id>
 nlb ledger     [--runs-dir runs] [--csv reports/ledger.csv]
@@ -274,6 +276,8 @@ API (쓰기 요청은 `X-NLB: 1`과 localhost Host 헤더를 확인):
 | PUT, DELETE | `/api/prompts/{id}` | 새 버전 저장 또는 보관. `DELETE /api/prompts/{id}/purge?confirm=true`는 참조가 없는 보관 항목 영구 삭제 |
 | POST | `/api/prompts/lint` | 입력 템플릿 검사 결과와 표본 호스트·기준일 미리보기 |
 | GET, PUT | `/api/settings/defaults` | 실행 기본값 조회, 프롬프트 참조와 데이터 기준일 변경 |
+| GET, PUT | `/api/settings/dataset` | 골든셋 경로와 필드 매핑의 유효값 및 출처 조회, 덮어쓰기 저장 |
+| POST | `/api/settings/dataset/check` | 입력한 경로와 매핑으로 JSONL을 확인하고 파일 통계와 오류 반환 |
 | GET | `/api/export?runs=...&format=xlsx\|csv` | 파일 다운로드 (report/export.py 재사용) |
 
 ### 12.3 디자인 방향: "채점 답안지"
@@ -365,6 +369,7 @@ API (쓰기 요청은 `X-NLB: 1`과 localhost Host 헤더를 확인):
 - 설정 저장, YAML 로드와 인증 헤더 생성 시 API 키와 MCP 토큰의 앞뒤 공백 및 짝이 맞는 바깥 따옴표 한 쌍을 제거한다. MCP 토큰은 대소문자와 관계없이 앞의 `Bearer `도 제거한다. 내부 스페이스와 줄바꿈은 제거 후 토큰 문자 집합(`[A-Za-z0-9._~+/=-]`)에 맞을 때만 정리한다. 환경변수 참조는 값을 해석한 뒤 적용한다.
 - 첫 실행 시 settings.json이 없으면 YAML config의 기존 `systems`에서 연결·MCP를 가져와 초기화(가져오기 1회).
 - `clickhouse.default`와 `clickhouse.hosts`에는 웹에서 저장한 접속 프로필 필드만 기록한다. 설정 화면은 골든셋의 호스트와 문항 수, 필드별 유효값의 출처를 표시한다. 비밀번호는 쓰기 전용이며 `${VAR}`를 지원한다. 기본 계정으로 접속하는 경우 설정, 새 평가 확인 단계, `nlb run`, `nlb ch-check`에 안내를 표시한다.
+- `dataset`은 `path`와 `field_map`을 저장한다. 웹과 CLI는 경로와 매핑을 필드별로 설정 → YAML 순으로 찾는다. 매핑이 양쪽에서 비어 있으면 내부 필드명을 사용한다. 각 작업은 경로의 `~`와 `${VAR}`를 해석하고 JSONL을 다시 읽는다. 설정의 **골든셋** 섹션은 값과 출처를 표시한다. **확인**은 저장 없이 문항 수, 난이도 분포, 호스트 수, 해시, 수정 시각과 처음 세 개의 파싱 오류를 반환한다. 파일을 열 수 없으면 새 평가를 차단하고 설정 링크를 표시한다. `nlb serve`는 설정에 골든셋 경로와 ClickHouse 프로필이 있으면 YAML 없이 시작할 수 있다.
 
 - `defaults.prompt_llm_only`와 `defaults.prompt_llm_mcp`는 §5.3의 프롬프트 참조를 받는다. `defaults.reference_date`는 ISO 날짜(`YYYY-MM-DD`) 또는 빈 문자열이다. 설정의 **데이터 기준일**에서 변경한다.
 - 사용자 프롬프트는 설정 파일과 같은 디렉터리의 `prompts/<id>.json`에 저장한다. 기본 위치는 `.nlb/prompts/`다. 디렉터리는 700, 파일은 600으로 생성하며 잠금과 원자적 교체를 적용한다. 저장은 버전 목록에 원문, 해시, 생성 시각, 메모를 추가한다. 보관하면 새 평가 선택 목록에서 숨겨지며, 영구 삭제는 보관했고 알려진 실행 디렉터리에 참조가 없을 때 다시 확인한 뒤 수행한다.
@@ -412,7 +417,7 @@ MCP 서버:
 
 ### 13.7 골든셋 파일 편집과 감사 기록
 
-- 웹 편집기는 YAML의 `dataset.path`와 `dataset.field_map`을 사용한다. 매핑이나 JSONL 검증 오류가 있으면 줄과 필드를 표시하고 파일을 읽기 전용으로 연다. 난이도 선택은 `scoring.difficulty_weights`를 따른다.
+- 웹 편집기는 현재 유효한 골든셋 경로와 필드 매핑을 사용한다. 매핑이나 JSONL 검증 오류가 있으면 줄과 필드를 표시하고 파일을 읽기 전용으로 연다. 난이도 선택은 `scoring.difficulty_weights`를 따른다.
 - 저장 전 단일 읽기 전용 SELECT/WITH 가드와 ClickHouse 문법을 검사한다. 수정된 줄에는 기존 JSON 키와 순서 및 추가 필드를 유지한다. 나머지 줄의 원본 바이트, UTF-8 BOM과 줄바꿈을 보존한다. 문항 삭제로 줄 번호 기반 자동 ID가 바뀔 경우에는 영향받는 ID를 원래 값으로 명시한다.
 - 파일 옆의 잠금 파일을 잡고 읽을 때의 mtime과 SHA-256을 확인한 뒤 임시 파일을 원자적으로 교체한다. 브라우저 탭 세션의 첫 수정에 원본을 `<file>.bak-<YYYYmmdd-HHMMSS>`로 백업하며 최신 10개를 유지한다. 파일을 다른 곳에서 수정했다면 다시 불러와야 한다.
 - 설정 파일 옆 `golden-edits.jsonl`에 시각, 경로, 작업, 문항 ID, 변경된 원본 키, 전후 해시와 SQL 변경을 기록한다. 설정에서 읽은 비밀값은 마스킹한다. 기본 경로는 Git이 무시하는 `.nlb/golden-edits.jsonl`이다.
@@ -449,4 +454,5 @@ MCP 서버:
 
 ### 14.5 웹
 - 설정 탭에 "정답 스냅샷" 섹션: 활성 스냅샷(생성 시각, 문항 수, 실패·경고 수), **스냅샷 만들기**(작업 대기열로 실행, 진행률 표시), **데이터 고정 여부 확인**(verify), 경고 문항 목록(사유별).
+- 현재 골든셋과 활성 스냅샷의 파일 경로나 해시가 다르면 설정에 **골든셋 다름**을 표시한다.
 - 새 평가 확인 단계에 "정답 기준: 스냅샷 2026-12-11 09:03 (118/120문항)" 표시. 스냅샷이 없으면 "정답 쿼리를 매번 실행합니다. 설정에서 스냅샷을 만들면 채점이 빨라집니다."

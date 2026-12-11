@@ -121,6 +121,26 @@
 
   <template id="settings-view">
     <header class="page-heading"><h1>설정</h1></header>
+    <section class="section" aria-labelledby="dataset-heading">
+      <h2 id="dataset-heading">골든셋</h2>
+      <form class="form-stack" id="dataset-form">
+        <fieldset class="form-stack" id="dataset-inputs" aria-label="골든셋 경로와 필드 매핑" disabled>
+          <label class="field" for="dataset-path">
+            <span>JSONL 경로 <span id="dataset-path-source" class="hint"></span></span>
+            <input id="dataset-path" type="text" spellcheck="false" autocomplete="off" aria-describedby="dataset-path-hint">
+            <span id="dataset-path-hint" class="hint">이 경로의 JSONL을 항상 사용합니다</span>
+          </label>
+          <div id="dataset-field-map" class="dataset-field-map"></div>
+          <p class="hint">비워 둔 값은 YAML에서 가져옵니다.</p>
+        </fieldset>
+        <div class="actions">
+          <button id="check-dataset" class="button" type="button" disabled>확인</button>
+          <button id="save-dataset" class="button primary" type="submit" disabled>저장</button>
+        </div>
+        <p id="dataset-status" class="inline-result" role="status" hidden></p>
+        <div id="dataset-preview" class="form-stack" aria-live="polite" hidden></div>
+      </form>
+    </section>
     <section class="section" aria-labelledby="connections-heading">
       <div class="section-heading">
         <h2 id="connections-heading">OpenAI 호환 연결</h2>
@@ -178,6 +198,10 @@
       <p id="setup-summary" class="muted" role="status">평가 설정을 불러오는 중입니다.</p>
     </header>
     <p id="rerun-context" class="notice" hidden></p>
+    <div id="dataset-run-error" class="notice" hidden>
+      <p id="dataset-run-message" class="error" role="alert"></p>
+      <a id="dataset-run-settings" class="button" href="#/settings">설정 열기</a>
+    </div>
     <form id="run-form">
       <fieldset id="run-fields" disabled aria-label="새 평가 설정">
         <section class="step" aria-labelledby="model-heading">

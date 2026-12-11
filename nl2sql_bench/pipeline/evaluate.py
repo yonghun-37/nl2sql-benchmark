@@ -17,7 +17,7 @@ from threading import Lock
 from typing import Any, BinaryIO, NoReturn
 
 from nl2sql_bench.config import Config, ScoringConfig, mask_secrets, require_resolved, secret_pattern
-from nl2sql_bench.dataset import dataset_hash, filter_items, load_dataset
+from nl2sql_bench.dataset import dataset_hash, filter_items, read_dataset, same_dataset_fields
 from nl2sql_bench.executor.clickhouse import Executor
 from nl2sql_bench.gold.snapshot import DEFAULT_SNAPSHOTS_DIR, load_current
 from nl2sql_bench.pipeline.locking import acquire_prediction_lock
@@ -365,15 +365,16 @@ def _evaluate(
     if system_type is None and configured_system is not None:
         system_type = configured_system.type
     prompt_hash = _prompt_hash(run_dir, metadata, in_run_only=prompt_in_run_only)
-    items, errors = load_dataset(config.dataset.path, config.dataset.field_map)
-    if errors:
-        raise EvaluationError(f"Golden dataset has {len(errors)} error(s). {errors[0]}")
-    golden_hash = dataset_hash(config.dataset.path)
+    dataset = read_dataset(config.dataset.path, config.dataset.field_map)
+    if dataset.errors:
+        raise EvaluationError(f"Golden dataset has {len(dataset.errors)} error(s). {dataset.errors[0]}")
+    golden_hash = dataset.digest
     if run_meta.get("dataset_hash") not in (None, golden_hash):
         raise EvaluationError("Golden dataset differs from the dataset recorded at generation")
-    if run_meta.get("dataset_field_map") not in (None, config.dataset.field_map):
+    recorded_map = run_meta.get("dataset_field_map")
+    if recorded_map is not None and not same_dataset_fields(recorded_map, config.dataset.field_map):
         raise EvaluationError("Dataset field mapping differs from the mapping recorded at generation")
-    items = evaluation_items(items, run_meta)
+    items = evaluation_items(dataset.items, run_meta)
 
     snapshot = load_current(snapshots_dir) if gold_source != "live" else None
     matches = snapshot.matching_ids(items) if snapshot is not None else set()

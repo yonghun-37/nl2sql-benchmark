@@ -4,7 +4,7 @@ import re
 from codecs import BOM_UTF8
 from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from io import BytesIO
@@ -16,8 +16,8 @@ from typing import Any, BinaryIO, Literal
 from sqlglot import exp, parse
 from sqlglot.errors import SqlglotError
 
-from nl2sql_bench.config import ConfigError, DatasetConfig, mask_secrets, require_resolved
-from nl2sql_bench.dataset import DatasetRecord, ITEM_FIELDS, dataset_fields, parse_dataset_lines
+from nl2sql_bench.config import ConfigError, DatasetConfig, mask_secrets
+from nl2sql_bench.dataset import DatasetRecord, ITEM_FIELDS, dataset_fields, open_dataset, parse_dataset_lines
 from nl2sql_bench.executor.guard import SQLGuardError, guard_sql
 from nl2sql_bench.pipeline.locking import acquire_file_lock, repair_jsonl_tail
 from nl2sql_bench.types import GoldenItem
@@ -123,6 +123,8 @@ def _locked_file(path: Path) -> Iterator[BinaryIO]:
 
 @dataclass(frozen=True)
 class DatasetFile:
+    path: Path
+    fields: dict[str, str]
     data: bytes
     mtime_ns: int
     mode: int
@@ -130,7 +132,8 @@ class DatasetFile:
 
     @property
     def revision(self) -> str:
-        return f"{self.mtime_ns}:{self.digest}"
+        scope = _audit_key(json.dumps([str(self.path), self.fields], sort_keys=True))
+        return f"{scope}:{self.mtime_ns}:{self.digest}"
 
 
 @dataclass
@@ -151,45 +154,42 @@ class EditorDataset:
 
 
 class GoldenEditor:
-    def __init__(self, config: DatasetConfig, audit: Path, difficulties: list[str]) -> None:
+    def __init__(self, config: Callable[[], DatasetConfig], audit: Path, difficulties: list[str]) -> None:
         self.config = config
         self.audit = audit
         self.difficulties = difficulties
         self.backed_up_sessions: set[tuple[Path, str]] = set()
 
-    def path(self) -> Path:
-        require_resolved(self.config.path)
-        return Path(self.config.path).resolve()
+    def selection(self) -> tuple[Path, dict[str, str]]:
+        config = self.config()
+        return Path(config.path), dataset_fields(config.field_map)
 
-    def _file(self, path: Path) -> DatasetFile:
-        with path.open("rb") as file:
+    def _file(self, path: Path, fields: dict[str, str]) -> DatasetFile:
+        with open_dataset(path) as file:
             before = os.fstat(file.fileno())
             data = file.read()
             after = os.fstat(file.fileno())
         if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
             raise DatasetConflict(_CONFLICT)
-        return DatasetFile(data, after.st_mtime_ns, S_IMODE(after.st_mode), sha256(data).hexdigest())
+        return DatasetFile(path, fields, data, after.st_mtime_ns, S_IMODE(after.st_mode), sha256(data).hexdigest())
 
-    def _read(self, path: Path) -> EditorDataset:
-        original = self._file(path)
+    def _read(self, path: Path, fields: dict[str, str]) -> EditorDataset:
+        original = self._file(path, fields)
         lines = list(BytesIO(original.data.removeprefix(BOM_UTF8)))
-        fields = dataset_fields(self.config.field_map)
         records, errors = parse_dataset_lines(lines, fields)
-        if len(set(fields.values())) != len(fields):
-            errors.append("field_map: 여러 필드가 같은 JSON 키를 가리킵니다.")
         return EditorDataset(original, lines, {record[1].id: record for record in records}, errors)
 
     def read(self, revision: str | None = None) -> EditorDataset:
-        dataset = self._read(self.path())
+        dataset = self._read(*self.selection())
         if revision is not None and revision != dataset.file.revision:
             raise DatasetConflict(_CONFLICT)
         return dataset
 
-    def recent_edits(self, candidates: Collection[str], after: str = "") -> set[str]:
+    def recent_edits(self, dataset_path: Path, candidates: Collection[str], after: str = "") -> set[str]:
         try:
             with self.audit.open("rb") as source:
                 acquire_file_lock(source)
-                path = str(self.path())
+                path = str(dataset_path)
                 path_key = _audit_key(path)
                 ids_by_key = {_audit_key(qid): qid for qid in candidates}
                 ids = set()
@@ -230,9 +230,11 @@ class GoldenEditor:
     ) -> Record:
         revision = required_text(body.get("revision"), "revision")
         session = required_text(body.get("session", "server"), "session")
-        path = self.path()
+        path, fields = self.selection()
+        if not path.is_file():
+            self._file(path, fields)
         with _locked_file(path.with_name(path.name + ".lock")):
-            dataset = self._read(path)
+            dataset = self._read(path, fields)
             if revision != dataset.file.revision:
                 raise DatasetConflict(_CONFLICT)
             dataset.require_writable()
@@ -270,7 +272,7 @@ class GoldenEditor:
                         if audit.write(line) != len(line):
                             raise OSError("Incomplete golden edit audit write")
                         os.fsync(audit.fileno())
-                        if self.path() != path or self._file(path).revision != revision:
+                        if self.selection() != (path, fields) or self._file(path, fields).revision != revision:
                             raise DatasetConflict(_CONFLICT)
                         mtime = temporary.stat().st_mtime_ns
                         temporary.replace(path)
@@ -279,12 +281,13 @@ class GoldenEditor:
                         os.fsync(audit.fileno())
                         raise
             self.backed_up_sessions.add((path, session))
-            return {"id": qid, "revision": f"{mtime}:{digest}", "dataset_hash": digest}
+            updated = replace(dataset.file, mtime_ns=mtime, digest=digest)
+            return {"id": qid, "revision": updated.revision, "dataset_hash": digest}
 
     def _change(
         self, dataset: EditorDataset, operation: Operation, qid: str, old: GoldenItem | None, body: Record,
     ) -> tuple[bytes, Record]:
-        fields = dataset_fields(self.config.field_map)
+        fields = dataset.file.fields
         id_key = fields["id"]
         lines = dataset.lines
         bom = BOM_UTF8 if dataset.file.data.startswith(BOM_UTF8) else b""

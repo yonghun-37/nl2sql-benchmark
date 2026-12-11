@@ -58,6 +58,7 @@ export async function goldSettings(signal) {
       time.dateTime = snapshot.created_at;
       summary.replaceChildren("활성 스냅샷 ", time,
         ` · ${count(snapshot.item_count)}문항 · 실패 ${count(snapshot.failure_count)} · 경고 ${count(snapshot.warning_count)}`);
+      if (state.different_gold) summary.append(" · ", element("span", "ledger-difference", "골든셋 다름"));
     } else {
       summary.textContent = "활성 스냅샷이 없습니다. 스냅샷을 만들면 정답 결과를 재사용할 수 있습니다.";
     }
@@ -84,6 +85,7 @@ export async function goldSettings(signal) {
 
     async function finish(record) {
       events.close();
+      source = undefined;
       progress.hidden = true;
       try {
         await refresh();
@@ -159,15 +161,19 @@ export async function goldSettings(signal) {
     }
   });
 
-  try {
-    await refresh();
-    if (!signal.aborted && active(state?.job?.job_status)) watch(state.job);
-  } catch (error) {
-    if (!signal.aborted) {
-      summary.textContent = "활성 스냅샷을 읽을 수 없습니다.";
-      showMessage(failure, errorText(error, "스냅샷 경로를 확인하세요."));
+  async function loadStatus() {
+    try {
+      await refresh();
+      if (!signal.aborted && !busy && active(state?.job?.job_status)) watch(state.job);
+    } catch (error) {
+      if (!signal.aborted) {
+        summary.textContent = "활성 스냅샷을 읽을 수 없습니다.";
+        showMessage(failure, errorText(error, "스냅샷 경로를 확인하세요."));
+      }
+    } finally {
+      updateButtons();
     }
-  } finally {
-    updateButtons();
   }
+  await loadStatus();
+  return loadStatus;
 }

@@ -1,5 +1,5 @@
 import {
-  $, button, checkLabel, count, element, errorText, field, get, option, request,
+  $, button, checkLabel, count, element, errorText, field, get, option, post, request,
   settingsURL, showMessage, toolChoices, verify, verifyError,
 } from "./ui.js";
 
@@ -440,6 +440,112 @@ function referenceDateSettings(defaults, signal) {
   });
 }
 
+async function datasetSettings(signal, afterSave) {
+  const url = "/api/settings/dataset";
+  const form = $("dataset-form");
+  const inputs = $("dataset-inputs");
+  const path = $("dataset-path");
+  const check = $("check-dataset");
+  const save = $("save-dataset");
+  const status = $("dataset-status");
+  const preview = $("dataset-preview");
+  const labels = {
+    question: "질문", gold_sql: "정답 SQL", db_host: "DB 호스트", difficulty: "난이도", id: "문항 ID",
+  };
+  const fields = Object.entries(labels).map(([key, label]) => {
+    const input = textInput();
+    const source = element("span", "hint");
+    const wrapper = field(label, input);
+    wrapper.append(source);
+    $("dataset-field-map").append(wrapper);
+    return {key, input, source};
+  });
+  let state;
+  let checked;
+
+  function render(latest) {
+    state = latest;
+    path.value = state.values.path;
+    $("dataset-path-source").textContent = state.sources.path ?? "미설정";
+    for (const {key, input, source} of fields) {
+      input.value = state.values.field_map[key];
+      source.textContent = state.sources.field_map[key] ?? "기본값";
+    }
+  }
+
+  function showPreview(result) {
+    const difficulties = Object.entries(result.by_difficulty).map(([name, total]) => `${name} ${count(total)}`);
+    const modified = new Date(result.mtime).toLocaleString("ko-KR");
+    const errors = element("ul", "error");
+    for (const message of result.errors) errors.append(element("li", "", message.replace(/^line (\d+): /, "$1줄 · ")));
+    preview.replaceChildren(
+      element("p", "muted", `${count(result.item_count)}문항 · DB 호스트 ${count(result.db_host_count)}개`),
+      ...(difficulties.length ? [element("p", "muted", difficulties.join(" · "))] : []),
+      element("p", "hint", `SHA-256 ${result.hash.slice(0, 12)} · 수정 시각 ${modified}`),
+      ...(result.error_count ? [element("p", "error", `파싱 오류 ${count(result.error_count)}개`), errors] : []),
+    );
+    preview.hidden = false;
+  }
+
+  async function run(action) {
+    inputs.disabled = check.disabled = save.disabled = true;
+    status.classList.remove("error");
+    try {
+      await action();
+    } catch (error) {
+      if (!signal.aborted) {
+        status.classList.add("error");
+        showMessage(status, error.settingsUrl ? error.message : errorText(error, "골든셋 설정을 확인하세요."));
+      }
+    } finally {
+      if (!signal.aborted) {
+        inputs.disabled = check.disabled = !state;
+        save.disabled = !checked;
+      }
+    }
+  }
+
+  async function inspect() {
+    checked = null;
+    preview.hidden = true;
+    showMessage(status, "골든셋 파일을 확인하는 중입니다.");
+    const draft = {path: path.value, field_map: Object.fromEntries(fields.map(({key, input}) => [key, input.value]))};
+    const result = await post(`${url}/check`, signal, draft);
+    if (signal.aborted) return;
+    showPreview(result);
+    showMessage(status);
+    if (!result.error_count) checked = draft;
+  }
+
+  inputs.addEventListener("input", () => {
+    checked = null;
+    save.disabled = preview.hidden = true;
+    showMessage(status);
+  });
+  check.addEventListener("click", () => void run(inspect));
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (save.disabled) return;
+    void run(async () => {
+      const response = await request(url, {method: "PUT", signal, json: checked});
+      const saved = await response.json();
+      if (signal.aborted) return;
+      render(saved);
+      checked = null;
+      showMessage(status, "골든셋 설정을 저장했습니다.");
+      afterSave();
+    });
+  });
+  await run(async () => {
+    const latest = await get(url, signal);
+    if (!signal.aborted) {
+      render(latest);
+      await inspect();
+      checked = null;
+    }
+  });
+}
+
 export async function settingsView(signal, query) {
   const kinds = ["connections", "mcp"];
   const [connections, mcp, defaults] = await Promise.all([
@@ -450,6 +556,10 @@ export async function settingsView(signal, query) {
   $("main").replaceChildren($("settings-view").content.cloneNode(true));
   kinds.forEach((kind, index) => registry(kind, lists[index], signal, query.get("add") === kind));
   referenceDateSettings(defaults, signal);
-  void goldSettings(signal);
-  void clickhouseSettings(signal, query.get("check") === "clickhouse");
+  const gold = goldSettings(signal);
+  const clickhouse = clickhouseSettings(signal, query.get("check") === "clickhouse");
+  void datasetSettings(signal, () => {
+    void gold.then((refresh) => refresh());
+    void clickhouse.then((refresh) => refresh());
+  });
 }

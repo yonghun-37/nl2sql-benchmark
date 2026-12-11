@@ -9,7 +9,7 @@ const quickChoices = [
 ];
 const presetsURL = "/api/questions/presets";
 
-export function questionPicker({dataset, presets, saved, matrixIDs, getRuns, signal, onChange}) {
+export function questionPicker({dataset, presets, saved, matrixIDs, getRuns, signal, onChange, onDatasetError}) {
   const presetOptions = $("preset-options");
   const quick = $("quick-fields");
   const editor = $("preset-editor");
@@ -226,7 +226,9 @@ export function questionPicker({dataset, presets, saved, matrixIDs, getRuns, sig
           `골든셋에서 찾을 수 없는 문항 ID가 있습니다. ${unknown.join(", ")}. 문항 ID를 확인하세요.` :
           result.ids.length ? "" : "조건에 맞는 문항이 없습니다. 문항 선택이나 필터를 바꿔 보세요.");
       } catch (error) {
-        if (!resolveSignal.aborted) render(null, errorText(error, "문항 선택을 확인하세요."));
+        if (!resolveSignal.aborted && !onDatasetError(error)) {
+          render(null, errorText(error, "문항 선택을 확인하세요."));
+        }
       }
     }, delay);
   }

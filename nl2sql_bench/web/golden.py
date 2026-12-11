@@ -73,17 +73,19 @@ def golden_routes(
 ) -> APIRouter:
     router = APIRouter(prefix="/api/golden")
 
-    def active_snapshot() -> Snapshot | None:
+    def active_snapshot(dataset_path: Path) -> Snapshot | None:
         snapshot = load_current(snapshots)
-        if snapshot is not None and Path(snapshot.manifest["dataset_path"]).resolve() == editor.path():
+        if snapshot is not None and Path(snapshot.manifest["dataset_path"]).resolve() == dataset_path:
             return snapshot
         return None
 
     def snapshot_state(dataset: EditorDataset, snapshot: Snapshot | None) -> tuple[dict[str, Record], set[str]]:
         if snapshot is None:
-            return {}, editor.recent_edits(dataset.records.keys()) & dataset.records.keys()
+            return {}, editor.recent_edits(dataset.file.path, dataset.records.keys()) & dataset.records.keys()
         entries = {row["id"]: row for row in snapshot.manifest["items"]}
-        edited = editor.recent_edits(entries.keys() | dataset.records.keys(), snapshot.manifest["created_at"])
+        edited = editor.recent_edits(
+            dataset.file.path, entries.keys() | dataset.records.keys(), snapshot.manifest["created_at"],
+        )
         matching = snapshot.matching_ids([item for _, item, _ in dataset.records.values()])
         clickhouse = scoring_config().clickhouse
         matching = {
@@ -104,7 +106,7 @@ def golden_routes(
     def detail(qid: str) -> JSONResponse:
         dataset = editor.read()
         item = dataset.item(qid)
-        snapshot = active_snapshot()
+        snapshot = active_snapshot(dataset.file.path)
         entries, changed = snapshot_state(dataset, snapshot)
         result = _snapshot_result(snapshot, qid, redaction()) if snapshot is not None and qid in entries else None
         return JSONResponse({
@@ -142,7 +144,7 @@ def golden_routes(
         if qid is not None:
             return history(qid) if include_history else detail(qid)
         dataset = editor.read()
-        entries, changed = snapshot_state(dataset, active_snapshot())
+        entries, changed = snapshot_state(dataset, active_snapshot(dataset.file.path))
         wrong = _always_wrong(root)
         items = []
         for qid, (_, item, _) in dataset.records.items():
@@ -200,18 +202,24 @@ def golden_routes(
 
     @router.post("/refresh", status_code=202)
     async def refresh(body: Record) -> JSONResponse:
-        def selection() -> tuple[list[str], str]:
+        def selection() -> tuple[list[str], str, tuple[Path, dict[str, str]]]:
             dataset = editor.read(required_text(body.get("revision"), "revision"))
             dataset.require_writable()
-            _, changed = snapshot_state(dataset, active_snapshot())
+            _, changed = snapshot_state(dataset, active_snapshot(dataset.file.path))
             if not changed:
                 raise HTTPException(409, "스냅샷을 갱신할 변경사항이 없습니다.")
-            return [qid for qid in dataset.records if qid in changed], dataset.file.digest
+            return (
+                [qid for qid in dataset.records if qid in changed], dataset.file.digest,
+                (dataset.file.path, dataset.file.fields),
+            )
 
-        ids, digest = await asyncio.to_thread(selection)
+        ids, digest, selected = await asyncio.to_thread(selection)
         if manager.snapshot_job is not None and manager.snapshot_job.status in ACTIVE:
             raise HTTPException(409, "정답 스냅샷 작업이 이미 대기 중이거나 실행 중입니다.")
-        return JSONResponse(manager.enqueue_snapshot(ids=ids, dataset_hash=digest).record(), status_code=202)
+        return JSONResponse(
+            manager.enqueue_snapshot(ids=ids, dataset_hash=digest, dataset_selection=selected).record(),
+            status_code=202,
+        )
 
     @router.get("/{qid:path}/history")
     def item_history(qid: str, request: Request) -> JSONResponse:

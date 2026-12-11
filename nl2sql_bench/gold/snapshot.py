@@ -20,7 +20,7 @@ from sqlglot import exp, parse
 from sqlglot.errors import SqlglotError
 
 from nl2sql_bench.config import Config, ConfigError, ScoringConfig, mask_secrets, require_resolved, secret_pattern
-from nl2sql_bench.dataset import dataset_hash, load_dataset
+from nl2sql_bench.dataset import DatasetRead, dataset_hash, read_dataset
 from nl2sql_bench.executor.clickhouse import Executor
 from nl2sql_bench.gold.codec import decode_value, encode_value
 from nl2sql_bench.scoring.compare import compare, row_order_matters
@@ -186,11 +186,11 @@ def execution_result(row: Record) -> ExecResult:
     )
 
 
-def _dataset(config: Config) -> list[GoldenItem]:
-    items, errors = load_dataset(config.dataset.path, config.dataset.field_map)
-    if errors:
-        raise ConfigError(f"Golden dataset has {len(errors)} error(s). {errors[0]}")
-    return items
+def _dataset(config: Config) -> DatasetRead:
+    dataset = read_dataset(config.dataset.path, config.dataset.field_map)
+    if dataset.errors:
+        raise ConfigError(f"Golden dataset has {len(dataset.errors)} error(s). {dataset.errors[0]}")
+    return dataset
 
 
 def _execute(item: GoldenItem, config: Config, executor: Executor) -> ExecResult:
@@ -261,10 +261,11 @@ def _build_snapshot(
     on_progress: Callable[[Record], None] | None, should_cancel: Callable[[], bool] | None, *,
     previous: Snapshot | None = None, refresh: bool = False, expected_hash: str | None = None,
 ) -> Record:
-    original_hash = dataset_hash(config.dataset.path)
+    dataset = _dataset(config)
+    original_hash = dataset.digest
     if expected_hash is not None and original_hash != expected_hash:
         raise SnapshotError("Golden dataset changed before snapshot creation")
-    all_items = _dataset(config)
+    all_items = dataset.items
     items = all_items
     if ids is not None:
         wanted = set(ids)
@@ -370,7 +371,7 @@ def verify_snapshot(config: Config, executor: Executor, *, root: Path = DEFAULT_
     if snapshot is None:
         raise SnapshotError("No active gold snapshot. Create a snapshot first.")
     require_resolved(config.clickhouse.max_result_rows)
-    items = {item.id: item for item in _dataset(config)}
+    items = {item.id: item for item in _dataset(config).items}
     changed = []
     checked = 0
     for row in snapshot.records():

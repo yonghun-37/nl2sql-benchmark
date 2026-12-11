@@ -171,7 +171,11 @@ def test_run_resumes_partial_jsonl_and_scores_selected_items(
     path = Path("runs/resume/predictions.jsonl")
     committed = path.read_bytes()
     path.write_bytes(committed + b'{"id":')
-    assert main(["run", *args, "--resume", "--limit", "2"]) == 0
+    settings = Path("saved-settings.json")
+    settings.write_text(json.dumps({"version": 1, "dataset": {
+        "path": "golden.jsonl", "field_map": {"question": "question", "id": "id"},
+    }}))
+    assert main(["run", *args, "--resume", "--limit", "2", "--settings", str(settings)]) == 0
     assert len(prompts) == 2
     assert "Ask one." in prompts[0] and "Ask none." in prompts[1]
     assert path.read_bytes().startswith(committed)

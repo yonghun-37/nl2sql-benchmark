@@ -9,6 +9,7 @@ from typing import Literal
 from uuid import uuid4
 
 from nl2sql_bench.config import ClickHouseConfig, Config, ConfigError, mask_secrets, secret_pattern
+from nl2sql_bench.dataset import dataset_fields
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor, Executor
 from nl2sql_bench.gold.snapshot import (
     DEFAULT_SNAPSHOTS_DIR, SnapshotCancelled, SnapshotError, create_snapshot, refresh_snapshot,
@@ -61,6 +62,7 @@ class Job:
     snapshot: bool = False
     refresh_ids: list[str] | None = None
     snapshot_dataset_hash: str | None = None
+    snapshot_dataset_selection: tuple[Path, dict[str, str]] | None = None
 
     def record(self) -> Record:
         return {
@@ -87,18 +89,18 @@ class JobManager:
     """Own the web queue and live progress on the server's event loop."""
 
     def __init__(
-        self, config: Config, runs_dir: Path, *, redact: re.Pattern[str] | None = None,
+        self, dataset_config: Callable[[], Config], runs_dir: Path, *, redact: re.Pattern[str] | None = None,
         system_factory: SystemFactory | None = None, executor_factory: ExecutorFactory = ClickHouseExecutor,
         snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR,
         scoring_config: Callable[[], Config] | None = None, settings_store: SettingsStore | None = None,
     ) -> None:
-        self.config = config
+        self.dataset_config = dataset_config
         self.runs_dir = runs_dir
         self.redact = redact
         self.system_factory = system_factory
         self.settings_store = settings_store
         self.executor_factory = executor_factory
-        self.scoring_config = scoring_config or (lambda: config)
+        self.scoring_config = scoring_config or dataset_config
         self.jobs: dict[str, Job] = {}
         self.snapshots_dir = snapshots_dir
         self.snapshot_job: Job | None = None
@@ -148,10 +150,13 @@ class JobManager:
         self._queue.put_nowait(job)
         return job
 
-    def enqueue_snapshot(self, *, ids: list[str] | None = None, dataset_hash: str | None = None) -> Job:
+    def enqueue_snapshot(
+        self, *, ids: list[str] | None = None, dataset_hash: str | None = None,
+        dataset_selection: tuple[Path, dict[str, str]] | None = None,
+    ) -> Job:
         job = Job(
             self.snapshots_dir / uuid4().hex, None, None, snapshot=True,
-            refresh_ids=ids, snapshot_dataset_hash=dataset_hash,
+            refresh_ids=ids, snapshot_dataset_hash=dataset_hash, snapshot_dataset_selection=dataset_selection,
         )
         self.snapshot_job = job
         self._queue.put_nowait(job)
@@ -212,6 +217,9 @@ class JobManager:
                             should_cancel=job.cancel_requested.is_set,
                         )
                     else:
+                        dataset = config.dataset
+                        if (Path(dataset.path), dataset_fields(dataset.field_map)) != job.snapshot_dataset_selection:
+                            raise SnapshotError("골든셋 경로 또는 필드 매핑이 바뀌었습니다. 다시 불러오세요.")
                         refresh_snapshot(
                             config, executor, job.refresh_ids, root=self.snapshots_dir, on_progress=progress,
                             should_cancel=job.cancel_requested.is_set, expected_hash=job.snapshot_dataset_hash,
@@ -241,7 +249,7 @@ class JobManager:
             for name in ("run_meta.json", "prompt.md", "predictions.jsonl", "traces"):
                 artifact(job.directory, name)
             job.generation_task = asyncio.create_task(generate(
-                self.config, job.system, run_id=job.directory.name, runs_dir=self.runs_dir,
+                self.dataset_config(), job.system, run_id=job.directory.name, runs_dir=self.runs_dir,
                 resume=options.resume, limit=options.limit, difficulty=options.difficulty, ids=options.ids,
                 on_progress=job.add_progress, system_factory=self.system_factory, reserved_run_dir=True,
                 prepared=options.prepared, settings_store=self.settings_store,

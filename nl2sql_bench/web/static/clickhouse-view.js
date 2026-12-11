@@ -137,13 +137,17 @@ export async function clickhouseSettings(signal, focusCheck) {
   }
 
   checkAll.addEventListener("click", () => void check(checkAll, output, checkStatus));
-  try {
-    state = await get(url, signal);
-    if (signal.aborted) return;
-    render(null);
-    checkAll.disabled = false;
-    if (focusCheck) checkAll.focus();
-  } catch (error) {
-    if (!signal.aborted) showMessage(status, errorText(error, "ClickHouse 연결 설정을 확인하세요."));
+  async function refresh() {
+    try {
+      state = await get(url, signal);
+      if (signal.aborted) return;
+      render(null);
+      checkAll.disabled = false;
+    } catch (error) {
+      if (!signal.aborted) showMessage(status, errorText(error, "ClickHouse 연결 설정을 확인하세요."));
+    }
   }
+  await refresh();
+  if (focusCheck && !signal.aborted) checkAll.focus();
+  return refresh;
 }

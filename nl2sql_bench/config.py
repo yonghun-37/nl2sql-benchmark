@@ -59,13 +59,13 @@ def require_resolved(value: object) -> None:
 
 @dataclass
 class DatasetConfig:
-    path: str
+    path: str = ""
     field_map: dict[str, str] = field(default_factory=dict)
     split: str | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.path, str) or not self.path.strip():
-            raise ConfigError("dataset.path must be a non-empty string")
+        if not isinstance(self.path, str):
+            raise ConfigError("dataset.path must be a string")
         if not isinstance(self.field_map, dict) or any(
             not isinstance(key, str) or not isinstance(value, str) or not value.strip()
             for key, value in self.field_map.items()
@@ -208,7 +208,7 @@ class TraceConfig:
 
 @dataclass
 class Config:
-    dataset: DatasetConfig
+    dataset: DatasetConfig = field(default_factory=DatasetConfig)
     clickhouse: ClickHouseConfig = field(default_factory=ClickHouseConfig)
     scoring: ScoringConfig = field(default_factory=ScoringConfig)
     systems: list[SystemConfig] = field(default_factory=list)
@@ -402,6 +402,7 @@ def resolve_env(value: Any, *, env_file: str | Path | None = ".env") -> Any:
 
 def load_config(
     path: str | Path, *, env_file: str | Path | None = ".env", resolve: bool = True,
+    defer_dataset: bool = False,
 ) -> Config:
     """Load YAML with optional dotenv defaults overridden by the process environment."""
     try:
@@ -414,12 +415,13 @@ def load_config(
     except (OSError, UnicodeError):
         raise ConfigError(f"Could not read config file {path}") from None
 
-    if not isinstance(values, dict) or "dataset" not in values:
+    if not isinstance(values, dict) or ("dataset" not in values and not defer_dataset):
         raise ConfigError("Config must be a mapping with a dataset section")
 
+    raw_dataset = values.pop("dataset", {}) if defer_dataset else None
     sections = resolve_env(values, env_file=env_file) if resolve else values
     try:
-        dataset = DatasetConfig(**sections.pop("dataset"))
+        dataset = DatasetConfig(**(raw_dataset if defer_dataset else sections.pop("dataset")))
         clickhouse = _load_clickhouse(**sections.pop("clickhouse", {}))
         scoring_options = sections.pop("scoring", {})
         scoring = ScoringConfig(**{**scoring_options, "ves": VESConfig(**scoring_options.get("ves", {}))})

@@ -399,13 +399,30 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
   const runName = $("run-name");
   const start = $("start-run");
   const message = $("form-error");
-  const [setup, connections, servers, defaults, prompts, presets, saved, initialGold] = await Promise.all([
+  let datasetBlocked = false;
+
+  function blockForDataset(error) {
+    if (!error.settingsUrl) return false;
+    datasetBlocked = fields.hidden = fields.disabled = true;
+    showMessage($("setup-summary"));
+    $("dataset-run-message").textContent = error.message;
+    $("dataset-run-settings").href = error.settingsUrl;
+    $("dataset-run-error").hidden = false;
+    $("dataset-run-settings").focus();
+    return true;
+  }
+
+  const data = await Promise.all([
     get("/api/setup", signal), get(settingsURL("connections"), signal), get(settingsURL("mcp"), signal),
     get("/api/settings/defaults", signal), get("/api/prompts?include_archived=true", signal), get("/api/questions/presets", signal),
     rerun ? get(`/api/runs/${encodeURIComponent(rerun)}/spec?include_scoring=true`, signal) : null,
     get("/api/gold", signal).catch(() => null),
-  ]);
-  if (signal.aborted) return;
+  ]).catch((error) => {
+    if (signal.aborted || blockForDataset(error)) return null;
+    throw error;
+  });
+  if (!data || signal.aborted) return;
+  const [setup, connections, servers, defaults, prompts, presets, saved, initialGold] = data;
   $("setup-summary").textContent = `골든셋 ${count(setup.dataset.total)}문항`;
   if (rerun) showMessage($("rerun-context"), `실행 ‘${rerun}’의 저장된 평가 설정을 불러왔습니다.`);
 
@@ -511,6 +528,7 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
   modelPicker(connections, saved?.model, signal, (selection) => { model = selection; updateSummary(); });
   questionPicker({
     dataset: setup.dataset, presets, saved: saved?.questions, matrixIDs, getRuns, signal,
+    onDatasetError: blockForDataset,
     onChange(selection, summary, unknown, warnings = {}) {
       questions = selection;
       questionText = summary;
@@ -553,12 +571,13 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
       const result = await post("/api/runs", signal, body);
       if (!signal.aborted) onStarted(result.run_id);
     } catch (error) {
-      if (!signal.aborted) {
+      if (!signal.aborted && !blockForDataset(error)) {
         showMessage(message, errorText(error, "모델, 허가 도구와 문항 선택을 확인하세요."));
         message.focus();
       }
     } finally {
-      fields.disabled = submitting = false;
+      submitting = false;
+      fields.disabled = datasetBlocked;
       start.textContent = "평가 시작";
       if (!signal.aborted) updateSummary();
     }

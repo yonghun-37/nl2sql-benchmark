@@ -15,7 +15,7 @@ from typing import Any, BinaryIO
 from urllib.parse import quote
 
 from nl2sql_bench.config import Config, ConfigError, SystemConfig, mask_secrets, require_resolved, secret_pattern
-from nl2sql_bench.dataset import dataset_hash, filter_items, load_dataset
+from nl2sql_bench.dataset import filter_items, read_dataset, same_dataset_fields
 from nl2sql_bench.pipeline.locking import acquire_prediction_lock
 from nl2sql_bench.prompts import (
     PromptStore, PromptTemplate, has_leakage, lint_prompt, prompt_identity, read_prompt,
@@ -87,10 +87,13 @@ def _locked_predictions(path: Path, *, resume: bool) -> Iterator[BinaryIO]:
 
 def _resume_run_meta(current: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
     mutable = {"filters", "hidden_tools", "mcp_tools_hash", "mcp_servers", "mcp_allowed_tools",
-               "prompt_leakage_suspected"}
+               "prompt_leakage_suspected", "dataset_field_map"}
     if "prompt" not in current:
         mutable.update(("prompt", "reference_date"))
-    if any(current.get(key) != metadata[key] for key in metadata.keys() - mutable):
+    if (
+        not same_dataset_fields(current.get("dataset_field_map"), metadata["dataset_field_map"])
+        or any(current.get(key) != metadata[key] for key in metadata.keys() - mutable)
+    ):
         raise GenerationError("Run metadata differs from the current system, prompt, schema, or dataset")
     if current.get("mcp_tools_hash") != metadata.get("mcp_tools_hash"):
         raise GenerationError("MCP tool catalog differs from the catalog recorded at generation")
@@ -247,9 +250,15 @@ async def generate(
     if not run_id or run_id in {".", ".."} or any(char in run_id for char in ("/", "\\", "\0")):
         raise GenerationError("run_id must be a single non-empty directory name")
 
-    items, errors = load_dataset(config.dataset.path, config.dataset.field_map)
-    if errors:
-        raise GenerationError(f"Golden dataset has {len(errors)} error(s). {errors[0]}")
+    if prepared is not None and (
+        prepared.dataset.path != config.dataset.path
+        or not same_dataset_fields(prepared.dataset.field_map, config.dataset.field_map)
+    ):
+        raise GenerationError("골든셋 경로 또는 필드 매핑이 바뀌었습니다. 문항을 다시 선택하세요.")
+    dataset = read_dataset(config.dataset.path, config.dataset.field_map)
+    if dataset.errors:
+        raise GenerationError(f"Golden dataset has {len(dataset.errors)} error(s). {dataset.errors[0]}")
+    items = dataset.items
     selected = filter_items(items, limit=limit, difficulty=difficulty, ids=ids)
     if prepared is not None and [item.id for item in selected] != prepared.spec.questions.ids:
         raise GenerationError("The selected questions changed after submission. Resolve the question set again.")
@@ -281,7 +290,7 @@ async def generate(
                 "model": mask_secrets(system_config.llm.model, redact=redact),
                 "system_config": snapshot,
                 **prompt_fields, "schema_hash": system.schema_hash,
-                "dataset_hash": dataset_hash(config.dataset.path),
+                "dataset_hash": dataset.digest,
                 "dataset_field_map": config.dataset.field_map,
                 "filters": {"limit": limit, "difficulty": difficulty, "ids": list(ids) if ids is not None else None},
             }

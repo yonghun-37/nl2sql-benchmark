@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass
 from math import isfinite
 from typing import Any
 
-from nl2sql_bench.config import Config, ConfigError, LLMConfig, SystemConfig, mask_secrets
+from nl2sql_bench.config import Config, ConfigError, DatasetConfig, LLMConfig, SystemConfig, mask_secrets
 from nl2sql_bench.dataset import load_dataset
 from nl2sql_bench.mcp_registry import MCPConnection, server_config, verify_servers
 from nl2sql_bench.model_registry import resolve_connection
@@ -50,6 +50,7 @@ class PreparedRun:
     system: SystemConfig
     catalog_hashes: dict[str, str]
     mcp_servers: dict[str, MCPConnection]
+    dataset: DatasetConfig
 
     def metadata(self, redact: re.Pattern[str] | None, *,
                  catalog_hashes: Mapping[str, str] | None = None) -> Record:
@@ -175,4 +176,4 @@ async def prepare_run(
         mcp_servers=servers,
     )
     hashes, connections = await verify_servers(servers)
-    return PreparedRun(spec, system, hashes, connections)
+    return PreparedRun(spec, system, hashes, connections, config.dataset)

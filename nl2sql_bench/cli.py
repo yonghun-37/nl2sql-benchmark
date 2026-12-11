@@ -12,12 +12,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from nl2sql_bench.ch_settings import account_warnings, merge_clickhouse
+from nl2sql_bench.ch_settings import account_warnings, merge_clickhouse, read_profiles
 from nl2sql_bench.config import (
     MCP_TRANSPORTS, Config, ConfigError, MCPConfig, SystemConfig, load_config, mask_secrets, require_resolved,
     secret_pattern,
 )
-from nl2sql_bench.dataset import filter_items, load_dataset
+from nl2sql_bench.dataset import filter_items, load_dataset, read_dataset
+from nl2sql_bench.dataset_settings import dataset_summary, effective_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
 from nl2sql_bench.executor.diagnostics import check_clickhouse
 from nl2sql_bench.gold.snapshot import create_snapshot, load_current, verify_snapshot
@@ -108,10 +109,16 @@ def _build_parser() -> argparse.ArgumentParser:
     export.add_argument("--include-previews", action="store_true", help="Include database result samples")
 
     serve = commands.add_parser("serve", help="Serve the local benchmark web app")
-    serve.add_argument("--config", required=True)
+    serve.add_argument("--config")
     serve.add_argument("--runs-dir", default="runs")
     serve.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
     serve.add_argument("--port", type=int, default=8765)
+
+    dataset = commands.add_parser("dataset", help="Inspect the effective golden dataset")
+    dataset_commands = dataset.add_subparsers(dest="dataset_command", required=True)
+    show = dataset_commands.add_parser("show", help="Show the active JSONL path and statistics")
+    show.add_argument("--config")
+    show.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
 
     presets = commands.add_parser("presets", help="List question presets and their question counts")
     presets.add_argument("--config", required=True)
@@ -156,11 +163,41 @@ def _with_clickhouse_settings(config: Config, store: SettingsStore) -> Config:
     return replace(config, clickhouse=merge_clickhouse(config.clickhouse, store.clickhouse()))
 
 
+def _with_dataset_settings(config: Config, store: SettingsStore) -> Config:
+    return replace(config, dataset=effective_dataset(config.dataset, store.dataset()))
+
+
+def _dataset_show(args: argparse.Namespace) -> int:
+    store = SettingsStore(args.settings, args.config)
+    redact = None
+    try:
+        config = load_config(args.config, defer_dataset=True) if args.config else Config()
+        redact = secret_pattern([asdict(config), *store.redaction_sources()])
+        raw = store.dataset()
+        dataset = effective_dataset(config.dataset, raw)
+        summary = dataset_summary(dataset.path, read_dataset(dataset.path, dataset.field_map))
+    except (OSError, ConfigError) as exc:
+        print(mask_secrets(str(exc), redact=redact), file=sys.stderr)
+        return 1
+    source = "설정" if raw["path"] else "YAML"
+    print(mask_secrets(f"골든셋 경로: {dataset.path} ({source})", redact=redact))
+    print(f"문항 수: {summary['item_count']}")
+    print(f"호스트 수: {summary['db_host_count']}")
+    print(f"SHA-256: {summary['hash']}")
+    for difficulty, count in summary["by_difficulty"].items():
+        print(mask_secrets(f"  {difficulty}: {count}", redact=redact))
+    for error in summary["errors"]:
+        print(mask_secrets(error, redact=redact), file=sys.stderr)
+    return int(bool(summary["error_count"]))
+
+
 def _ch_check(args: argparse.Namespace) -> int:
     try:
         if args.sample < 0:
             raise ConfigError("--sample must be non-negative")
-        config = _with_clickhouse_settings(load_config(args.config), SettingsStore(args.settings, args.config))
+        store = SettingsStore(args.settings, args.config)
+        config = _with_dataset_settings(load_config(args.config, defer_dataset=True), store)
+        config = _with_clickhouse_settings(config, store)
         items = benchmark_items(config)
         hosts = [args.host] if args.host is not None else sorted({item.db_host for item in items})
         failed = False
@@ -182,9 +219,10 @@ def _warn_clickhouse_accounts(config: Config, items: Sequence[GoldenItem]) -> No
 
 def _validate(config_path: str, execute: bool, settings_path: str) -> int:
     try:
-        config = load_config(config_path)
+        store = SettingsStore(settings_path, config_path)
+        config = _with_dataset_settings(load_config(config_path, defer_dataset=True), store)
         if execute:
-            config = _with_clickhouse_settings(config, SettingsStore(settings_path, config_path))
+            config = _with_clickhouse_settings(config, store)
         items, errors = load_dataset(config.dataset.path, config.dataset.field_map)
     except (ConfigError, OSError) as exc:
         print(f"Validation failed. {exc}", file=sys.stderr)
@@ -223,10 +261,11 @@ def _validate(config_path: str, execute: bool, settings_path: str) -> int:
     return 1 if errors or failures else 0
 
 
-def _evaluate(config_path: str, run_dir: str, settings_path: str, *, config: Config | None = None) -> int:
+def _evaluate(config_path: str, run_dir: str, settings_path: str) -> int:
     try:
-        if config is None:
-            config = _with_clickhouse_settings(load_config(config_path), SettingsStore(settings_path, config_path))
+        store = SettingsStore(settings_path, config_path)
+        config = _with_dataset_settings(load_config(config_path, defer_dataset=True), store)
+        config = _with_clickhouse_settings(config, store)
         summary = evaluate(config, run_dir, ClickHouseExecutor(config.clickhouse))
     except (OSError, ValueError) as exc:
         print(f"Evaluation failed. {exc}", file=sys.stderr)
@@ -242,8 +281,8 @@ def _generate(args: argparse.Namespace) -> int:
     store = None
     config = None
     try:
-        config = load_config(args.config)
         store = SettingsStore(args.settings, args.config)
+        config = _with_dataset_settings(load_config(args.config, defer_dataset=True), store)
         if args.command == "run":
             config = _with_clickhouse_settings(config, store)
         if args.command == "run" and args.model is not None:
@@ -274,7 +313,7 @@ def _generate(args: argparse.Namespace) -> int:
 
     print(f"Wrote predictions.jsonl to {run_dir}")
     if args.command == "run":
-        return _evaluate(args.config, str(run_dir), args.settings, config=config)
+        return _evaluate(args.config, str(run_dir), args.settings)
     return 0
 
 
@@ -326,15 +365,17 @@ def _prompts(args: argparse.Namespace) -> int:
         if config_path is None:
             config_path = next((path for path in map(Path, ("configs/local.yaml", "configs/example.yaml"))
                                 if path.is_file()), None)
-        config = load_config(config_path) if config_path is not None else None
-        redact = secret_pattern([asdict(config) if config else {}, *store.redaction_sources()])
+        config = load_config(config_path, defer_dataset=True) if config_path is not None else Config()
+        redact = secret_pattern([asdict(config), *store.redaction_sources()])
         if action == "list":
             for entry in library.list():
                 suffix = f" (v{entry['latest_version']})" if not entry["builtin"] else ""
                 badge = " · 유출 의심" if entry.get("leakage_suspected") else ""
                 print(mask_secrets(f"{entry['path']}\t{entry['name']}{suffix}\t{entry['kind']}{badge}", redact=redact))
             return 0
-        items = benchmark_items(config) if config is not None and action in {"import", "lint"} else []
+        items = []
+        if action in {"import", "lint"} and (config.dataset.path or store.dataset()["path"]):
+            items = benchmark_items(_with_dataset_settings(config, store))
         date = reference_date(store) if action in {"import", "lint"} else ""
         if action == "import":
             entry = library.save(
@@ -368,8 +409,8 @@ def _prompts(args: argparse.Namespace) -> int:
 
 def _presets(args: argparse.Namespace) -> int:
     try:
-        config = load_config(args.config)
         store = SettingsStore(args.settings, args.config)
+        config = _with_dataset_settings(load_config(args.config, defer_dataset=True), store)
         settings = store.load()
         presets = question_presets(config.question_presets, settings["question_presets"])
         rows = preset_list(benchmark_items(config), presets)
@@ -398,7 +439,7 @@ def _mcp_tools(args: argparse.Namespace) -> int:
         if args.config:
             if not args.system:
                 raise ConfigError("--config requires --system")
-            config = load_config(args.config)
+            config = load_config(args.config, defer_dataset=True)
             systems = [system for system in config.systems if system.name == args.system]
             if len(systems) != 1:
                 raise ConfigError("Expected one configured system matching --system")
@@ -465,8 +506,9 @@ def _print_snapshot(manifest: Record) -> None:
 def _gold(args: argparse.Namespace) -> int:
     config = None
     try:
+        store = SettingsStore(args.settings, args.config)
         if args.config is not None:
-            config = _with_clickhouse_settings(load_config(args.config), SettingsStore(args.settings, args.config))
+            config = _with_clickhouse_settings(load_config(args.config, defer_dataset=True), store)
         redact = secret_pattern(asdict(config)) if config is not None else None
         if args.gold_command == "status":
             snapshot = load_current()
@@ -476,6 +518,7 @@ def _gold(args: argparse.Namespace) -> int:
                 _print_snapshot(mask_secrets(snapshot.manifest, redact=redact))
             return 0
         assert config is not None
+        config = _with_dataset_settings(config, store)
         executor = ClickHouseExecutor(config.clickhouse)
         if args.gold_command == "verify":
             report = mask_secrets(verify_snapshot(config, executor), redact=redact)
@@ -486,7 +529,7 @@ def _gold(args: argparse.Namespace) -> int:
 
         ids = None
         if args.preset is not None or args.ids is not None:
-            saved = SettingsStore(args.settings, args.config).load()["question_presets"] if args.preset else []
+            saved = store.load()["question_presets"] if args.preset else []
             presets = question_presets(config.question_presets, saved)
             questions = resolve_questions(benchmark_items(config), presets, {"ids": args.ids, "preset": args.preset})
             if questions.unknown_ids:
@@ -573,8 +616,18 @@ def _serve(args: argparse.Namespace) -> int:
         print("Port must be between 1 and 65535", file=sys.stderr)
         return 1
     try:
+        store = SettingsStore(args.settings, args.config)
+        if args.config is None:
+            if not store.dataset()["path"]:
+                raise ConfigError(f"골든셋 경로를 {store.path}의 dataset.path에 입력하거나 --config로 YAML을 지정하세요.")
+            default, hosts = read_profiles(store.clickhouse())
+            if not default and not any(hosts.values()):
+                raise ConfigError(
+                    f"ClickHouse 프로필을 {store.path}의 clickhouse.default 또는 clickhouse.hosts에 입력하거나 "
+                    "--config로 YAML을 지정하세요."
+                )
         app = create_app(args.config, args.runs_dir, settings_path=args.settings)
-        SettingsStore(args.settings, args.config).load()
+        store.load()
     except (ConfigError, OSError) as exc:
         print(f"Could not start the web app. {exc}", file=sys.stderr)
         return 1
@@ -600,6 +653,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _mcp_import_opencode(args)
     if args.command == "serve":
         return _serve(args)
+    if args.command == "dataset":
+        return _dataset_show(args)
     if args.command == "prompts":
         return _prompts(args)
     if args.command == "presets":

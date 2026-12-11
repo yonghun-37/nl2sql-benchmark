@@ -577,6 +577,13 @@ mark { background: var(--rule-soft); color: var(--ink); text-decoration: underli
 .disclosure[open] > summary { color: var(--ink); }
 .inline-result { color: var(--muted); font-size: 13px; white-space: pre-line; overflow-wrap: anywhere; }
 .inline-result.error { color: var(--grader); }
+.dataset-field-map {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+  gap: 12px;
+}
+#dataset-preview { overflow-wrap: anywhere; }
+#dataset-run-error { margin-bottom: 16px; }
 
 .registry-row { padding: 14px 0; border-top: 1px solid var(--sheet-line); }
 .registry-row:last-child { border-bottom: 1px solid var(--sheet-line); }

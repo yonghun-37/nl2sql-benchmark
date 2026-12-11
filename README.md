@@ -30,9 +30,14 @@ python -m pip install --no-index --find-links=wheelhouse -e .
 
 ```bash
 cp configs/example.yaml configs/local.yaml
+nlb serve --config configs/local.yaml
 ```
 
-`configs/local.yaml`에서 `dataset.path`를 실제 UTF-8 JSONL 경로로 지정한다. `field_map`의 키는 벤치마크 필드명이고 값은 JSONL의 실제 필드명이다. 아래 예시의 `question_text`, `reference_sql`, `host`, `level`을 사용할 파일에 맞게 바꾼다. 문항 ID 필드가 있으면 `field_map.id`에 지정할 수 있다. 문항 ID가 없으면 줄 번호를 기반으로 생성한다.
+브라우저에서 `127.0.0.1:8765`를 열고 **설정 → 골든셋**에 실제 UTF-8 JSONL 경로와 파일의 필드명을 입력한다. **확인**에서 문항 수, 난이도 분포, DB 호스트 수, 해시, 수정 시각과 줄 번호 오류를 확인한 뒤 **저장**을 누른다. 문항 ID 필드가 없으면 줄 번호를 기반으로 생성한다.
+
+저장한 경로와 각 필드 매핑은 웹과 CLI에서 YAML 값보다 우선한다. 비운 값은 YAML에서 가져오며, 매핑이 양쪽에서 비어 있으면 `question`, `gold_sql`, `db_host`, `difficulty`, `id`를 사용한다. 절대 경로, `~`, `${VAR}`를 사용할 수 있다. 상대 경로는 명령을 실행한 디렉터리 기준이며, 파일은 각 작업에서 다시 읽는다. `nlb dataset show --config configs/local.yaml`에서 현재 경로와 출처, 문항 수, 난이도와 해시를 확인할 수 있다.
+
+YAML에도 기본 경로와 매핑을 둘 수 있다. 아래 예시의 `question_text`, `reference_sql`, `host`, `level`을 사용할 파일에 맞게 바꾼다.
 
 ```yaml
 dataset:
@@ -112,7 +117,7 @@ nlb report --runs runs/compare-a runs/compare-b --out reports/comparison.html
 
 ### 웹에서 평가 및 비교
 
-`nlb serve --config configs/local.yaml`을 실행하고 브라우저에서 `127.0.0.1:8765`를 연다. **설정**에서 모델 연결과 MCP 서버를 추가하고 **연결 확인**으로 모델과 도구를 조회한다. **새 평가**에서 모델, 프롬프트, 허가 도구와 문항을 선택한 뒤 **평가 시작**을 누르면 답안지에 진행 상태가 표시된다.
+`nlb serve --config configs/local.yaml`을 실행하고 브라우저에서 `127.0.0.1:8765`를 연다. 설정 저장소에 골든셋 경로와 ClickHouse 프로필이 있으면 `nlb serve`로 시작할 수 있다. **설정**에서 모델 연결과 MCP 서버를 추가하고 **연결 확인**으로 모델과 도구를 조회한다. **새 평가**에서 모델, 프롬프트, 허가 도구와 문항을 선택한 뒤 **평가 시작**을 누르면 답안지에 진행 상태가 표시된다.
 
 실행 기록의 **이 설정으로 다시 실행**은 저장된 실행 사양을 새 평가에 채운다. 비교 화면에서는 채점 결과를 살펴보고 매트릭스에서 고른 문항으로 새 평가를 시작할 수 있다. XLSX 통합 문서나 CSV 결과와 요약을 담은 ZIP도 내려받을 수 있다.
 
@@ -240,7 +245,8 @@ nlb ch-check --config configs/local.yaml --host 192.0.2.10 --sample 1
 
 | 명령 | 주요 옵션 | 동작 |
 | --- | --- | --- |
-| `nlb validate` | `--config PATH` `[--exec]` | 골든셋 스키마를 검증한다. `--exec`를 지정하면 정답 SQL도 실행한다. |
+| `nlb dataset show` | `[--config PATH] [--settings PATH]` | 유효한 골든셋 경로와 출처, 문항 수, 난이도 분포, 호스트 수와 SHA-256을 표시한다. |
+| `nlb validate` | `--config PATH` `[--exec] [--settings PATH]` | 골든셋 스키마를 검증한다. `--exec`를 지정하면 정답 SQL도 실행한다. |
 | `nlb ch-check` | `--config PATH [--host HOST] [--sample N] [--settings PATH]` | ClickHouse의 연결, 설정 전송, 정답 SQL을 호스트별로 진단한다. |
 | `nlb mcp-tools` | `--config PATH --system NAME` 또는 `--url URL [--token-env VAR]`, `[--transport MODE] [--no-proxy]` | MCP 연결을 점검하고 도구 목록을 표시한다. |
 | `nlb mcp-import-opencode` | `[PATH] [--settings PATH] [--config PATH]` | OpenCode에 등록된 원격 MCP 서버를 가져온다. |
@@ -256,4 +262,4 @@ nlb ch-check --config configs/local.yaml --host 192.0.2.10 --sample 1
 | `nlb gold snapshot` | `--config PATH` `[--ids ID1,ID2 또는 --preset NAME]` `[--settings PATH]` | 정답을 두 번씩 실행해 스냅샷을 만들고 활성화한다. |
 | `nlb gold status` | `[--config PATH]` | 활성 스냅샷의 문항 수와 실패·경고 문항을 표시한다. |
 | `nlb gold verify` | `--config PATH` | 활성 스냅샷을 현재 결과와 비교한다. 차이가 있으면 문항과 사유를 표시하고 종료 코드 1을 반환한다. |
-| `nlb serve` | `--config PATH` `[--settings PATH]` `[--runs-dir DIR]` `[--port PORT]` | `127.0.0.1:8765`에서 평가 실행, 실시간 답안지, 결과 비교 및 내보내기를 제공한다. |
+| `nlb serve` | `[--config PATH] [--settings PATH] [--runs-dir DIR] [--port PORT]` | 로컬 웹 앱을 실행한다. YAML 없이 시작하려면 골든셋과 ClickHouse 설정이 필요하다. |

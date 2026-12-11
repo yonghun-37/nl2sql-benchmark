@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from nl2sql_bench.config import (
     ConfigError, load_config, mask_secrets, require_resolved, resolve_env, secret_pattern, validate_mcp_transport,
 )
+from nl2sql_bench.dataset_settings import DatasetOverrides, dataset_overrides
 
 type Record = dict[str, Any]
 
@@ -148,7 +149,7 @@ def _next_id(entries: list[Record], name: str) -> str:
 
 
 def _import_settings(config_path: Path | None) -> Record:
-    systems = load_config(config_path, resolve=False).systems if config_path is not None else []
+    systems = load_config(config_path, resolve=False, defer_dataset=True).systems if config_path is not None else []
     connections: list[Record] = []
     servers: list[Record] = []
 
@@ -192,7 +193,7 @@ def _import_settings(config_path: Path | None) -> Record:
                 entry["default_tools"] = list(dict.fromkeys([*entry["default_tools"], *default_tools]))
     return {
         "version": 1, "connections": connections, "mcp_servers": servers, "defaults": DEFAULTS.copy(),
-        "question_presets": [],
+        "question_presets": [], "dataset": dataset_overrides({}),
     }
 
 
@@ -323,6 +324,21 @@ class SettingsStore:
             return {}
         read_profiles(value)
         return value
+
+    def dataset(self) -> DatasetOverrides:
+        try:
+            return dataset_overrides(self.read().get("dataset", {}))
+        except FileNotFoundError:
+            return dataset_overrides({})
+
+    def edit_dataset(self, value: object) -> DatasetOverrides:
+        overrides = dataset_overrides(value)
+
+        def edit(data: Record) -> DatasetOverrides:
+            data["dataset"] = overrides
+            return overrides
+
+        return self.update(edit)
 
     def edit_clickhouse(self, host: str | None, values: object) -> Record:
         from nl2sql_bench.ch_settings import profile_patch, read_profiles

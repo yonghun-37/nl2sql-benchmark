@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from pathlib import Path
 
@@ -14,7 +14,9 @@ from nl2sql_bench.settings import Record, SettingsStore
 from nl2sql_bench.web.settings import Reply
 
 
-def prompt_routes(store: SettingsStore, config: Config, roots: Sequence[Path], reply: Reply) -> APIRouter:
+def prompt_routes(
+    store: SettingsStore, config: Config, dataset_config: Callable[[], Config], roots: Sequence[Path], reply: Reply,
+) -> APIRouter:
     router = APIRouter(prefix="/api/prompts")
     library = PromptStore(store.path.parent / "prompts")
     config_values = asdict(config)
@@ -27,7 +29,7 @@ def prompt_routes(store: SettingsStore, config: Config, roots: Sequence[Path], r
             template = library.resolve(path)
         except ConfigError as exc:
             return reply({"detail": str(exc)}, status_code=400)
-        items = benchmark_items(config)
+        items = benchmark_items(dataset_config())
         date = reference_date(store)
         issues = lint_prompt(template.text, template.kind, items, date)
         return reply({
@@ -42,7 +44,7 @@ def prompt_routes(store: SettingsStore, config: Config, roots: Sequence[Path], r
         if not isinstance(text, str):
             raise ConfigError("프롬프트 텍스트를 입력하세요.")
         kind = validate_kind(body.get("kind"))
-        items = benchmark_items(config)
+        items = benchmark_items(dataset_config())
         date = reference_date(store)
         host = items[0].db_host if items else ""
         return reply({
@@ -53,7 +55,7 @@ def prompt_routes(store: SettingsStore, config: Config, roots: Sequence[Path], r
     def save(body: Record, prompt_id: str | None = None) -> JSONResponse:
         try:
             result = library.save(
-                body, prompt_id, items=benchmark_items(config), reference_date=reference_date(store),
+                body, prompt_id, items=benchmark_items(dataset_config()), reference_date=reference_date(store),
                 redact=secret_pattern([config_values, *store.redaction_sources()]),
             )
         except ConfigError as exc:

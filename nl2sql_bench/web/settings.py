@@ -9,6 +9,8 @@ from fastapi.responses import JSONResponse
 
 from nl2sql_bench.ch_settings import account_warnings, merge_clickhouse, public_clickhouse
 from nl2sql_bench.config import Config, ConfigError, secret_pattern
+from nl2sql_bench.dataset import DatasetUnavailable, load_dataset, read_dataset
+from nl2sql_bench.dataset_settings import dataset_overrides, dataset_summary, effective_dataset, public_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
 from nl2sql_bench.executor.diagnostics import check_clickhouse
 from nl2sql_bench.mcp_client import MCPError
@@ -27,23 +29,45 @@ type Reply = Callable[..., JSONResponse]
 
 
 def settings_routes(
-    store: SettingsStore, config: Config, directory: Callable[[str], Path], reply: Reply,
+    store: SettingsStore, config: Config, dataset_config: Callable[[], Config],
+    directory: Callable[[str], Path], reply: Reply,
     executor_factory: ExecutorFactory,
 ) -> APIRouter:
     router = APIRouter(prefix="/api")
     models = ModelRegistry(store)
     config_values = asdict(config)
 
+    @router.get("/settings/dataset")
+    def get_dataset() -> JSONResponse:
+        return reply(public_dataset(config.dataset, store.dataset()))
+
+    @router.put("/settings/dataset")
+    def save_dataset(body: Record) -> JSONResponse:
+        return reply(public_dataset(config.dataset, store.edit_dataset(body)))
+
+    @router.post("/settings/dataset/check")
+    def check_dataset(body: Record) -> JSONResponse:
+        dataset = effective_dataset(config.dataset, dataset_overrides(body))
+        return reply(dataset_summary(dataset.path, read_dataset(dataset.path, dataset.field_map)))
+
+    def host_counts() -> Counter[str]:
+        try:
+            dataset = dataset_config().dataset
+            items, _ = load_dataset(dataset.path, dataset.field_map)
+        except DatasetUnavailable:
+            return Counter()
+        return Counter(item.db_host for item in items)
+
     @router.get("/settings/clickhouse")
     def get_clickhouse() -> JSONResponse:
         raw = store.clickhouse()
-        counts = Counter(item.db_host for item in benchmark_items(config))
+        counts = host_counts()
         return reply(public_clickhouse(config.clickhouse, raw, counts), *store.redaction_sources(raw))
 
     @router.put("/settings/clickhouse")
     def save_clickhouse(body: Record) -> JSONResponse:
         raw = store.clickhouse()
-        counts = Counter(item.db_host for item in benchmark_items(config))
+        counts = host_counts()
         host = body.get("host")
         if host is not None and (
             not isinstance(host, str) or host not in counts.keys() | config.clickhouse.hosts.keys() | raw.get("hosts", {}).keys()
@@ -54,8 +78,8 @@ def settings_routes(
 
     @router.post("/settings/clickhouse/check")
     def diagnose_clickhouse(body: Record) -> JSONResponse:
-        items = benchmark_items(config)
-        effective = replace(config, clickhouse=merge_clickhouse(config.clickhouse, store.clickhouse()))
+        effective = replace(dataset_config(), clickhouse=merge_clickhouse(config.clickhouse, store.clickhouse()))
+        items = benchmark_items(effective)
         hosts = {item.db_host for item in items}
         host = body.get("host")
         if host is not None:
@@ -175,11 +199,11 @@ def settings_routes(
     @router.get("/questions/presets")
     def list_presets() -> JSONResponse:
         presets = question_presets(config.question_presets, store.load()["question_presets"])
-        return reply(preset_list(benchmark_items(config), presets))
+        return reply(preset_list(benchmark_items(dataset_config()), presets))
 
     @router.post("/questions/resolve")
     def resolve(body: Record) -> JSONResponse:
-        items = benchmark_items(config)
+        items = benchmark_items(dataset_config())
         presets = question_presets(config.question_presets, store.load()["question_presets"])
         resolved = resolve_questions(
             items, presets, body, run_selection=lambda kind, choice: select_run_questions(kind, choice, items, directory),

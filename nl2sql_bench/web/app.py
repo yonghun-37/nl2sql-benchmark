@@ -20,7 +20,8 @@ from fastapi.staticfiles import StaticFiles
 
 from nl2sql_bench.ch_settings import merge_clickhouse
 from nl2sql_bench.config import ClickHouseConfig, Config, ConfigError, load_config, mask_secrets, secret_pattern
-from nl2sql_bench.dataset import dataset_hash, load_dataset
+from nl2sql_bench.dataset import DatasetUnavailable, dataset_hash, load_dataset, read_dataset
+from nl2sql_bench.dataset_settings import effective_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor, Executor
 from nl2sql_bench.gold.editor import DatasetConflict, GoldenEditor, ItemNotFound
 from nl2sql_bench.gold.snapshot import DEFAULT_SNAPSHOTS_DIR, SnapshotError, load_current, verify_snapshot
@@ -69,12 +70,12 @@ def _frame(kind: str, payload: Record) -> str:
 
 
 def create_app(
-    config_path: str | Path, runs_dir: str | Path = "runs", *,
+    config_path: str | Path | None, runs_dir: str | Path = "runs", *,
     settings_path: str | Path = DEFAULT_SETTINGS_PATH,
     system_factory: SystemFactory | None = None, executor_factory: ExecutorFactory = ClickHouseExecutor,
     snapshots_dir: str | Path = DEFAULT_SNAPSHOTS_DIR,
 ) -> FastAPI:
-    config = load_config(config_path)
+    config = load_config(config_path, defer_dataset=True) if config_path is not None else Config()
     config_values = asdict(config)
     store = SettingsStore(settings_path, config_path)
     redact = secret_pattern(config_values)
@@ -84,8 +85,11 @@ def create_app(
     executor_lock = Lock()
     cached_executor: tuple[ClickHouseConfig, ClickHouseExecutor] | None = None
 
+    def dataset_config() -> Config:
+        return replace(config, dataset=effective_dataset(config.dataset, store.dataset()))
+
     def scoring_config() -> Config:
-        return replace(config, clickhouse=merge_clickhouse(config.clickhouse, store.clickhouse()))
+        return replace(dataset_config(), clickhouse=merge_clickhouse(config.clickhouse, store.clickhouse()))
 
     def scoring_executor(clickhouse: ClickHouseConfig) -> Executor:
         if executor_factory is not ClickHouseExecutor:
@@ -99,7 +103,7 @@ def create_app(
             return cached_executor[1]
 
     manager = JobManager(
-        config, root, redact=redact, system_factory=system_factory, executor_factory=scoring_executor,
+        dataset_config, root, redact=redact, system_factory=system_factory, executor_factory=scoring_executor,
         snapshots_dir=snapshots, scoring_config=scoring_config, settings_store=store,
     )
 
@@ -124,7 +128,7 @@ def create_app(
 
     def current_dataset_hash() -> str | None:
         try:
-            return dataset_hash(config.dataset.path)
+            return dataset_hash(dataset_config().dataset.path)
         except (ConfigError, OSError):
             return None
 
@@ -155,7 +159,8 @@ def create_app(
         return read_object(artifact(path, "job.json")) or legacy_job(path, summary, run_meta)
 
     def scoped_items(run_meta: Record | None, job: Job | None) -> list[GoldenItem]:
-        items, errors = load_dataset(config.dataset.path, config.dataset.field_map)
+        dataset = dataset_config().dataset
+        items, errors = load_dataset(dataset.path, dataset.field_map)
         if errors:
             raise HTTPException(422, f"Golden dataset has {len(errors)} error(s). {errors[0]}")
         metadata = run_meta or {}
@@ -195,6 +200,10 @@ def create_app(
     async def invalid_config(_: Request, exc: ConfigError | SnapshotError) -> JSONResponse:
         return JSONResponse({"detail": mask_secrets(str(exc), redact=credential_pattern())}, status_code=422)
 
+    @app.exception_handler(DatasetUnavailable)
+    async def unavailable_dataset(_: Request, exc: DatasetUnavailable) -> JSONResponse:
+        return reply({"detail": str(exc), "settings_url": "#/settings"}, status_code=422)
+
     @app.exception_handler(SettingsEntryNotFound)
     @app.exception_handler(ItemNotFound)
     async def missing_entry(_: Request, exc: SettingsEntryNotFound | ItemNotFound) -> JSONResponse:
@@ -215,9 +224,7 @@ def create_app(
 
     @app.get("/api/setup")
     def setup() -> JSONResponse:
-        items, errors = load_dataset(config.dataset.path, config.dataset.field_map)
-        if errors:
-            raise HTTPException(422, f"Golden dataset has {len(errors)} error(s). {errors[0]}")
+        items = benchmark_items(dataset_config())
         difficulties = Counter(item.difficulty for item in items)
         order = order_difficulties(difficulties, config.scoring.difficulty_weights)
         systems = []
@@ -269,11 +276,14 @@ def create_app(
         ves_enabled = body.get("ves_enabled")
         if "ves_enabled" in body and type(ves_enabled) is not bool:
             raise HTTPException(422, "ves_enabled must be a boolean")
+        effective = dataset_config()
         if "spec" in body:
             if body.keys() - {"spec", "run_name", "run_id", "ves_enabled"}:
                 raise HTTPException(422, "Submit either a run spec or a configured system")
             try:
-                prepared = await prepare_run(config, store, body["spec"], body.get("run_name"))
+                prepared = await prepare_run(effective, store, body["spec"], body.get("run_name"))
+            except DatasetUnavailable:
+                raise
             except (ConfigError, MCPError) as exc:
                 return reply({"detail": str(exc)}, status_code=400)
             system = prepared.system.name
@@ -296,6 +306,7 @@ def create_app(
             raise HTTPException(422, "run_id must be a string")
         if options.prepared is not None and public(run_id, asdict(options.prepared.system)) != run_id:
             raise HTTPException(422, "Choose a run ID that does not contain credentials")
+        items = benchmark_items(effective)
         path = run_path(root, run_id)
         if (job := manager.jobs.get(run_id)) is not None and job.status in ACTIVE:
             raise HTTPException(409, "Run already has an active job")
@@ -321,7 +332,7 @@ def create_app(
                 pattern = secret_pattern([config_values, *store.redaction_sources()])
             if not options.resume:
                 pin_prompt(
-                    prepared.system if prepared is not None else system_config, store, benchmark_items(config),
+                    prepared.system if prepared is not None else system_config, store, items,
                     path, pattern, initial=initial,
                 )
             job = manager.enqueue(path, system, options)
@@ -485,15 +496,25 @@ def create_app(
         def status() -> Record:
             snapshot = load_current(snapshots)
             if snapshot is None:
-                return {"snapshot": None, "covered_ids": [], "issues": []}
+                return {"snapshot": None, "covered_ids": [], "issues": [], "different_gold": False}
             manifest = {key: value for key, value in snapshot.manifest.items() if key != "items"}
-            items = benchmark_items(config)
-            covered = snapshot.matching_ids(items, successful_only=True)
+            different_gold = False
+            covered_ids = []
+            try:
+                dataset = dataset_config().dataset
+                different_gold = Path(manifest["dataset_path"]).resolve() != Path(dataset.path)
+                current = read_dataset(dataset.path, dataset.field_map)
+                different_gold |= current.digest != manifest["dataset_hash"]
+                if not current.errors:
+                    covered = snapshot.matching_ids(current.items, successful_only=True)
+                    covered_ids = [item.id for item in current.items if item.id in covered]
+            except ConfigError:
+                pass
             issues = [
                 {key: item[key] for key in ("id", "warnings", "ok", "error")}
                 for item in snapshot.manifest["items"] if item["warnings"] or not item["ok"]
             ]
-            return {"snapshot": manifest, "covered_ids": [item.id for item in items if item.id in covered], "issues": issues}
+            return {"snapshot": manifest, "covered_ids": covered_ids, "issues": issues, "different_gold": different_gold}
 
         payload = await asyncio.to_thread(status)
         job = manager.snapshot_job
@@ -532,8 +553,11 @@ def create_app(
             row = read_item(path, "predictions.jsonl", qid)
             if row is None and summary is not None and not in_progress:
                 raise HTTPException(404, "Question result not found")
-            items = (load_dataset(config.dataset.path, config.dataset.field_map)[0] if row is not None
-                     else scoped_items(run_meta, job))
+            if row is not None:
+                dataset = dataset_config().dataset
+                items, _ = load_dataset(dataset.path, dataset.field_map)
+            else:
+                items = scoped_items(run_meta, job)
             if (gold := next((item for item in items if item.id == qid), None)) is not None:
                 row = row or {"id": qid}
                 row.update(question=gold.question, difficulty=gold.difficulty, db_host=gold.db_host,
@@ -624,10 +648,10 @@ def create_app(
         return FileResponse(_STATIC / "index.html")
 
     app.mount("/static", StaticFiles(directory=_STATIC), name="static")
-    app.include_router(settings_routes(store, config, directory, reply, scoring_executor))
-    app.include_router(prompt_routes(store, config, tuple({root, Path("runs").resolve()}), reply))
+    app.include_router(settings_routes(store, config, dataset_config, directory, reply, scoring_executor))
+    app.include_router(prompt_routes(store, config, dataset_config, tuple({root, Path("runs").resolve()}), reply))
     app.include_router(golden_routes(
-        GoldenEditor(config.dataset, store.path.with_name("golden-edits.jsonl"),
+        GoldenEditor(lambda: dataset_config().dataset, store.path.with_name("golden-edits.jsonl"),
                      list(config.scoring.difficulty_weights)),
         root, snapshots, manager, scoring_config, scoring_executor, credential_pattern,
     ))
