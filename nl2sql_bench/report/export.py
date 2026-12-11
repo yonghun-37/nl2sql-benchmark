@@ -36,10 +36,13 @@ def _flat_row(row: Record) -> Record:
     return dict(_flatten(row))
 
 
-def _results(runs: Sequence[Run]) -> Iterator[Record]:
+def _results(runs: Sequence[Run], include_previews: bool) -> Iterator[Record]:
     for run in runs:
         for row in run.results.values():
-            masked = mask_secrets({**row, "run_id": run.run_id, "system": run.system},
+            fields = row if include_previews else {
+                key: value for key, value in row.items() if key not in {"gold_preview", "pred_preview"}
+            }
+            masked = mask_secrets({**fields, "run_id": run.run_id, "system": run.system},
                                   label_maps={"tool_calls_by_name"})
             tool_counts = row.get("tool_calls_by_name")
             if isinstance(tool_counts, dict):
@@ -201,7 +204,9 @@ def _publish_csv(staged_results: Path, staged_summary: Path, results: Path, summ
         raise
 
 
-def export_runs(runs: Sequence[Run], fmt: ExportFormat, out: str | Path) -> list[Path]:
+def export_runs(
+    runs: Sequence[Run], fmt: ExportFormat, out: str | Path, *, include_previews: bool = False,
+) -> list[Path]:
     """Write scored results to the requested format and return the output paths."""
     output = Path(out)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -212,15 +217,15 @@ def export_runs(runs: Sequence[Run], fmt: ExportFormat, out: str | Path) -> list
             results = output.with_name(f"{prefix}_results.csv")
             summary = output.with_name(f"{prefix}_summary.csv")
             staged_results, staged_summary = stage / results.name, stage / summary.name
-            _write_csv(staged_results, list(_results(runs)), _RESULT_COLUMNS)
+            _write_csv(staged_results, list(_results(runs, include_previews)), _RESULT_COLUMNS)
             _write_csv(staged_summary, _summary_rows(runs), ("run_id", "system"))
             _publish_csv(staged_results, staged_summary, results, summary)
             return [results, summary]
         elif fmt == "xlsx":
-            _write_xlsx(stage / output.name, runs, list(_results(runs)))
+            _write_xlsx(stage / output.name, runs, list(_results(runs, include_previews)))
         elif fmt == "jsonl":
             with (stage / output.name).open("w", encoding="utf-8") as stream:
-                for row in _results(runs):
+                for row in _results(runs, include_previews):
                     stream.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
         else:
             raise ValueError(f"Unsupported export format: {fmt}")

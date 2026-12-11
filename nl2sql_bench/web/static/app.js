@@ -28,7 +28,7 @@ const markNames = {
 const reasons = {
   values: "값 불일치", row_count: "행 수 불일치", column_count: "열 수 불일치",
   order: "행 순서 불일치", pred_error: "예측 SQL 실행 오류", gold_error: "정답 SQL 실행 오류",
-  timeout: "시간 초과", no_sql: "SQL 미제출", generation: "SQL 생성 오류",
+  gold_missing: "스냅샷 정답 없음", timeout: "시간 초과", no_sql: "SQL 미제출", generation: "SQL 생성 오류",
 };
 const markPaths = {
   correct: "M15 4.5C20.5 4.4 22 9.5 20.4 14.6C19.1 19.4 13.5 21.3 8.9 19.9C4.7 18.7 3 14.6 4.5 10.6C6 6.3 10.7 4.1 15 4.5Z",
@@ -172,7 +172,7 @@ function markFor(cell, fallback = "missing") {
   if (!cell) return fallback;
   const reason = reasonFor(cell);
   if (reason === "no_sql") return "missing";
-  if (["gold_error", "pred_error", "timeout", "generation"].includes(reason)) return "error";
+  if (["gold_error", "gold_missing", "pred_error", "timeout", "generation"].includes(reason)) return "error";
   if (cell.ex === true) return "correct";
   if (cell.ex === false) return "wrong";
   if (cell.status === "ok" && fallback === "pending") return "generated";
@@ -694,7 +694,8 @@ async function download(ids, format, signal, button) {
   button.disabled = true;
   showMessage($("export-error"));
   try {
-    const response = await request(resultsURL("export", ids, {format}), {signal});
+    const include_previews = $("export-previews").checked;
+    const response = await request(resultsURL("export", ids, {format, include_previews}), {signal});
     const blob = await response.blob();
     if (signal.aborted) return;
     const url = URL.createObjectURL(blob);
@@ -725,9 +726,12 @@ async function compareView(ids, signal) {
     .map((run) => ({...run, label: systemCounts.get(run.system) > 1 ? run.label : run.system || run.run_id}))
     .sort((a, b) => (b.overall.benchmark_index ?? -1) - (a.overall.benchmark_index ?? -1));
   $("compare-count").append("실행 ", element("span", "num", count(leaders.length)), "개 비교");
+  const warnings = [];
   if (data.question_set_mismatch?.mismatch) {
-    showMessage($("compare-warning"), `실행마다 문항 세트가 다릅니다. 공통 문항은 ${count(data.question_set_mismatch.common_count)}개입니다.`);
+    warnings.push(`실행마다 문항 세트가 다릅니다. 공통 문항은 ${count(data.question_set_mismatch.common_count)}개입니다.`);
   }
+  if (data.snapshot_mismatch) warnings.push("실행마다 사용한 정답 스냅샷이 다릅니다.");
+  showMessage($("compare-warning"), warnings.join(" "));
   for (const format of ["xlsx", "csv"]) {
     const button = $(`export-${format}`);
     button.addEventListener("click", () => void download(ids, format, signal, button));
@@ -802,6 +806,40 @@ function sqlColumn(title, source, execution, tokens, common) {
   return section;
 }
 
+function previewTable(title, preview) {
+  const section = element("section");
+  section.append(element("h4", "", title));
+  if (!preview?.rows?.length || !preview.columns?.length) {
+    section.append(element("p", "muted", preview ? "결과 행이 없습니다." : "미리보기가 없습니다."));
+    return section;
+  }
+  const scroll = element("div", "table-scroll preview-scroll");
+  scroll.tabIndex = 0;
+  scroll.setAttribute("role", "region");
+  scroll.setAttribute("aria-label", title);
+  const table = element("table");
+  const heading = table.createTHead().insertRow();
+  preview.columns.forEach((name, index) => {
+    const cell = element("th", "", name);
+    cell.scope = "col";
+    if (preview.column_types?.[index]) cell.append(element("small", "muted", preview.column_types[index]));
+    heading.append(cell);
+  });
+  const body = table.createTBody();
+  for (const [rowIndex, values] of preview.rows.entries()) {
+    const row = body.insertRow();
+    for (const [columnIndex, value] of values.entries()) {
+      const cell = row.insertCell();
+      const different = preview.differences?.[rowIndex]?.[columnIndex] === true;
+      cell.append(element("span", different ? "preview-difference" : "", value ?? "NULL"));
+      if (different) cell.append(element("span", "sr-only", " (값 불일치)"));
+    }
+  }
+  scroll.append(table);
+  section.append(scroll);
+  return section;
+}
+
 function populateDetail(item, mark, reason) {
   const body = $("detail-body");
   const context = [item.difficulty, item.db_host].filter(Boolean).join(" · ");
@@ -816,6 +854,16 @@ function populateDetail(item, mark, reason) {
   sql.append(sqlColumn("정답 SQL", gold, item.gold_exec, ...left),
     sqlColumn("예측 SQL", pred, item.pred_exec, ...right));
   body.append(sql);
+  if (item.gold_preview || item.pred_preview) {
+    const results = element("section");
+    results.setAttribute("aria-labelledby", "result-previews-heading");
+    const heading = element("h3", "", "결과 미리보기");
+    heading.id = "result-previews-heading";
+    const pair = element("div", "sql-pair preview-pair");
+    pair.append(previewTable("정답 결과", item.gold_preview), previewTable("예측 결과", item.pred_preview));
+    results.append(heading, pair);
+    body.append(results);
+  }
   if (item.error) body.append(element("p", "message error", item.error));
   const tools = element("section");
   tools.append(element("h3", "", "툴 호출"));

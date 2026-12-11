@@ -20,6 +20,7 @@ METRIC_FIELDS = (
 ITEM_FIELDS = (
     "id", "question", "difficulty", "db_host", "gold_sql", "pred_sql", "status", "gold_exec",
     "pred_exec", "mismatch_reason", "ex", "valid_sql", "em_norm", "error",
+    "gold_from", "gold_preview", "pred_preview",
 )
 
 
@@ -155,6 +156,7 @@ def compare_runs(runs: Sequence[Run], ids: Sequence[str]) -> Record:
         "leaderboard": leaderboard, "by_difficulty": by_difficulty, "mismatch_reasons": mismatch_reasons,
         "difficulties": order_difficulties(observed, (name for run in runs for name in run.difficulty_order)),
         "matrix": list(matrix.values()),
+        "snapshot_mismatch": len({run.meta.get("snapshot_id") for run in runs}) > 1,
         "question_set_mismatch": {
             "mismatch": any(questions != common for questions in question_sets),
             "common_count": len(common),
@@ -166,7 +168,7 @@ def compare_runs(runs: Sequence[Run], ids: Sequence[str]) -> Record:
 def _outcome(row: Record | None) -> str:
     if row is None or row.get("mismatch_reason") == "no_sql":
         return "unsubmitted"
-    if row.get("mismatch_reason") in {"gold_error", "pred_error", "timeout"} or row.get("status") in {"error", "timeout"}:
+    if row.get("mismatch_reason") in {"gold_error", "gold_missing", "pred_error", "timeout"} or row.get("status") in {"error", "timeout"}:
         return "error"
     if row.get("status") == "no_sql":
         return "unsubmitted"

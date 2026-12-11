@@ -12,12 +12,13 @@ from uuid import uuid4
 from nl2sql_bench.config import Config, ConfigError, SystemConfig, load_config, mask_secrets, secret_pattern
 from nl2sql_bench.dataset import load_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
+from nl2sql_bench.gold.snapshot import create_snapshot, load_current, verify_snapshot
 from nl2sql_bench.pipeline.evaluate import evaluate
 from nl2sql_bench.pipeline.generate import generate
-from nl2sql_bench.questions import preset_list, question_presets
+from nl2sql_bench.questions import preset_list, question_presets, resolve_questions
 from nl2sql_bench.report.dashboard import build_dashboard
 from nl2sql_bench.report.export import export_runs
-from nl2sql_bench.report.load import load_runs
+from nl2sql_bench.report.load import Record, load_runs
 from nl2sql_bench.run_spec import benchmark_items, prepare_run
 from nl2sql_bench.scoring.metrics import order_difficulties
 from nl2sql_bench.settings import DEFAULT_SETTINGS_PATH, SettingsStore
@@ -67,6 +68,7 @@ def _build_parser() -> argparse.ArgumentParser:
     export.add_argument("--runs", nargs="+", required=True)
     export.add_argument("--format", choices=("csv", "xlsx", "jsonl"), required=True)
     export.add_argument("--out", required=True)
+    export.add_argument("--include-previews", action="store_true", help="Include database result samples")
 
     serve = commands.add_parser("serve", help="Serve the local benchmark web app")
     serve.add_argument("--config", required=True)
@@ -77,6 +79,19 @@ def _build_parser() -> argparse.ArgumentParser:
     presets = commands.add_parser("presets", help="List question presets and their question counts")
     presets.add_argument("--config", required=True)
     presets.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
+
+    gold = commands.add_parser("gold", help="Manage gold result snapshots")
+    gold_commands = gold.add_subparsers(dest="gold_command", required=True)
+    snapshot = gold_commands.add_parser("snapshot", help="Create and activate a gold snapshot")
+    snapshot.add_argument("--config", required=True)
+    selection = snapshot.add_mutually_exclusive_group()
+    selection.add_argument("--ids", help="Comma-separated question IDs")
+    selection.add_argument("--preset", help="Question preset name")
+    snapshot.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
+    verify = gold_commands.add_parser("verify", help="Compare the active snapshot to live results")
+    verify.add_argument("--config", required=True)
+    status = gold_commands.add_parser("status", help="Show the active snapshot and its issues")
+    status.add_argument("--config", help="Configuration for masking known credentials")
 
     return parser
 
@@ -230,11 +245,62 @@ def _mcp_tools(config_path: str, system_name: str) -> int:
     return 0
 
 
+def _print_snapshot(manifest: Record) -> None:
+    print(
+        f"Active snapshot: {manifest['snapshot_id']} ({manifest['created_at']})\n"
+        f"Items: {manifest['item_count']} · succeeded: {manifest['success_count']} · "
+        f"failed: {manifest['failure_count']} · with warnings: {manifest['warning_count']}"
+    )
+    for item in manifest["items"]:
+        if not item["ok"]:
+            print(f"  {item['id']}: {item['error'] or 'execution failed'}")
+        if item["warnings"]:
+            print(f"  {item['id']}: {', '.join(item['warnings'])}")
+
+
+def _gold(args: argparse.Namespace) -> int:
+    config = None
+    try:
+        if args.config is not None:
+            config = load_config(args.config)
+        redact = secret_pattern(asdict(config)) if config is not None else None
+        if args.gold_command == "status":
+            snapshot = load_current()
+            if snapshot is None:
+                print("No active gold snapshot")
+            else:
+                _print_snapshot(mask_secrets(snapshot.manifest, redact=redact))
+            return 0
+        assert config is not None
+        executor = ClickHouseExecutor(config.clickhouse)
+        if args.gold_command == "verify":
+            report = mask_secrets(verify_snapshot(config, executor), redact=redact)
+            print(f"Snapshot {report['snapshot_id']}: checked {report['checked']}, changed {len(report['changed'])}")
+            for item in report["changed"]:
+                print(f"  {item['id']}: {item['reason']}")
+            return 1 if report["changed"] else 0
+
+        ids = None
+        if args.preset is not None or args.ids is not None:
+            saved = SettingsStore(args.settings, args.config).load()["question_presets"] if args.preset else []
+            presets = question_presets(config.question_presets, saved)
+            questions = resolve_questions(benchmark_items(config), presets, {"ids": args.ids, "preset": args.preset})
+            if questions.unknown_ids:
+                raise ConfigError("Snapshot selection contains unknown question IDs")
+            ids = questions.ids
+        _print_snapshot(mask_secrets(create_snapshot(config, executor, ids=ids), redact=redact))
+    except (OSError, ValueError) as exc:
+        redact = secret_pattern(asdict(config)) if config is not None else None
+        print(f"Gold snapshot command failed. {mask_secrets(str(exc), redact=redact)}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _report(args: argparse.Namespace) -> int:
     try:
         runs = load_runs(args.runs)
         paths = [build_dashboard(runs, args.out)] if args.command == "report" else export_runs(
-            runs, args.format, args.out,
+            runs, args.format, args.out, include_previews=args.include_previews,
         )
     except (OSError, ValueError) as exc:
         print(f"{args.command.capitalize()} failed. {exc}", file=sys.stderr)
@@ -278,6 +344,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _serve(args)
     if args.command == "presets":
         return _presets(args)
+    if args.command == "gold":
+        return _gold(args)
 
     return _report(args)
 

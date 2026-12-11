@@ -11,10 +11,23 @@ from nl2sql_bench.types import ExecResult
 
 type _Row = tuple[Hashable, ...]
 type _ColumnSignature = frozenset[tuple[Hashable, int]]
+type _Permutation = tuple[int, ...]
 
 
 def _signatures(columns: Sequence[_Row]) -> list[_ColumnSignature]:
     return [frozenset(Counter(column).items()) for column in columns]
+
+
+def _column_alignment(
+    gold: Sequence[Hashable], pred: Sequence[Hashable],
+) -> _Permutation:
+    available: dict[Hashable, deque[int]] = defaultdict(deque)
+    for index, value in enumerate(pred):
+        available[value].append(index)
+    matched = [available[value].popleft() if available[value] else None for value in gold]
+    used = set(matched)
+    remaining = iter(index for index in range(len(pred)) if index not in used)
+    return tuple(next(remaining) if index is None else index for index in matched)
 
 
 def _match_unordered(
@@ -22,31 +35,34 @@ def _match_unordered(
     pred_rows: Sequence[_Row],
     gold_columns: Sequence[_Row],
     pred_columns: Sequence[_Row],
-) -> bool:
+) -> _Permutation | None:
     gold_signatures = _signatures(gold_columns)
     pred_signatures = _signatures(pred_columns)
     if Counter(gold_signatures) != Counter(pred_signatures):
-        return False
+        return None
 
     available: dict[_ColumnSignature, deque[int]] = defaultdict(deque)
     for index, signature in enumerate(pred_signatures):
         available[signature].append(index)
     candidates = [tuple(available[signature]) for signature in gold_signatures]
-    permutation = [available[signature].popleft() for signature in gold_signatures]
+    permutation = _column_alignment(gold_signatures, pred_signatures)
     if Counter(gold_rows) == Counter(tuple(row[index] for index in permutation) for row in pred_rows):
-        return True
+        return permutation
 
     if len(gold_columns) > 8 or all(len(options) == 1 for options in candidates):
-        return False
+        return None
 
     # Reject partial permutations as soon as their projected rows do not match.
     search_order = sorted(range(len(gold_columns)), key=lambda index: len(candidates[index]))
     gold_projections: dict[int, Counter[_Row]] = {}
 
-    def search(pred_indices: tuple[int, ...]) -> bool:
+    def search(pred_indices: _Permutation) -> _Permutation | None:
         depth = len(pred_indices)
         if depth == len(search_order):
-            return True
+            aligned = [0] * depth
+            for gold_index, pred_index in zip(search_order, pred_indices, strict=True):
+                aligned[gold_index] = pred_index
+            return tuple(aligned)
         if depth not in gold_projections:
             gold_projection = (gold_columns[index] for index in search_order[: depth + 1])
             gold_projections[depth] = Counter(zip(*gold_projection))
@@ -58,9 +74,10 @@ def _match_unordered(
             seen_columns.add(column)
             extended = (*pred_indices, index)
             pred_projection = (pred_columns[chosen] for chosen in extended)
-            if Counter(zip(*pred_projection)) == gold_projections[depth] and search(extended):
-                return True
-        return False
+            if Counter(zip(*pred_projection)) == gold_projections[depth]:
+                if (match := search(extended)) is not None:
+                    return match
+        return None
 
     return search(())
 
@@ -83,7 +100,7 @@ def _has_fraction(value: Hashable) -> bool:
     return isinstance(value, Decimal) and value.is_finite()
 
 
-def _values_close(left: Hashable, right: Hashable, tolerance: float) -> bool:
+def values_close(left: Hashable, right: Hashable, tolerance: float) -> bool:
     if left == right:
         return True
     if isinstance(left, tuple) and isinstance(right, tuple):
@@ -102,13 +119,13 @@ def _values_close(left: Hashable, right: Hashable, tolerance: float) -> bool:
 
 def _sequences_close(left: Sequence[Hashable], right: Sequence[Hashable], tolerance: float) -> bool:
     return len(left) == len(right) and all(
-        _values_close(a, b, tolerance) for a, b in zip(left, right)
+        values_close(a, b, tolerance) for a, b in zip(left, right)
     )
 
 
 def _match_with_tolerance(
     gold_rows: Sequence[_Row], pred_rows: Sequence[_Row], ordered: bool, tolerance: float
-) -> bool:
+) -> _Permutation | None:
     gold_columns = list(zip(*gold_rows))
     pred_columns = list(zip(*pred_rows))
     gold_signatures = gold_columns if ordered else [tuple(sorted(column, key=_sort_key)) for column in gold_columns]
@@ -118,7 +135,7 @@ def _match_with_tolerance(
         for gold in gold_signatures
     ]
     if any(not options for options in candidates):
-        return False
+        return None
 
     gold_fractions = [any(map(_has_fraction, column)) for column in gold_columns]
     pred_fractions = [any(map(_has_fraction, column)) for column in pred_columns]
@@ -144,22 +161,22 @@ def _match_with_tolerance(
         for slot in sorted(range(len(candidates)), key=lambda index: len(candidates[index])):
             index = next((index for index in candidates[slot] if index in available), None)
             if index is None:
-                return False
+                return None
             permutation[slot] = index
             available.remove(index)
-        return rows_match(permutation)
+        return tuple(permutation) if rows_match(permutation) else None
 
-    def search(indices: tuple[int, ...]) -> bool:
+    def search(indices: _Permutation) -> _Permutation | None:
         if len(indices) == len(candidates):
-            return rows_match(indices)
+            return indices if rows_match(indices) else None
         seen_columns: set[_Row] = set()
         for index in candidates[len(indices)]:
             column = pred_columns[index]
             if index not in indices and column not in seen_columns:
                 seen_columns.add(column)
-                if search((*indices, index)):
-                    return True
-        return False
+                if (match := search((*indices, index))) is not None:
+                    return match
+        return None
 
     return search(())
 
@@ -168,16 +185,26 @@ def compare(
     gold: ExecResult, pred: ExecResult, ordered: bool, cfg: ScoringConfig
 ) -> tuple[bool, str | None]:
     """Compare results by values, ignoring column aliases and allowing permutations."""
+    ex, reason, _ = compare_with_alignment(gold, pred, ordered, cfg)
+    return ex, reason
+
+
+def compare_with_alignment(
+    gold: ExecResult, pred: ExecResult, ordered: bool, cfg: ScoringConfig
+) -> tuple[bool, str | None, _Permutation | None]:
+    """Include the prediction column indices in gold column order when comparable."""
     if not gold.ok:
-        return False, "gold_error"
+        return False, "gold_missing" if gold.error_type == "gold_missing" else "gold_error", None
     if not pred.ok:
-        return False, "timeout" if pred.error_type == "timeout" else "pred_error"
+        return False, "timeout" if pred.error_type == "timeout" else "pred_error", None
     if len(gold.columns) != len(pred.columns):
-        return False, "column_count"
+        return False, "column_count", None
     if len(gold.rows) != len(pred.rows):
-        return False, "row_count"
+        alignment = (_column_alignment(gold.columns, pred.columns)
+                     if Counter(gold.columns) == Counter(pred.columns) else None)
+        return False, "row_count", alignment
     if not gold.rows or not gold.columns:
-        return True, None
+        return True, None, None
 
     require_resolved(cfg.float_tol)
     tolerance = float(cfg.float_tol)
@@ -188,20 +215,20 @@ def compare(
 
     # A column's full sequence disambiguates identical multisets for ordered results.
     if ordered and Counter(gold_columns) == Counter(pred_columns):
-        return True, None
+        return True, None, _column_alignment(gold_columns, pred_columns)
     unordered_match = _match_unordered(gold_rows, pred_rows, gold_columns, pred_columns)
-    if unordered_match and not ordered:
-        return True, None
+    if unordered_match is not None and not ordered:
+        return True, None, unordered_match
 
     if tolerance:
         gold_exact = [tuple(normalize_value(value, 0) for value in row) for row in gold.rows]
         pred_exact = [tuple(normalize_value(value, 0) for value in row) for row in pred.rows]
         if any(map(_has_fraction, gold_exact)) or any(map(_has_fraction, pred_exact)):
-            if ordered and _match_with_tolerance(gold_exact, pred_exact, True, tolerance):
-                return True, None
-            if not unordered_match:
+            if ordered and (match := _match_with_tolerance(gold_exact, pred_exact, True, tolerance)) is not None:
+                return True, None, match
+            if unordered_match is None:
                 unordered_match = _match_with_tolerance(gold_exact, pred_exact, False, tolerance)
 
-    if unordered_match:
-        return (False, "order") if ordered else (True, None)
-    return False, "values"
+    if unordered_match is not None:
+        return (False, "order", unordered_match) if ordered else (True, None, unordered_match)
+    return False, "values", _column_alignment(_signatures(gold_columns), _signatures(pred_columns))

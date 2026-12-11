@@ -12,3 +12,4 @@ __pycache__/
 build/
 dist/
 .codex-logs/
+/gold_snapshots/

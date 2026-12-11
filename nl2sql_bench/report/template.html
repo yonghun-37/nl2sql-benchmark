@@ -129,6 +129,7 @@
         <h2 id="leaderboard-title">리더보드</h2>
         <p class="hint">Benchmark Index 순 · EX 괄호 안은 Wilson 95% 신뢰구간</p>
       </div>
+      <p id="snapshot-warning" class="hint" hidden>실행마다 사용한 정답 스냅샷이 다릅니다.</p>
       <div class="table-scroll" role="region" aria-labelledby="leaderboard-title" tabindex="0">
         <table>
           <thead>
@@ -219,7 +220,7 @@
     const palette = ["#2454ac", "#078075", "#a7520a", "#8544a2", "#b8375c",
       "#306a90", "#617b25", "#946000", "#6c63ad", "#9c415a"];
     const reasons = new Map([
-      ["pred_error", "예측 SQL 오류"], ["gold_error", "정답 SQL 오류"], ["row_count", "행 수 불일치"],
+      ["pred_error", "예측 SQL 오류"], ["gold_error", "정답 SQL 오류"], ["gold_missing", "스냅샷 정답 없음"], ["row_count", "행 수 불일치"],
       ["values", "값 불일치"], ["column_count", "열 수 불일치"], ["order", "순서 불일치"],
       ["timeout", "시간 초과"], ["no_sql", "SQL 없음"]
     ]);
@@ -594,6 +595,7 @@
     }
     byId("previous").addEventListener("click", () => { page--; renderMatrix(); });
     byId("next").addEventListener("click", () => { page++; renderMatrix(); });
+    byId("snapshot-warning").hidden = new Set(runs.map(run => run.snapshot_id ?? null)).size < 2;
     renderLeaderboard();
     renderDifficulty();
     renderMismatches();

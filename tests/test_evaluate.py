@@ -117,7 +117,7 @@ def test_evaluate_writes_results_and_exact_metrics(
     overall = metrics["overall"]
     assert overall["ex_ci_95"] == pytest.approx([0.11762077423264783, 0.769275718723987])
     assert overall | {"ex_ci_95": None} == {
-        "items": 6, "scored": 5, "gold_errors": 1, "ex": 0.4, "ex_ci_95": None,
+        "items": 6, "scored": 5, "gold_errors": 1, "gold_missing": 0, "ex": 0.4, "ex_ci_95": None,
         "valid_sql_rate": 4 / 6, "em_norm": 1 / 6,
         "latency_ms": {"p50": 30, "p90": 46, "mean": 30},
         "input_tokens": {"sum": 150, "mean": 25}, "output_tokens": {"sum": 15, "mean": 2.5},

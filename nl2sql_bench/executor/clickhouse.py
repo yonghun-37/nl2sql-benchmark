@@ -117,4 +117,7 @@ class ClickHouseExecutor:
             return ExecResult(
                 False, ms=elapsed_ms(), error="ClickHouse exceeded max_result_rows", error_type="pred_error"
             )
-        return ExecResult(True, columns=result.column_names, rows=rows, ms=elapsed_ms())
+        return ExecResult(
+            True, columns=result.column_names, rows=rows, ms=elapsed_ms(),
+            column_types=tuple(column.name for column in result.column_types),
+        )

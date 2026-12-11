@@ -6,9 +6,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
 from typing import Literal
+from uuid import uuid4
 
 from nl2sql_bench.config import ClickHouseConfig, Config, ConfigError, mask_secrets, secret_pattern
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor, Executor
+from nl2sql_bench.gold.snapshot import DEFAULT_SNAPSHOTS_DIR, SnapshotCancelled, SnapshotError, create_snapshot
 from nl2sql_bench.pipeline.evaluate import EvaluationCancelled, EvaluationError, evaluate
 from nl2sql_bench.pipeline.generate import GenerationError, SystemFactory, generate
 from nl2sql_bench.report.load import Record
@@ -48,10 +50,13 @@ class Job:
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     cancel_requested: Event = field(default_factory=Event)
     generation_task: asyncio.Task[Path] | None = None
+    snapshot: bool = False
 
     def record(self) -> Record:
         return {
-            "run_id": self.directory.name, "system": self.system, "job_status": self.status,
+            **({"job_id": self.directory.name} if self.snapshot else
+               {"run_id": self.directory.name, "system": self.system}),
+            "job_status": self.status,
             "queued_at": self.queued_at, "started_at": self.started_at, "finished_at": self.finished_at,
             "error": self.error,
         }
@@ -71,6 +76,7 @@ class JobManager:
     def __init__(
         self, config: Config, runs_dir: Path, *, redact: re.Pattern[str] | None = None,
         system_factory: SystemFactory | None = None, executor_factory: ExecutorFactory = ClickHouseExecutor,
+        snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR,
     ) -> None:
         self.config = config
         self.runs_dir = runs_dir
@@ -78,6 +84,8 @@ class JobManager:
         self.system_factory = system_factory
         self.executor_factory = executor_factory
         self.jobs: dict[str, Job] = {}
+        self.snapshots_dir = snapshots_dir
+        self.snapshot_job: Job | None = None
         self._queue: asyncio.Queue[Job | None]
         self._worker: asyncio.Task[None] | None = None
         self._stopping = False
@@ -93,13 +101,17 @@ class JobManager:
                 record.update(job_status="interrupted", finished_at=_now())
                 write_job(directory, mask_secrets(record, redact=self.redact))
         self.jobs.clear()
+        self.snapshot_job = None
         self._stopping = False
         self._queue = asyncio.Queue()
         self._worker = asyncio.create_task(self._work())
 
     async def stop(self) -> None:
         self._stopping = True
-        for job in self.jobs.values():
+        jobs = list(self.jobs.values())
+        if self.snapshot_job is not None:
+            jobs.append(self.snapshot_job)
+        for job in jobs:
             if job.status in ACTIVE:
                 self._request_cancel(job, "interrupted")
         self._queue.put_nowait(None)
@@ -110,6 +122,12 @@ class JobManager:
         job = Job(directory, system, generation)
         write_job(directory, mask_secrets(job.record(), redact=self.redact))
         self.jobs[directory.name] = job
+        self._queue.put_nowait(job)
+        return job
+
+    def enqueue_snapshot(self) -> Job:
+        job = Job(self.snapshots_dir / uuid4().hex, None, None, snapshot=True)
+        self.snapshot_job = job
         self._queue.put_nowait(job)
         return job
 
@@ -132,7 +150,8 @@ class JobManager:
         self._persist(job)
 
     def _persist(self, job: Job) -> None:
-        write_job(job.directory, mask_secrets(job.record(), redact=self.redact))
+        if not job.snapshot:
+            write_job(job.directory, mask_secrets(job.record(), redact=self.redact))
         job.notify()
 
     async def _work(self) -> None:
@@ -150,44 +169,29 @@ class JobManager:
         job.status = "running"
         job.started_at = _now()
         self._persist(job)
+        options = job.generation
+        loop = asyncio.get_running_loop()
+
+        def progress(event: Record) -> None:
+            loop.call_soon_threadsafe(job.add_progress, event)
+
+        def executor() -> Executor:
+            return self.executor_factory(self.config.clickhouse)
+
         try:
-            options = job.generation
-            if options is not None:
-                assert job.system is not None
-                for name in ("run_meta.json", "predictions.jsonl", "traces"):
-                    artifact(job.directory, name)
-                job.generation_task = asyncio.create_task(generate(
-                    self.config, job.system, run_id=job.directory.name, runs_dir=self.runs_dir,
-                    resume=options.resume, limit=options.limit, difficulty=options.difficulty, ids=options.ids,
-                    on_progress=job.add_progress, system_factory=self.system_factory, reserved_run_dir=True,
-                    prepared=options.prepared,
-                ))
-                try:
-                    await job.generation_task
-                finally:
-                    job.generation_task = None
+            if job.snapshot:
+                def snapshot() -> None:
+                    create_snapshot(
+                        self.config, executor(), root=self.snapshots_dir,
+                        on_progress=progress, should_cancel=job.cancel_requested.is_set,
+                    )
 
-            if job.cancel_requested.is_set():
-                raise EvaluationCancelled
-            for name in ("run_meta.json", "predictions.jsonl", "summary.json", "results.jsonl"):
-                artifact(job.directory, name)
-            loop = asyncio.get_running_loop()
-
-            def progress(event: Record) -> None:
-                loop.call_soon_threadsafe(job.add_progress, event)
-
-            def score() -> Record:
-                return evaluate(
-                    self.config, job.directory, self.executor_factory(self.config.clickhouse),
-                    on_progress=progress, should_cancel=job.cancel_requested.is_set,
-                    prompt_in_run_only=True,
-                )
-
-            summary = await asyncio.to_thread(score)
-            job.system = summary["meta"]["system"] or job.system
-        except (asyncio.CancelledError, EvaluationCancelled):
+                await asyncio.to_thread(snapshot)
+            else:
+                await self._run_evaluation(job, executor, progress)
+        except (asyncio.CancelledError, EvaluationCancelled, SnapshotCancelled):
             self._finish(job, "interrupted" if self._stopping else "cancelled")
-        except (ConfigError, EvaluationError, GenerationError) as exc:
+        except (ConfigError, EvaluationError, GenerationError, SnapshotError) as exc:
             detail = mask_secrets(str(exc), redact=self.redact)
             if options is not None and options.prepared is not None:
                 detail = mask_secrets(detail, redact=secret_pattern(asdict(options.prepared.system)))
@@ -198,3 +202,37 @@ class JobManager:
             self._finish(job, "failed", "Benchmark failed. Check the system, dataset, and ClickHouse configuration.")
         else:
             self._finish(job, "done")
+
+    async def _run_evaluation(
+        self, job: Job, executor: Callable[[], Executor], progress: Callable[[Record], None],
+    ) -> None:
+        options = job.generation
+        if options is not None:
+            assert job.system is not None
+            for name in ("run_meta.json", "predictions.jsonl", "traces"):
+                artifact(job.directory, name)
+            job.generation_task = asyncio.create_task(generate(
+                self.config, job.system, run_id=job.directory.name, runs_dir=self.runs_dir,
+                resume=options.resume, limit=options.limit, difficulty=options.difficulty, ids=options.ids,
+                on_progress=job.add_progress, system_factory=self.system_factory, reserved_run_dir=True,
+                prepared=options.prepared,
+            ))
+            try:
+                await job.generation_task
+            finally:
+                job.generation_task = None
+
+        if job.cancel_requested.is_set():
+            raise EvaluationCancelled
+        for name in ("run_meta.json", "predictions.jsonl", "summary.json", "results.jsonl"):
+            artifact(job.directory, name)
+
+        def score() -> Record:
+            return evaluate(
+                self.config, job.directory, executor(),
+                on_progress=progress, should_cancel=job.cancel_requested.is_set,
+                prompt_in_run_only=True, snapshots_dir=self.snapshots_dir,
+            )
+
+        summary = await asyncio.to_thread(score)
+        job.system = summary["meta"]["system"] or job.system

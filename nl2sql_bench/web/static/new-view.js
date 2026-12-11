@@ -2,6 +2,7 @@ import {
   $, button, checkLabel, count, element, errorText, get, option, post, settingsURL,
   showMessage, toolChoices, verify, verifyError,
 } from "./ui.js";
+import {snapshotDate} from "./gold-view.js";
 import {questionPicker} from "./question-picker.js";
 
 function modelPicker(connections, saved, signal, onChange) {
@@ -341,10 +342,11 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
   const runName = $("run-name");
   const start = $("start-run");
   const message = $("form-error");
-  const [setup, connections, servers, defaults, prompts, presets, saved] = await Promise.all([
+  const [setup, connections, servers, defaults, prompts, presets, saved, initialGold] = await Promise.all([
     get("/api/setup", signal), get(settingsURL("connections"), signal), get(settingsURL("mcp"), signal),
     get("/api/settings/defaults", signal), get("/api/prompts", signal), get("/api/questions/presets", signal),
     rerun ? get(`/api/runs/${encodeURIComponent(rerun)}/spec`, signal) : null,
+    get("/api/gold", signal).catch(() => null),
   ]);
   if (signal.aborted) return;
   $("setup-summary").textContent = `골든셋 ${count(setup.dataset.total)}문항`;
@@ -364,6 +366,8 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
   timeout.addEventListener("input", checkTimeout);
   checkTimeout();
 
+  let gold = initialGold;
+  let covered = new Set(gold?.covered_ids ?? []);
   let model;
   let mcp = [];
   let mcpInvalid = false;
@@ -372,6 +376,22 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
   let unknownQuestions = false;
   let customName = false;
   let submitting = false;
+
+  function goldBasis() {
+    if (!gold) return "정답 기준을 확인할 수 없습니다. 설정에서 정답 스냅샷 상태를 확인하세요.";
+    if (gold.gold_source === "live") return "정답 기준 · 정답 쿼리를 매번 실행합니다.";
+    if (["queued", "running"].includes(gold.job?.job_status)) {
+      return "스냅샷을 만드는 중입니다. 채점을 시작할 때 활성 스냅샷을 사용합니다.";
+    }
+    if (!gold.snapshot) {
+      return gold.gold_source === "snapshot"
+        ? "활성 스냅샷이 없습니다. 설정에서 스냅샷을 만들면 채점할 수 있습니다."
+        : "정답 쿼리를 매번 실행합니다. 설정에서 스냅샷을 만들면 채점이 빨라집니다.";
+    }
+    const selected = questions?.ids ?? [];
+    const hits = selected.filter((id) => covered.has(id)).length;
+    return `정답 기준 · 스냅샷 ${snapshotDate(gold.snapshot.created_at)} (${count(hits)}/${count(selected.length)}문항)`;
+  }
 
   function updateSummary() {
     const serversByID = new Map(servers.map((entry) => [entry.id, entry.name]));
@@ -389,8 +409,32 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
       row.append(element("dt", "", label), element("dd", "", value));
       return row;
     }));
+    $("gold-basis").textContent = goldBasis();
     start.disabled = submitting || !model || mcpInvalid || !questions?.ids.length || unknownQuestions || !$("prompt").value;
   }
+
+  const goldBasisLine = $("gold-basis");
+  let refreshingGold = false;
+  async function refreshGoldBasis() {
+    if (refreshingGold || signal.aborted) return;
+    refreshingGold = true;
+    try {
+      gold = await get("/api/gold", signal);
+      covered = new Set(gold.covered_ids);
+      goldBasisLine.textContent = goldBasis();
+    } catch {
+      // The existing summary remains available when the status refresh fails.
+    } finally {
+      refreshingGold = false;
+    }
+  }
+
+  const observeBasis = new IntersectionObserver(([entry]) => {
+    if (entry.isIntersecting) void refreshGoldBasis();
+  });
+  observeBasis.observe(goldBasisLine);
+  signal.addEventListener("abort", () => observeBasis.disconnect(), {once: true});
+  window.addEventListener("focus", refreshGoldBasis, {signal});
 
   fields.disabled = false;
   const updatePrompt = promptPicker(prompts, defaults, saved?.prompt, signal, updateSummary);

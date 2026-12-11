@@ -3,6 +3,8 @@ import {
   settingsURL, showMessage, toolChoices, verify, verifyError,
 } from "./ui.js";
 
+import {goldSettings} from "./gold-view.js";
+
 const catalogs = {connections: new Map(), mcp: new Map()};
 const envHint = "${ENV_NAME}으로 환경변수를 참조할 수 있습니다";
 
@@ -370,4 +372,5 @@ export async function settingsView(signal, query) {
   if (signal.aborted) return;
   $("main").replaceChildren($("settings-view").content.cloneNode(true));
   kinds.forEach((kind, index) => registry(kind, lists[index], signal, query.get("add") === kind));
+  void goldSettings(signal);
 }

@@ -47,3 +47,4 @@ class ExecResult:
     ms: float = 0.0
     error: str | None = None
     error_type: str | None = None
+    column_types: Sequence[str] = ()

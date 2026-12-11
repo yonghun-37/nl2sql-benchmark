@@ -519,3 +519,51 @@ def test_evaluate_imported_predictions_preserves_system_and_limits_prompt_lookup
     assert payload["job"]["system"] == "imported-system"
     expected = hashlib.sha256(b"synthetic imported prompt").hexdigest() if in_run else None
     assert payload["summary"]["meta"]["prompt_hash"] == expected
+
+
+def test_gold_snapshot_queues_with_runs_and_streams_progress(
+    paths: tuple[Path, Path], solver: Solver, tmp_path: Path,
+) -> None:
+    from nl2sql_bench.web.app import create_app
+
+    solver.hold.set()
+    app = create_app(
+        *paths, system_factory=solver.open, executor_factory=executor,
+        settings_path=tmp_path / "settings.json", snapshots_dir=tmp_path / "gold_snapshots",
+    )
+    with TestClient(app, base_url="http://localhost") as client:
+        assert client.get("/api/gold").json()["snapshot"] is None
+        assert client.post("/api/gold/snapshot").status_code == 403
+        post(client, "/api/runs", _DATA)
+        await_state(client, "run+one", "running")
+        snapshot_job = post(client, "/api/gold/snapshot")
+        assert snapshot_job["job_status"] == "queued"
+        assert client.post("/api/gold/snapshot", headers=_HEADERS).status_code == 409
+        solver.hold.clear()
+        with client.stream("GET", f"/api/gold/events/{snapshot_job['job_id']}") as response:
+            assert response.status_code == 200
+            stream = response.read().decode()
+            assert '"phase": "snapshot"' in stream and '"done": 2' in stream
+            assert '"job_status": "done"' in stream
+
+        status = client.get("/api/gold").json()
+        assert status["snapshot"]["item_count"] == 2
+        assert status["covered_ids"] == ["q1", "q/2"]
+        assert "rows" not in status["snapshot"]
+        verify = client.post("/api/gold/verify", headers=_HEADERS)
+        assert verify.status_code == 200 and verify.json()["changed"] == []
+        post(client, "/api/runs", {"system": "sample", "run_id": "with-snapshot"})
+        await_state(client, "with-snapshot", "done")
+        detail = client.get("/api/runs/with-snapshot/items/q1").json()
+        assert detail["gold_from"] == "snapshot"
+        assert detail["gold_preview"]["rows"] == [["1"]]
+        comparison = client.get("/api/compare", params={"runs": "run+one,with-snapshot"}).json()
+        assert comparison["snapshot_mismatch"] is True
+
+        for include in ("false", "true"):
+            response = client.get("/api/export", params={
+                "runs": "with-snapshot", "format": "csv", "include_previews": include,
+            })
+            assert response.status_code == 200
+            with ZipFile(BytesIO(response.content)) as archive:
+                assert (b"gold_preview.rows" in archive.read("benchmark_results.csv")) == (include == "true")

@@ -20,12 +20,13 @@ from fastapi.staticfiles import StaticFiles
 from nl2sql_bench.config import ConfigError, load_config, mask_secrets, secret_pattern
 from nl2sql_bench.dataset import dataset_hash, load_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
+from nl2sql_bench.gold.snapshot import DEFAULT_SNAPSHOTS_DIR, SnapshotError, load_current, verify_snapshot
 from nl2sql_bench.mcp_client import MCPError
 from nl2sql_bench.pipeline.evaluate import evaluation_items
 from nl2sql_bench.pipeline.generate import SystemFactory
 from nl2sql_bench.report.export import export_runs
 from nl2sql_bench.report.load import Record
-from nl2sql_bench.run_spec import prepare_run
+from nl2sql_bench.run_spec import benchmark_items, prepare_run
 from nl2sql_bench.scoring.metrics import order_difficulties
 from nl2sql_bench.settings import DEFAULT_SETTINGS_PATH, SettingsEntryNotFound, SettingsStore
 from nl2sql_bench.systems.base import system_prompt_path
@@ -65,14 +66,17 @@ def create_app(
     config_path: str | Path, runs_dir: str | Path = "runs", *,
     settings_path: str | Path = DEFAULT_SETTINGS_PATH,
     system_factory: SystemFactory | None = None, executor_factory: ExecutorFactory = ClickHouseExecutor,
+    snapshots_dir: str | Path = DEFAULT_SNAPSHOTS_DIR,
 ) -> FastAPI:
     config = load_config(config_path)
     config_values = asdict(config)
     store = SettingsStore(settings_path, config_path)
     redact = secret_pattern(config_values)
     root = Path(runs_dir).resolve()
+    snapshots = Path(snapshots_dir).resolve()
     manager = JobManager(
         config, root, redact=redact, system_factory=system_factory, executor_factory=executor_factory,
+        snapshots_dir=snapshots,
     )
 
     @asynccontextmanager
@@ -138,8 +142,9 @@ def create_app(
     async def invalid_path(_: Request, exc: InvalidRunPath) -> JSONResponse:
         return JSONResponse({"detail": str(exc)}, status_code=400)
 
+    @app.exception_handler(SnapshotError)
     @app.exception_handler(ConfigError)
-    async def invalid_config(_: Request, exc: ConfigError) -> JSONResponse:
+    async def invalid_config(_: Request, exc: ConfigError | SnapshotError) -> JSONResponse:
         return reply({"detail": str(exc)}, status_code=422)
 
     @app.exception_handler(SettingsEntryNotFound)
@@ -319,21 +324,11 @@ def create_app(
             raise HTTPException(404, "This run has no saved spec")
         return reply(spec, metadata)
 
-    @app.get("/api/runs/{run_id}/events")
-    async def events(run_id: str) -> StreamingResponse:
-        path = directory(run_id)
-        job = manager.jobs.get(run_id)
-        predictions = prediction_states(path)
-        if job is None:
-            summary, run_meta = read_metadata(path)
-            record = job_record(path, summary, run_meta)
-            history: list[Record] = []
-            sources = (summary, run_meta)
-        else:
-            record = job.record()
-            history = job.progress.copy()
-            sources = ()
-        snapshot = public({**record, "progress": history, "predictions": predictions}, *sources)
+    def job_stream(
+        job: Job | None, record: Record, *, extras: Record | None = None, sources: tuple[object, ...] = (),
+    ) -> StreamingResponse:
+        history = job.progress.copy() if job is not None else []
+        snapshot = public({**record, **(extras or {}), "progress": history}, *sources)
 
         async def stream() -> AsyncIterator[str]:
             yield _frame("snapshot", snapshot)
@@ -359,6 +354,55 @@ def create_app(
 
         return StreamingResponse(stream(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.get("/api/runs/{run_id}/events")
+    async def events(run_id: str) -> StreamingResponse:
+        path = directory(run_id)
+        job = manager.jobs.get(run_id)
+        summary, run_meta = read_metadata(path) if job is None else (None, None)
+        return job_stream(
+            job, job_record(path, summary, run_meta),
+            extras={"predictions": prediction_states(path)}, sources=(summary, run_meta),
+        )
+
+    @app.get("/api/gold")
+    async def gold_status() -> JSONResponse:
+        def status() -> Record:
+            snapshot = load_current(snapshots)
+            if snapshot is None:
+                return {"snapshot": None, "covered_ids": [], "issues": []}
+            manifest = {key: value for key, value in snapshot.manifest.items() if key != "items"}
+            items = benchmark_items(config)
+            covered = snapshot.matching_ids(items, successful_only=True)
+            issues = [
+                {key: item[key] for key in ("id", "warnings", "ok", "error")}
+                for item in snapshot.manifest["items"] if item["warnings"] or not item["ok"]
+            ]
+            return {"snapshot": manifest, "covered_ids": [item.id for item in items if item.id in covered], "issues": issues}
+
+        payload = await asyncio.to_thread(status)
+        job = manager.snapshot_job
+        return reply({
+            **payload, "gold_source": config.scoring.gold_source, "job": job.record() if job is not None else None,
+        })
+
+    @app.post("/api/gold/snapshot")
+    async def snapshot_gold() -> JSONResponse:
+        if manager.snapshot_job is not None and manager.snapshot_job.status in ACTIVE:
+            raise HTTPException(409, "A gold snapshot job is already queued or running")
+        job = manager.enqueue_snapshot()
+        return reply(job.record(), status_code=202)
+
+    @app.get("/api/gold/events/{job_id}")
+    async def gold_events(job_id: str) -> StreamingResponse:
+        job = manager.snapshot_job
+        if job is None or job.directory.name != job_id:
+            raise HTTPException(404, "Gold snapshot job not found")
+        return job_stream(job, job.record())
+
+    @app.post("/api/gold/verify")
+    def verify_gold() -> JSONResponse:
+        return reply(verify_snapshot(config, executor_factory(config.clickhouse), root=snapshots))
 
     @app.get("/api/runs/{run_id}/items/{qid:path}")
     @app.get("/api/runs/{run_id}/items")
@@ -402,12 +446,14 @@ def create_app(
         return reply(compare_runs(loaded, ids))
 
     @app.get("/api/export")
-    def export(runs: str, format: Literal["xlsx", "csv"], background_tasks: BackgroundTasks) -> FileResponse:
+    def export(
+        runs: str, format: Literal["xlsx", "csv"], background_tasks: BackgroundTasks, include_previews: bool = False,
+    ) -> FileResponse:
         loaded = read_report_runs(selected_runs(runs), config_values, *store.redaction_sources())
         temp_dir = TemporaryDirectory()
         try:
             temp = Path(temp_dir.name)
-            outputs = export_runs(loaded, format, temp / f"benchmark.{format}")
+            outputs = export_runs(loaded, format, temp / f"benchmark.{format}", include_previews=include_previews)
             if format == "csv":
                 download = temp / "benchmark.zip"
                 with ZipFile(download, "w", ZIP_DEFLATED) as zipped:

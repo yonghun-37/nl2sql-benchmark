@@ -49,6 +49,21 @@
       </div>
       <div id="settings-mcp"></div>
     </section>
+    <section class="section" aria-labelledby="gold-heading">
+      <h2 id="gold-heading">정답 스냅샷</h2>
+      <div class="form-stack gold-settings">
+        <p id="gold-summary" class="muted">활성 스냅샷을 확인하는 중입니다.</p>
+        <div class="actions">
+          <button class="button" id="make-gold" type="button" disabled>스냅샷 만들기</button>
+          <button class="button" id="verify-gold" type="button" disabled>데이터 고정 여부 확인</button>
+        </div>
+        <progress id="gold-progress" aria-label="스냅샷 생성 진행률" hidden></progress>
+        <p id="gold-status" role="status" hidden></p>
+        <p id="gold-error" class="error" role="alert" hidden></p>
+        <div id="gold-verify-results" hidden></div>
+        <div id="gold-issues" hidden></div>
+      </div>
+    </section>
   </template>
 
   <template id="new-view">
@@ -160,6 +175,7 @@
               <input id="run-name" type="text" autocomplete="off" placeholder="선택한 모델과 MCP 서버 이름으로 자동 생성">
             </div>
             <dl id="run-spec-summary" class="count-list"></dl>
+            <p id="gold-basis" class="muted">정답 기준을 확인하는 중입니다.</p>
             <p id="form-error" class="notice error" role="alert" tabindex="-1" hidden></p>
             <div class="form-actions"><button class="button primary" id="start-run" type="submit" disabled>평가 시작</button></div>
           </div>
@@ -197,6 +213,7 @@
         <p class="muted" id="compare-count"></p>
       </div>
       <div class="actions">
+        <label class="check-label"><input type="checkbox" id="export-previews"> 결과 미리보기 포함</label>
         <button class="button" id="export-xlsx" type="button">XLSX 내보내기</button>
         <button class="button" id="export-csv" type="button">CSV 내보내기</button>
       </div>

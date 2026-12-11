@@ -1,6 +1,6 @@
 # NL2SQL Benchmark
 
-사내 골든셋으로 자연어 질문에서 생성한 SQL을 평가한다. ClickHouse에서 정답 SQL과 예측 SQL을 실행해 결과를 비교하고, 여러 모델의 점수를 오프라인 HTML 대시보드와 CSV·XLSX·JSONL 파일로 확인할 수 있다. [설계 문서](DESIGN.md)
+사내 골든셋으로 자연어 질문에서 생성한 SQL을 평가한다. ClickHouse에서 실행한 예측 SQL 결과를 정답 결과와 비교하고, 여러 모델의 점수를 오프라인 HTML 대시보드와 CSV·XLSX·JSONL 파일로 확인할 수 있다. [설계 문서](DESIGN.md)
 
 ## 1. 사내 PC에 설치
 
@@ -132,16 +132,30 @@ nlb run --config configs/local.yaml --model gpt-x-om/gpt-x --ids q0001,q0002
 
 ## 5. 채점 기준
 
-- **EX(실행 정확도)**는 채점 대상 중 예측 SQL과 정답 SQL의 실행 결과가 일치한 비율이다. 정답 SQL 실행에 실패한 문항은 EX 분모에서 제외하고 `gold_error`로 집계한다.
+- **EX(실행 정확도)**는 채점 대상 중 예측 SQL과 정답 SQL의 실행 결과가 일치한 비율이다. 정답 SQL 실행 실패(`gold_error`)와 스냅샷에 일치하는 정답이 없는 문항(`gold_missing`)은 EX 분모에서 제외한다.
 - 컬럼 순서와 별칭은 무시한다. 기본값 `scoring.strict_order: auto`에서는 정답 SQL의 최상위 `ORDER BY`가 있을 때 행 순서를 비교하고, 그 외에는 행의 중복 횟수를 포함해 비교한다. `always`와 `never`로 행 순서 비교를 고정할 수 있다.
 - 부동소수점과 소수 값의 비교에는 `scoring.float_tol`을 상대·절대 허용 오차로 적용한다. 기본값은 `1e-6`이다.
 - **Benchmark Index**는 채점 대상이 있는 난이도 `d`의 EX를 가중 평균한 점수다. 공식은 `100 × Σ(w_d × EX_d) / Σ(w_d)`다. 기본 가중치는 `easy=1`, `medium=2`, `hard=3`이며 설정에 없는 난이도는 `1`을 사용한다.
 - 요약과 XLSX는 실행별 `scoring.difficulty_weights`의 키 순서를 따른다. 대시보드는 `--runs`에 지정한 순서대로 설정을 읽고 각 난이도가 처음 등장한 위치를 사용한다. 설정에 없는 난이도는 뒤에 이름순으로 표시한다.
 
+### 고정 데이터에서 스냅샷 사용
+
+웹 **설정 → 정답 스냅샷**에서 스냅샷을 만들고 **데이터 고정 여부 확인**으로 현재 정답 결과와 대조할 수 있다. CLI에서도 같은 활성 스냅샷을 사용한다.
+
+```bash
+nlb gold snapshot --config configs/local.yaml
+nlb gold status
+nlb gold verify --config configs/local.yaml
+```
+
+`scoring.gold_source: auto`는 활성 스냅샷에서 ID, 호스트, 정답 SQL 해시가 일치하는 문항을 재사용하고 나머지를 실시간 실행한다. `snapshot`은 일치하는 결과가 없는 문항을 채점에서 제외한다. `live`는 정답 SQL을 매번 실행한다. 예측 SQL은 항상 ClickHouse에서 실행한다.
+
+채점 결과의 앞 20행은 웹 문항 상세에서 확인할 수 있다. 결과 미리보기까지 내보내려면 웹 **결과 미리보기 포함** 또는 CLI `--include-previews`를 사용한다.
+
 ## 6. 보안 및 데이터 보관
 
 - 풀이 모델은 ClickHouse 접속정보나 쿼리 실행 도구를 받지 않는다. 정답 SQL 검증과 채점에서만 읽기 전용 ClickHouse 계정과 실행 시간 제한을 사용한다.
-- `data/`의 실제 골든셋, `runs/`, `reports/`, `.env`, `.nlb/`, `configs/local*.yaml`은 Git에 커밋하지 않는다. 결과와 트레이스에도 실제 질문, SQL, 도구 응답이 포함될 수 있으므로 사내 PC에 보관한다. 저장소에는 합성 샘플 `data/sample_golden.jsonl`만 둔다.
+- `data/`의 실제 골든셋, `runs/`, `reports/`, `gold_snapshots/`, `.env`, `.nlb/`, `configs/local*.yaml`은 Git에 커밋하지 않는다. 결과와 트레이스에도 실제 질문, SQL, 도구 응답이 포함될 수 있으므로 사내 PC에 보관한다. 저장소에는 합성 샘플 `data/sample_golden.jsonl`만 둔다.
 
 ## 명령 참조
 
@@ -154,5 +168,8 @@ nlb run --config configs/local.yaml --model gpt-x-om/gpt-x --ids q0001,q0002
 | `nlb run` | `--config PATH`, `--system NAME` 또는 `--model CONN/MODEL [--mcp IDS] [--settings PATH] [--preset NAME]`, 공통 문항 선택 옵션 | 생성과 채점을 순서대로 실행한다. |
 | `nlb presets` | `--config PATH` `[--settings PATH]` | 프리셋과 현재 골든셋에서 선택되는 문항 수를 표시한다. |
 | `nlb report` | `--runs DIR [DIR ...] --out PATH` | 채점된 실행을 비교하는 단일 HTML 대시보드를 만든다. |
-| `nlb export` | `--runs DIR [DIR ...] --format FORMAT --out PATH` | `xlsx`, `csv`, `jsonl` 중 지정한 형식으로 내보낸다. CSV는 `_results.csv`와 `_summary.csv`를 생성한다. |
+| `nlb export` | `--runs DIR [DIR ...] --format FORMAT --out PATH` `[--include-previews]` | `xlsx`, `csv`, `jsonl` 중 지정한 형식으로 내보낸다. CSV는 `_results.csv`와 `_summary.csv`를 생성한다. |
+| `nlb gold snapshot` | `--config PATH` `[--ids ID1,ID2 또는 --preset NAME]` `[--settings PATH]` | 정답을 두 번씩 실행해 스냅샷을 만들고 활성화한다. |
+| `nlb gold status` | `[--config PATH]` | 활성 스냅샷의 문항 수와 실패·경고 문항을 표시한다. |
+| `nlb gold verify` | `--config PATH` | 활성 스냅샷을 현재 결과와 비교한다. 차이가 있으면 문항과 사유를 표시하고 종료 코드 1을 반환한다. |
 | `nlb serve` | `--config PATH` `[--settings PATH]` `[--runs-dir DIR]` `[--port PORT]` | `127.0.0.1:8765`에서 평가 실행, 실시간 답안지, 결과 비교 및 내보내기를 제공한다. |

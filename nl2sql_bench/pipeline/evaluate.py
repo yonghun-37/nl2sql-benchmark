@@ -1,22 +1,28 @@
 import json
 import subprocess
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import closing
+from dataclasses import asdict
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from math import isfinite
 from pathlib import Path
+from re import Pattern
 from shutil import copy2
 from tempfile import TemporaryDirectory
 from threading import Lock
-from typing import Any, NoReturn
+from typing import Any, BinaryIO, NoReturn
 
-from nl2sql_bench.config import Config, ScoringConfig, mask_secrets, require_resolved
+from nl2sql_bench.config import Config, ScoringConfig, mask_secrets, require_resolved, secret_pattern
 from nl2sql_bench.dataset import dataset_hash, filter_items, load_dataset
 from nl2sql_bench.executor.clickhouse import Executor
-from nl2sql_bench.scoring.compare import compare
-from nl2sql_bench.scoring.metrics import compute_metrics
+from nl2sql_bench.gold.snapshot import DEFAULT_SNAPSHOTS_DIR, load_current
+from nl2sql_bench.pipeline.locking import acquire_prediction_lock
+from nl2sql_bench.scoring.compare import compare_with_alignment
+from nl2sql_bench.scoring.metrics import UNGRADED_REASONS, compute_metrics
+from nl2sql_bench.scoring.preview import result_previews
 from nl2sql_bench.scoring.sql_norm import em_norm, has_top_level_order_by
 from nl2sql_bench.types import ExecResult, GoldenItem
 
@@ -39,55 +45,54 @@ def _reject_constant(value: str) -> NoReturn:
     raise ValueError(f"Invalid JSON constant {value}")
 
 
-def _read_predictions(path: Path) -> tuple[dict[str, _Record], dict[str, str]]:
+def _read_predictions(source: BinaryIO) -> tuple[dict[str, _Record], dict[str, str]]:
     records: dict[str, _Record] = {}
     metadata: dict[str, str] = {}
-    with path.open("rb") as source:
-        for line_number, line in enumerate(source, start=1):
-            if not line.strip():
-                continue
-            location = f"{path.name} line {line_number}"
-            try:
-                row = json.loads(line.decode("utf-8"), parse_constant=_reject_constant)
-            except (ValueError, RecursionError):
-                raise EvaluationError(f"{location}: invalid UTF-8 JSON") from None
-            if not isinstance(row, dict):
-                raise EvaluationError(f"{location}: expected a JSON object")
-            item_id = row.get("id")
-            if not isinstance(item_id, str) or not item_id.strip():
-                raise EvaluationError(f"{location}: id must be a non-empty string")
-            if item_id in records:
-                raise EvaluationError(f"{location}: duplicate id")
-            pred_sql = row.get("pred_sql")
-            if pred_sql is not None and not isinstance(pred_sql, str):
-                raise EvaluationError(f"{location}: pred_sql must be a string or null")
-            status = row.get("status")
-            if status is not None and (not isinstance(status, str) or status not in _STATUSES):
-                raise EvaluationError(f"{location}: unknown prediction status")
-            for field in _COUNTS:
-                value = row.get(field)
-                if value is not None and (type(value) is not int or value < 0):
-                    raise EvaluationError(f"{location}: {field} must be a non-negative integer")
-            latency = row.get("latency_ms")
-            if latency is not None and (type(latency) not in (int, float) or latency < 0 or not isfinite(latency)):
-                raise EvaluationError(f"{location}: latency_ms must be finite and non-negative")
+    for line_number, line in enumerate(source, start=1):
+        if not line.strip():
+            continue
+        location = f"predictions.jsonl line {line_number}"
+        try:
+            row = json.loads(line.decode("utf-8"), parse_constant=_reject_constant)
+        except (ValueError, RecursionError):
+            raise EvaluationError(f"{location}: invalid UTF-8 JSON") from None
+        if not isinstance(row, dict):
+            raise EvaluationError(f"{location}: expected a JSON object")
+        item_id = row.get("id")
+        if not isinstance(item_id, str) or not item_id.strip():
+            raise EvaluationError(f"{location}: id must be a non-empty string")
+        if item_id in records:
+            raise EvaluationError(f"{location}: duplicate id")
+        pred_sql = row.get("pred_sql")
+        if pred_sql is not None and not isinstance(pred_sql, str):
+            raise EvaluationError(f"{location}: pred_sql must be a string or null")
+        status = row.get("status")
+        if status is not None and (not isinstance(status, str) or status not in _STATUSES):
+            raise EvaluationError(f"{location}: unknown prediction status")
+        for field in _COUNTS:
+            value = row.get(field)
+            if value is not None and (type(value) is not int or value < 0):
+                raise EvaluationError(f"{location}: {field} must be a non-negative integer")
+        latency = row.get("latency_ms")
+        if latency is not None and (type(latency) not in (int, float) or latency < 0 or not isfinite(latency)):
+            raise EvaluationError(f"{location}: latency_ms must be finite and non-negative")
 
-            meta = row.pop("meta", None)
-            if meta is None:
-                meta = {}
-            if not isinstance(meta, dict):
-                raise EvaluationError(f"{location}: meta must be a JSON object")
-            for field in _META_FIELDS:
-                value = row.get(field)
-                if value is None:
-                    value = meta.get(field)
-                if value is None:
-                    continue
-                if not isinstance(value, str) or not value.strip():
-                    raise EvaluationError(f"{location}: {field} must be a non-empty string")
-                if metadata.setdefault(field, value) != value:
-                    raise EvaluationError(f"{location}: inconsistent {field}")
-            records[item_id] = row
+        meta = row.pop("meta", None)
+        if meta is None:
+            meta = {}
+        if not isinstance(meta, dict):
+            raise EvaluationError(f"{location}: meta must be a JSON object")
+        for field in _META_FIELDS:
+            value = row.get(field)
+            if value is None:
+                value = meta.get(field)
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value.strip():
+                raise EvaluationError(f"{location}: {field} must be a non-empty string")
+            if metadata.setdefault(field, value) != value:
+                raise EvaluationError(f"{location}: inconsistent {field}")
+        records[item_id] = row
     return records, metadata
 
 
@@ -97,7 +102,7 @@ def _exec_summary(result: ExecResult) -> _Record:
 
 def _score(
     item: GoldenItem, prediction: _Record, gold: ExecResult, executor: Executor,
-    scoring: ScoringConfig, run_id: str, system: str | None,
+    scoring: ScoringConfig, run_id: str, system: str | None, gold_from: str, redact: Pattern[str] | None,
 ) -> _Record:
     pred_sql = prediction.get("pred_sql")
     if pred_sql is not None and not pred_sql.strip():
@@ -114,7 +119,10 @@ def _score(
     ordered = scoring.strict_order == "always" or (
         scoring.strict_order == "auto" and gold.ok and pred.ok and has_top_level_order_by(item.gold_sql)
     )
-    ex, reason = compare(gold, pred, ordered, scoring)
+    ex, reason, alignment = compare_with_alignment(gold, pred, ordered, scoring)
+    gold_preview, pred_preview = result_previews(
+        gold, pred, alignment, float(scoring.float_tol), ordered=ordered, matched=ex, redact=redact,
+    )
     if gold.ok and status == "no_sql":
         reason = "no_sql"
     return {
@@ -122,7 +130,8 @@ def _score(
         "id": item.id, "run_id": run_id, "system": system,
         "difficulty": item.difficulty, "db_host": item.db_host, "question": item.question,
         "gold_sql": item.gold_sql, "pred_sql": pred_sql, "status": status,
-        "gold_exec": _exec_summary(gold), "pred_exec": _exec_summary(pred),
+        "gold_exec": _exec_summary(gold), "pred_exec": _exec_summary(pred), "gold_from": gold_from,
+        "gold_preview": gold_preview, "pred_preview": pred_preview,
         "ex": ex, "valid_sql": pred.ok, "em_norm": exact_match, "mismatch_reason": reason,
     }
 
@@ -206,29 +215,43 @@ def evaluation_items(items: list[GoldenItem], run_meta: _Record) -> list[GoldenI
     return [item for item in items if item.id in selected_ids]
 
 
-def _write_outputs(run_dir: Path, results: list[_Record], summary: _Record) -> None:
+def _write_outputs(
+    run_dir: Path, results: list[_Record], summary: _Record, run_meta: _Record, redact: Pattern[str] | None,
+) -> None:
     with TemporaryDirectory(dir=run_dir) as staging_dir:
-        staged_results = Path(staging_dir) / "results.jsonl"
-        staged_summary = Path(staging_dir) / "summary.json"
-        with staged_results.open("w", encoding="utf-8") as output:
+        stage = Path(staging_dir)
+        names = ("results.jsonl", "run_meta.json", "summary.json")
+        with (stage / "results.jsonl").open("w", encoding="utf-8") as output:
             for row in results:
-                output.write(json.dumps(mask_secrets(row), ensure_ascii=False, allow_nan=False) + "\n")
-        with staged_summary.open("w", encoding="utf-8") as output:
-            json.dump(summary, output, indent=2, ensure_ascii=False, allow_nan=False)
-            output.write("\n")
-        results_path = run_dir / staged_results.name
-        previous_results = Path(staging_dir) / "previous-results.jsonl"
-        had_results = results_path.exists() or results_path.is_symlink()
-        if had_results:
-            copy2(results_path, previous_results, follow_symlinks=False)
-        staged_results.replace(results_path)
+                safe = mask_secrets(row, label_maps={"tool_calls_by_name"})
+                for key in ("gold_sql", "pred_sql", "question", "error", "gold_exec", "pred_exec"):
+                    if key in safe:
+                        safe[key] = mask_secrets(safe[key], redact=redact)
+                output.write(json.dumps(safe, ensure_ascii=False, allow_nan=False) + "\n")
+        metadata = mask_secrets(run_meta, label_maps={"dataset_field_map", "mcp_servers", "mcp_catalog_hashes"})
+        for name, payload in (("run_meta.json", metadata), ("summary.json", summary)):
+            with (stage / name).open("w", encoding="utf-8") as output:
+                json.dump(payload, output, indent=2, ensure_ascii=False, allow_nan=False)
+                output.write("\n")
+
+        backups = stage / "previous"
+        backups.mkdir()
+        published: list[str] = []
+        for name in names:
+            path = run_dir / name
+            if path.exists() or path.is_symlink():
+                copy2(path, backups / name, follow_symlinks=False)
         try:
-            staged_summary.replace(run_dir / staged_summary.name)
+            for name in names:
+                (stage / name).replace(run_dir / name)
+                published.append(name)
         except OSError:
-            if had_results:
-                previous_results.replace(results_path)
-            else:
-                results_path.unlink()
+            for name in reversed(published):
+                backup = backups / name
+                if backup.exists() or backup.is_symlink():
+                    backup.replace(run_dir / name)
+                else:
+                    (run_dir / name).unlink()
             raise
 
 
@@ -236,9 +259,23 @@ def evaluate(
     config: Config, run: str | Path, executor: Executor, *,
     on_progress: Callable[[_Record], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
-    prompt_in_run_only: bool = False,
+    prompt_in_run_only: bool = False, snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR,
 ) -> _Record:
     """Score a run's predictions and publish its per-item and aggregate results."""
+    run_dir = Path(run)
+    with (run_dir / "predictions.jsonl").open("rb") as source:
+        try:
+            acquire_prediction_lock(source)
+        except (BlockingIOError, PermissionError):
+            raise EvaluationError("This run already has an active writer") from None
+        return _evaluate(config, run_dir, source, executor, on_progress, should_cancel, prompt_in_run_only, snapshots_dir)
+
+
+def _evaluate(
+    config: Config, run_dir: Path, prediction_file: BinaryIO, executor: Executor,
+    on_progress: Callable[[_Record], None] | None, should_cancel: Callable[[], bool] | None,
+    prompt_in_run_only: bool, snapshots_dir: Path,
+) -> _Record:
     started_at = datetime.now(UTC)
     require_resolved(config.concurrency)
     require_resolved(config.scoring)
@@ -246,15 +283,18 @@ def evaluate(
         raise EvaluationError("scoring.strict_order must be auto, always, or never")
     if not isfinite(float(config.scoring.float_tol)) or float(config.scoring.float_tol) < 0:
         raise EvaluationError("scoring.float_tol must be finite and non-negative")
+    gold_source = config.scoring.gold_source
+    if gold_source not in ("auto", "snapshot", "live"):
+        raise EvaluationError("scoring.gold_source must be auto, snapshot, or live")
     weights = {key: float(weight) for key, weight in config.scoring.difficulty_weights.items()}
     if any(not isfinite(weight) or weight < 0 for weight in weights.values()):
         raise EvaluationError("scoring.difficulty_weights must be finite and non-negative")
     if int(config.concurrency) <= 0:
         raise EvaluationError("concurrency must be a positive integer")
 
-    run_dir = Path(run)
-    predictions, metadata = _read_predictions(run_dir / "predictions.jsonl")
+    predictions, metadata = _read_predictions(prediction_file)
     run_meta = _read_run_meta(run_dir)
+    redact = secret_pattern([asdict(config), run_meta])
     metadata.update({field: run_meta[field] for field in _META_FIELDS if run_meta.get(field) is not None})
     run_id = metadata.get("run_id") or run_dir.resolve().name
     system = metadata.get("system")
@@ -270,11 +310,25 @@ def evaluate(
         raise EvaluationError("Dataset field mapping differs from the mapping recorded at generation")
     items = evaluation_items(items, run_meta)
 
-    remaining = Counter((item.db_host, item.gold_sql) for item in items)
+    snapshot = load_current(snapshots_dir) if gold_source != "live" else None
+    matches = snapshot.matching_ids(items) if snapshot is not None else set()
+    other_items = [item for item in items if item.id not in matches]
+
+    def score_inputs() -> Iterator[tuple[GoldenItem, ExecResult | None, str]]:
+        if snapshot is not None:
+            for item, gold in snapshot.matching_results(items, matches):
+                yield item, gold, "snapshot"
+        for item in other_items:
+            if gold_source == "snapshot":
+                yield item, ExecResult(False, error="No matching gold snapshot result", error_type="gold_missing"), "missing"
+            else:
+                yield item, None, "live"
+
+    remaining = Counter((item.db_host, item.gold_sql) for item in other_items)
     cache: dict[tuple[str, str], Future[ExecResult]] = {}
     lock = Lock()
 
-    def score_item(item: GoldenItem) -> _Record:
+    def live_gold(item: GoldenItem) -> ExecResult:
         key = (item.db_host, item.gold_sql)
         with lock:
             gold = cache.get(key)
@@ -290,12 +344,18 @@ def evaluate(
                 gold.set_result(executor.execute(*key))
             except BaseException as exc:
                 gold.set_exception(exc)
-        return _score(item, predictions.get(item.id, {}), gold.result(), executor, config.scoring, run_id, system)
+        return gold.result()
+
+    def score_item(item: GoldenItem, gold: ExecResult | None, source: str) -> _Record:
+        return _score(
+            item, predictions.get(item.id, {}), live_gold(item) if gold is None else gold,
+            executor, config.scoring, run_id, system, source, redact,
+        )
 
     def report(row: _Record, done: int) -> None:
         if on_progress is not None:
             reason = row["mismatch_reason"]
-            status = "error" if reason in ("gold_error", "pred_error") else row["status"]
+            status = "error" if reason in UNGRADED_REASONS or reason == "pred_error" else row["status"]
             if reason == "timeout":
                 status = "timeout"
             on_progress({
@@ -304,16 +364,15 @@ def evaluate(
             })
 
     workers = int(config.concurrency)
-    remaining_items = iter(items)
     pending: set[Future[_Record]] = set()
     scored: dict[str, _Record] = {}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    with closing(score_inputs()) as inputs, ThreadPoolExecutor(max_workers=workers) as pool:
         while True:
             while len(pending) < workers and not (should_cancel and should_cancel()):
-                item = next(remaining_items, None)
-                if item is None:
+                score_input = next(inputs, None)
+                if score_input is None:
                     break
-                pending.add(pool.submit(score_item, item))
+                pending.add(pool.submit(score_item, *score_input))
             if not pending:
                 break
             completed, pending = wait(pending, return_when=FIRST_COMPLETED)
@@ -325,8 +384,14 @@ def evaluate(
         raise EvaluationCancelled
     results = [scored[item.id] for item in items]
 
+    sources = Counter(row["gold_from"] for row in results)
+    gold_metadata = {
+        "gold_source": gold_source, "snapshot_id": snapshot.manifest["snapshot_id"] if snapshot is not None else None,
+        "snapshot_items": sources["snapshot"], "live_items": sources["live"], "missing_items": sources["missing"],
+    }
     summary = {
         "meta": {
+            **gold_metadata,
             "run_id": run_id, "system": system, "model": model, "config": config.masked_dump(),
             "difficulty_order": list(weights),
             "dataset_hash": golden_hash, "prompt_hash": prompt_hash, "git_commit": _git_commit(),
@@ -342,5 +407,5 @@ def evaluate(
     }
     if should_cancel is not None and should_cancel():
         raise EvaluationCancelled
-    _write_outputs(run_dir, results, summary)
+    _write_outputs(run_dir, results, summary, {**run_meta, **gold_metadata}, redact)
     return summary

@@ -7,6 +7,7 @@ from typing import Any
 
 type _Result = Mapping[str, Any]
 _Z_95 = 1.959963984540054
+UNGRADED_REASONS = frozenset({"gold_error", "gold_missing"})
 
 
 def _wilson_95(matches: int, count: int) -> list[float] | None:
@@ -46,15 +47,16 @@ def _summarize(results: Sequence[_Result], weights: Mapping[str, float]) -> dict
     count = len(results)
     mismatches = Counter(row["mismatch_reason"] for row in results if row["mismatch_reason"])
     gold_errors = mismatches["gold_error"]
-    scored = count - gold_errors
-    matches = sum(row["ex"] for row in results if row["mismatch_reason"] != "gold_error")
+    gold_missing = mismatches["gold_missing"]
+    scored = count - gold_errors - gold_missing
+    matches = sum(row["ex"] for row in results if row["mismatch_reason"] not in UNGRADED_REASONS)
     latencies = sorted(row["latency_ms"] for row in results if row.get("latency_ms") is not None)
     input_tokens = sum(row.get("input_tokens") or 0 for row in results)
     output_tokens = sum(row.get("output_tokens") or 0 for row in results)
 
     weighted_ex = weight_sum = 0.0
     for difficulty, rows in _group(results, "difficulty").items():
-        eligible = [row for row in rows if row["mismatch_reason"] != "gold_error"]
+        eligible = [row for row in rows if row["mismatch_reason"] not in UNGRADED_REASONS]
         if eligible:
             weight = weights.get(difficulty, 1)
             weighted_ex += weight * (sum(row["ex"] for row in eligible) / len(eligible))
@@ -67,6 +69,7 @@ def _summarize(results: Sequence[_Result], weights: Mapping[str, float]) -> dict
         "items": count,
         "scored": scored,
         "gold_errors": gold_errors,
+        "gold_missing": gold_missing,
         "ex": matches / scored if scored else None,
         "ex_ci_95": _wilson_95(matches, scored),
         "valid_sql_rate": per_item(sum(row["valid_sql"] for row in results)),

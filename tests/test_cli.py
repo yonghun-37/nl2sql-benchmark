@@ -167,3 +167,32 @@ def test_serve_prints_url_and_binds_to_loopback(
     assert options["host"] == "127.0.0.1"
     assert options["port"] == (port or 8765)
     assert f"http://127.0.0.1:{port or 8765}" in capsys.readouterr().out
+
+
+def test_gold_snapshot_cli_selects_ids_and_presets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("config.yaml").write_text(
+        "dataset: {path: golden.jsonl}\nquestion_presets: [{name: small, ids: [q2]}]\n"
+    )
+    Path("golden.jsonl").write_text(
+        '{"id":"q1","question":"One","gold_sql":"SELECT 1","db_host":"local","difficulty":"easy"}\n'
+        '{"id":"q2","question":"Two","gold_sql":"SELECT 2","db_host":"local","difficulty":"easy"}\n'
+    )
+    fake = FakeExecutor({"SELECT 1": ExecResult(True, ("n",), [(1,)])})
+    monkeypatch.setattr("nl2sql_bench.cli.ClickHouseExecutor", lambda _: fake)
+    assert main(["gold", "status"]) == 0
+    assert "No active gold snapshot" in capsys.readouterr().out
+    assert main(["gold", "snapshot", "--config", "config.yaml", "--ids", "q1"]) == 0
+    manifest = next(Path("gold_snapshots").glob("*/manifest.json"))
+    assert [row["id"] for row in loads(manifest.read_text())["items"]] == ["q1"]
+    assert main(["gold", "verify", "--config", "config.yaml"]) == 0
+    fake.results["SELECT 2"] = ExecResult(True, ("n",), [(2,)])
+    assert main(["gold", "snapshot", "--config", "config.yaml", "--preset", "small"]) == 0
+    current = Path("gold_snapshots/current").read_text().strip()
+    manifest = Path("gold_snapshots") / current / "manifest.json"
+    assert [row["id"] for row in loads(manifest.read_text())["items"]] == ["q2"]
+    fake.results["SELECT 2"] = ExecResult(True, ("n",), [(3,)])
+    assert main(["gold", "verify", "--config", "config.yaml"]) == 1
+    assert "q2: result_changed" in capsys.readouterr().out

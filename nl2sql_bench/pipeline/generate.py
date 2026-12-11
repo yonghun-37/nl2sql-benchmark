@@ -1,7 +1,6 @@
 import asyncio
 import hashlib
 import json
-import os
 import re
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
@@ -17,6 +16,7 @@ from urllib.parse import quote
 
 from nl2sql_bench.config import Config, SystemConfig, mask_secrets, require_resolved, secret_pattern
 from nl2sql_bench.dataset import dataset_hash, filter_items, load_dataset
+from nl2sql_bench.pipeline.locking import acquire_prediction_lock
 from nl2sql_bench.run_spec import PreparedRun
 from nl2sql_bench.systems.base import NL2SQLSystem, build_system
 from nl2sql_bench.systems.llm_mcp import LLMMCPSystem
@@ -74,15 +74,7 @@ def _locked_predictions(path: Path, *, resume: bool) -> Iterator[BinaryIO]:
         raise GenerationError("Predictions already exist. Use --resume or choose a new --run-id") from None
     with output:
         try:
-            if os.name == "nt":
-                import msvcrt
-
-                output.seek(0)
-                msvcrt.locking(output.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(output.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquire_prediction_lock(output)
         except (BlockingIOError, PermissionError):
             raise GenerationError("This run already has an active writer") from None
         yield output  # Closing the handle releases the lock, including after a process crash.

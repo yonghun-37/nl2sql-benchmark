@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from nl2sql_bench.config import mask_secrets, secret_pattern
-from nl2sql_bench.scoring.metrics import order_difficulties
+from nl2sql_bench.scoring.metrics import UNGRADED_REASONS, order_difficulties
 
 type Record = dict[str, Any]
 type QuestionKey = tuple[str, str | None, str | None]
@@ -56,6 +56,13 @@ def _metadata(*sources: Record, default_id: str) -> Record:
         )
         for key in fields
     }
+    for key, kind in {
+        "gold_source": str, "snapshot_id": str, "snapshot_items": int, "live_items": int, "missing_items": int,
+    }.items():
+        for source in sources:
+            if key in source and (source[key] is None or type(source[key]) is kind):
+                meta[key] = source[key]
+                break
     meta["run_id"] = meta["run_id"] or default_id
     return meta
 
@@ -152,7 +159,7 @@ def run_labels(runs: Sequence[Run], *, reserved: Sequence[str] = ()) -> list[str
 
 
 def is_scored(row: Record) -> bool:
-    return type(row.get("ex")) is bool and row.get("mismatch_reason") != "gold_error"
+    return type(row.get("ex")) is bool and row.get("mismatch_reason") not in UNGRADED_REASONS
 
 
 def question_key(row: Record) -> QuestionKey:
