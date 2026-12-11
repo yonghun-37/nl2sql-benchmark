@@ -22,3 +22,12 @@ bulk-delete framework.
   A missing header → 403. The ledger view skips deleted runs.
 
 Final message per AGENTS.md.
+
+## Also (small review fix from ticket 18)
+The SQL highlighter in `app.css` (`.sql-keyword/.sql-string/.sql-number/.sql-function`) uses literal
+`light-dark()` colours, including green for strings. Both break the design rules: colours must go
+through tokens, and there is no green. Replace them with tokens defined in both themes:
+`--sql-keyword` (ink-based, bold weight 600 instead of a hue), `--sql-string` (the grader red at
+reduced strength, e.g. `color-mix(in srgb, var(--grader) 75%, var(--ink))`), `--sql-number` and
+`--sql-function` (a muted ink tone), and comments in `--muted`. Keep ≥ 4.5:1 contrast on `--paper` in
+both themes and state the ratios in the final message.
