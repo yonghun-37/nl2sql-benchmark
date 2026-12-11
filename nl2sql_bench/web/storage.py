@@ -1,6 +1,7 @@
 import json
 import re
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -9,6 +10,7 @@ from nl2sql_bench.config import mask_secrets
 from nl2sql_bench.report.load import Record
 
 _RUN_ID = re.compile(r"[A-Za-z0-9._+-]+")
+RUN_TRASH = ".trash"
 _LABEL_MAPS = {
     "by_db_host", "by_difficulty", "difficulty_weights", "hosts", "mismatch_reasons", "tool_calls_by_name",
     "cells", "per_run_counts", "counts_by_difficulty", "mcp_catalog_hashes", "mcp_servers",
@@ -32,7 +34,7 @@ def artifact(directory: Path, name: str) -> Path:
 
 
 def run_path(root: Path, run_id: str) -> Path:
-    if not _RUN_ID.fullmatch(run_id) or run_id in {".", ".."}:
+    if not _RUN_ID.fullmatch(run_id) or run_id in {".", "..", RUN_TRASH}:
         raise InvalidRunPath("Invalid run ID")
     return artifact(root, run_id)
 
@@ -44,6 +46,15 @@ def run_directories(root: Path) -> Iterator[Path]:
                 yield directory
         except InvalidRunPath:
             continue
+
+
+def trash_run(directory: Path) -> None:
+    trash = artifact(directory.parent, RUN_TRASH)
+    trash.mkdir(mode=0o700, exist_ok=True)
+    stamp = datetime.now(UTC)
+    while (destination := artifact(trash, f"{directory.name}-{stamp:%Y%m%d-%H%M%S}")).exists():
+        stamp += timedelta(seconds=1)
+    directory.rename(destination)
 
 
 def read_object(path: Path) -> Record | None:

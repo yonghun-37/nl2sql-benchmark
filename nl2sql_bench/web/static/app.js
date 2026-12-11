@@ -48,6 +48,7 @@ const themeChoices = [
 
 let runs = [];
 let runSignature;
+let runListVersion = 0;
 let selected = new Set();
 let routeController;
 let currentDetail;
@@ -174,8 +175,10 @@ function renderHistory() {
 }
 
 async function refreshRuns() {
+  const version = runListVersion;
   try {
     const updated = await get("/api/runs");
+    if (version !== runListVersion) return;
     const signature = JSON.stringify(updated);
     if (signature !== runSignature) {
       runSignature = signature;
@@ -186,7 +189,7 @@ async function refreshRuns() {
     }
     showMessage($("history-message"), runs.length ? "" : "아직 실행 기록이 없습니다. 왼쪽 위에서 첫 평가를 시작하세요.");
   } catch (error) {
-    showMessage($("history-message"), errorText(error, "서버가 실행 중인지 확인하세요."));
+    if (version === runListVersion) showMessage($("history-message"), errorText(error, "서버가 실행 중인지 확인하세요."));
   }
 }
 
@@ -312,6 +315,7 @@ async function runView(id, signal) {
   const sheet = $("run-sheet");
   const countsLine = $("run-counts");
   const action = $("run-action");
+  const remove = $("delete-run");
   const connection = $("connection");
   const message = $("run-error");
   const label = job.system || id;
@@ -383,7 +387,6 @@ async function runView(id, signal) {
     }
     $("run-report").hidden = !reports?.html;
     $("copy-summary").hidden = !reports?.markdown;
-    $("report-actions").hidden = !reports?.html && !reports?.markdown;
     const reportWarning = reports?.html && reports?.markdown ? null : summary?.report_warning ?? job.report_warning;
     const ledgerWarning = summary?.ledger_warning ?? job.ledger_warning;
     showMessage($("report-warning"), [reportWarning, ledgerWarning].filter(Boolean).join(" "));
@@ -529,6 +532,7 @@ async function runView(id, signal) {
     action.hidden = !isActive && !hasPredictions;
     action.textContent = isActive ? "취소" : "다시 채점";
     action.disabled = cancelling && isActive;
+    remove.disabled = isActive;
     if (job.error) showMessage(message, errorText(job.error, "실행 설정을 확인한 뒤 새 평가에서 다시 시작하세요."));
     countsLine.replaceChildren(
       element("strong", "num", `${count(totals.graded)}/${count(entries.size)}`),
@@ -607,6 +611,27 @@ async function runView(id, signal) {
       if (!signal.aborted) {
         action.disabled = false;
         showMessage(message, errorText(error, "저장된 예측 파일을 확인한 뒤 다시 시도하세요."));
+      }
+    }
+  });
+
+  remove.addEventListener("click", async () => {
+    if (!window.confirm(`‘${label}’ 실행 기록을 삭제할까요? runs/.trash로 옮겨집니다.`)) return;
+    remove.disabled = true;
+    action.disabled = true;
+    try {
+      await request(endpoint, {method: "DELETE", signal});
+      runListVersion += 1;
+      runSignature = undefined;
+      runs = runs.filter((run) => run.run_id !== id);
+      selected.delete(id);
+      renderHistory();
+      void refreshRuns();
+      if (!signal.aborted) location.replace(runs.length ? runHash(runs[0].run_id) : "#/ledger");
+    } catch (error) {
+      if (!signal.aborted) {
+        renderRun();
+        showMessage(message, errorText(error, "실행 상태를 확인한 뒤 다시 시도하세요."));
       }
     }
   });
@@ -892,13 +917,13 @@ async function download(ids, format, signal, button) {
 }
 
 async function compareView(ids, signal) {
-  if (!ids.length) {
+  if (ids.length) showPageMessage("결과 비교", "채점 결과를 불러오는 중입니다.");
+  const data = ids.length ? await get(resultsURL("compare", ids), signal) : null;
+  if (signal.aborted) return;
+  if (!data?.leaderboard.length) {
     showPageMessage("결과 비교", "실행 기록에서 채점이 끝난 실행을 선택한 뒤 ‘선택한 실행 비교’를 누르세요.");
     return;
   }
-  showPageMessage("결과 비교", "채점 결과를 불러오는 중입니다.");
-  const data = await get(resultsURL("compare", ids), signal);
-  if (signal.aborted) return;
   useTemplate("compare-view");
   const systemCounts = new Map();
   for (const {system} of data.leaderboard) systemCounts.set(system, (systemCounts.get(system) ?? 0) + 1);
@@ -914,9 +939,10 @@ async function compareView(ids, signal) {
   if (data.dataset_mismatch) warnings.push("실행마다 사용한 골든셋이 다릅니다.");
   if (leaders.some((run) => run.different_gold)) warnings.push("현재 골든셋과 다른 데이터로 채점한 실행이 있습니다.");
   showMessage($("compare-warning"), warnings.join(" "));
+  const comparedIDs = data.leaderboard.map(({run_id}) => run_id);
   for (const format of ["xlsx", "csv"]) {
     const button = $(`export-${format}`);
-    button.addEventListener("click", () => void download(ids, format, signal, button));
+    button.addEventListener("click", () => void download(comparedIDs, format, signal, button));
   }
   renderLeaderboard(leaders);
   const [left, right] = leaders;

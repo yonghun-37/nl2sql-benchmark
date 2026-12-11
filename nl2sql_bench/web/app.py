@@ -44,7 +44,7 @@ from nl2sql_bench.web.runs import (
 from nl2sql_bench.web.prompts import prompt_routes
 from nl2sql_bench.web.settings import settings_routes
 from nl2sql_bench.web.storage import (
-    InvalidRunPath, artifact, mask_run_data, read_object, run_directories, run_path,
+    RUN_TRASH, InvalidRunPath, artifact, mask_run_data, read_object, run_directories, run_path, trash_run,
 )
 
 _LOCAL_HOST = re.compile(r"(?:127\.0\.0\.1|localhost)(?::[0-9]+)?", re.IGNORECASE | re.ASCII)
@@ -129,6 +129,8 @@ def create_app(
             return None
 
     def directory(run_id: str) -> Path:
+        if run_id == RUN_TRASH:
+            raise HTTPException(404, "Run not found")
         path = run_path(root, run_id)
         if not path.is_dir():
             raise HTTPException(404, "Run not found")
@@ -332,6 +334,18 @@ def create_app(
             raise
         return reply({"run_id": run_id, "job_status": job.status}, status_code=202)
 
+    @app.delete("/api/runs/{run_id}", status_code=204)
+    async def delete_run(run_id: str) -> Response:
+        try:
+            path = directory(run_id)
+        except InvalidRunPath as exc:
+            raise HTTPException(404, "Run not found") from exc
+        if (job := manager.jobs.get(run_id)) is not None and job.status in ACTIVE:
+            raise HTTPException(409, "Run already has an active job")
+        trash_run(path)
+        manager.jobs.pop(run_id, None)
+        return Response(status_code=204)
+
     @app.post("/api/runs/{run_id}/cancel")
     async def cancel(run_id: str) -> JSONResponse:
         directory(run_id)
@@ -531,25 +545,48 @@ def create_app(
                               redact=secret_pattern([config_values, summary, run_meta, row]))
         return reply({**payload, "trace": trace}, summary, run_meta, row)
 
-    def selected_runs(runs: str) -> list[Path]:
+    def selected_runs(runs: str, *, skip_missing: bool = False) -> list[Path]:
         ids = dict.fromkeys(run_id.strip() for run_id in runs.split(","))
         if "" in ids:
             raise HTTPException(422, "Specify evaluated run IDs separated by commas")
-        paths = [directory(run_id) for run_id in ids]
-        if any(not artifact(path, "summary.json").is_file() for path in paths):
-            raise HTTPException(409, "Select runs with completed evaluation results")
+        paths = []
+        for run_id in ids:
+            try:
+                path = directory(run_id)
+            except HTTPException as exc:
+                if skip_missing and exc.status_code == 404:
+                    continue
+                raise
+            if not artifact(path, "summary.json").is_file():
+                if skip_missing and not path.is_dir():
+                    continue
+                raise HTTPException(409, "Select runs with completed evaluation results")
+            paths.append(path)
         return paths
 
     @app.get("/api/compare")
     def compare(runs: str) -> JSONResponse:
-        paths = selected_runs(runs)
-        loaded = read_report_runs(paths, config_values, *store.redaction_sources())
-        ids = [mask_secrets(path.name, redact=redact) for path in paths]
+        loaded = []
+        ids = []
+        sources = (config_values, *store.redaction_sources())
+        for path in selected_runs(runs, skip_missing=True):
+            try:
+                loaded.extend(read_report_runs([path], *sources))
+            except FileNotFoundError:
+                if not path.is_dir():
+                    continue
+                raise
+            ids.append(mask_secrets(path.name, redact=redact))
         return reply(compare_runs(loaded, ids, dataset_hash=current_dataset_hash()))
 
     @app.get("/api/ledger")
     def ledger() -> JSONResponse:
-        rows = read_ledger(artifact(root, LEDGER_NAME))
+        directories = {path.name for path in run_directories(root)}
+        rows = []
+        for row in read_ledger(artifact(root, LEDGER_NAME)):
+            name = row.get("run_dir")
+            if (name if isinstance(name, str) else row["run_id"]) in directories:
+                rows.append(row)
         newest = rows[0] if rows else {}
         current = current_dataset_hash()
         return reply([

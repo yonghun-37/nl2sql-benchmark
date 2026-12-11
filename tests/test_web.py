@@ -4,6 +4,7 @@ import json
 import re
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, tzinfo
 from io import BytesIO
 from pathlib import Path
 from threading import Event, Lock
@@ -18,6 +19,7 @@ from openpyxl import load_workbook
 from nl2sql_bench.config import ClickHouseConfig, ConfigError, SystemConfig
 from nl2sql_bench.llm.base import Message, ToolCall
 from nl2sql_bench.mcp_client import MCPError
+from nl2sql_bench.report.ledger import append_ledger
 from nl2sql_bench.systems.base import NL2SQLSystem
 from nl2sql_bench.types import ExecResult, GenerationTrace, Prediction, Question
 from tests.fakes import FakeExecutor
@@ -445,6 +447,106 @@ def test_post_requires_both_headers(client: TestClient) -> None:
             assert client.post(route, headers=headers).status_code == 403
     assert client.post("/api/runs", json=_DATA,
                        headers={**_HEADERS, "Host": "127.0.0.1:8765"}).status_code == 202
+
+
+def test_delete_moves_run_and_hides_it_from_web_views(client: TestClient, paths: tuple[Path, Path]) -> None:
+    runs = paths[1]
+    post(client, "/api/runs", _DATA)
+    await_state(client, "run+one", "done")
+    run = runs / "run+one"
+    inode = run.stat().st_ino
+    summary = (run / "summary.json").read_bytes()
+    write_run(runs / "imported", [], {"run_id": "original-id", "system": "sample"})
+    write_run(runs / ".trash", [], {"run_id": ".trash", "system": "sample"})
+    ledger = runs / "ledger.jsonl"
+    append_ledger(ledger, {"run_id": ".trash", "run_dir": ".trash"})
+    append_ledger(ledger, {"run_id": "original-id", "run_dir": "imported", "finished_at": "2025-01-01",
+                           "snapshot_id": "old"})
+    original_ledger = ledger.read_bytes()
+    url = "/api/runs/run+one"
+    assert {row["run_id"] for row in client.get("/api/runs").json()} == {"run+one", "imported"}
+    assert client.delete(url, headers=_HEADERS).status_code == 204
+
+    assert not run.exists()
+    archived, = (runs / ".trash").glob("run+one-*")
+    assert re.fullmatch(r"run\+one-\d{8}-\d{6}", archived.name)
+    assert archived.stat().st_ino == inode
+    assert (archived / "summary.json").read_bytes() == summary
+    assert client.get(url).status_code == 404
+    assert client.delete(url, headers=_HEADERS).status_code == 404
+    assert client.delete("/api/runs/.trash", headers=_HEADERS).status_code == 404
+    assert [row["run_id"] for row in client.get("/api/runs").json()] == ["imported"]
+    rows = client.get("/api/ledger").json()
+    assert [row["run_id"] for row in rows] == ["original-id"]
+    assert rows[0]["different_snapshot"] is False
+    assert ledger.read_bytes() == original_ledger
+
+    response = client.get("/api/compare", params={"runs": "run+one,imported,.trash"})
+    assert response.status_code == 200
+    assert [row["run_id"] for row in response.json()["leaderboard"]] == ["imported"]
+    response = client.get("/api/compare", params={"runs": "run+one,.trash"})
+    assert response.status_code == 200
+    assert response.json()["leaderboard"] == []
+
+    archived.rename(run)
+    assert client.get(url).status_code == 200
+    assert [row["run_id"] for row in client.get("/api/ledger").json()] == ["run+one", "original-id"]
+
+
+def test_delete_rejects_queued_and_running_jobs(client: TestClient, solver: Solver) -> None:
+    solver.hold.set()
+    try:
+        post(client, "/api/runs", _DATA)
+        await_state(client, "run+one", "running")
+        post(client, "/api/runs", {**_DATA, "run_id": "waiting"})
+        await_state(client, "waiting", "queued")
+        for run_id in ("run+one", "waiting"):
+            assert client.delete(f"/api/runs/{run_id}", headers=_HEADERS).status_code == 409
+    finally:
+        solver.hold.clear()
+
+
+def test_delete_preserves_an_existing_trash_destination(
+    client: TestClient, paths: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            return datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr("nl2sql_bench.web.storage.datetime", FixedClock)
+    trash = paths[1] / ".trash"
+    previous = trash / "saved-20260102-030405"
+    previous.mkdir(parents=True)
+    run = write_run(paths[1] / "saved", [], {"system": "sample"})
+    inode = run.stat().st_ino
+    assert client.delete("/api/runs/saved", headers=_HEADERS).status_code == 204
+    assert list(previous.iterdir()) == []
+    assert (trash / "saved-20260102-030406").stat().st_ino == inode
+
+
+def test_delete_requires_local_mutation_headers(client: TestClient, paths: tuple[Path, Path]) -> None:
+    run = write_run(paths[1] / "saved", [], {"system": "sample"})
+    url = "/api/runs/saved"
+    assert client.delete(url).status_code == 403
+    assert client.delete(url, headers={**_HEADERS, "Host": "other.test"}).status_code == 403
+    assert run.is_dir()
+    assert not (paths[1] / ".trash").exists()
+
+
+def test_delete_rejects_invalid_paths(client: TestClient, paths: tuple[Path, Path]) -> None:
+    runs = paths[1]
+    outside = paths[0].parent / "outside"
+    outside.mkdir()
+    (runs / "linked").symlink_to(outside, target_is_directory=True)
+    for endpoint in ("%2e%2e", "%2e%2e%2Foutside", "a%5Cb", "linked"):
+        assert client.delete(f"/api/runs/{endpoint}", headers=_HEADERS).status_code == 404
+
+    run = write_run(runs / "saved", [], {"system": "sample"})
+    (runs / ".trash").symlink_to(outside, target_is_directory=True)
+    assert client.delete("/api/runs/saved", headers=_HEADERS).status_code == 400
+    assert run.is_dir()
+    assert list(outside.iterdir()) == []
 
 
 def test_paths_reject_traversal_and_outside_symlinks(client: TestClient, paths: tuple[Path, Path]) -> None:

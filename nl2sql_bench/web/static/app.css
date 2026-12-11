@@ -37,6 +37,10 @@
   --ink: #1E2230;
   --grader: #D3263A;
   --muted: #6B7080;
+  --sql-keyword: var(--ink);
+  --sql-string: color-mix(in srgb, var(--grader) 75%, var(--ink));
+  --sql-number: var(--muted);
+  --sql-function: var(--muted);
   --muted-on-pink: color-mix(in srgb, var(--muted) 78%, var(--ink));
   --line: color-mix(in srgb, var(--paper) 40%, var(--rule));
   --sheet-line: color-mix(in srgb, var(--rule) 50%, var(--paper));
@@ -891,10 +895,10 @@ mark { background: var(--rule-soft); color: var(--ink); text-decoration: underli
 #golden-highlight { overflow: hidden; padding-inline-end: 32px; padding-bottom: 32px; }
 #golden-sql { resize: none; background: transparent; color: transparent; caret-color: var(--ink); outline: none; }
 #golden-sql::selection { color: var(--ink); background: var(--rule); }
-.sql-keyword { color: light-dark(#9c204d, #ff9ba9); }
-.sql-string { color: light-dark(#32613b, #a3d2a6); }
-.sql-number { color: light-dark(#91510e, #eebf81); }
-.sql-function { color: light-dark(#245ba4, #a8caff); }
+.sql-keyword { color: var(--sql-keyword); font-weight: 600; }
+.sql-string { color: var(--sql-string); }
+.sql-number { color: var(--sql-number); }
+.sql-function { color: var(--sql-function); }
 .sql-comment { color: var(--muted); }
 .golden-extra h3 { font-size: 14px; margin-bottom: 6px; }
 .golden-extra dl { display: grid; grid-template-columns: minmax(min-content, auto) minmax(0, 1fr); gap: 2px 12px; font-size: 13px; }
