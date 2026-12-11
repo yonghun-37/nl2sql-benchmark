@@ -36,6 +36,10 @@ def _preview(result: ExecResult, indices: Sequence[int], redact: Pattern[str] | 
     }, [tuple(normalize_value(cell, 0) for cell in row) for row in rows]
 
 
+def result_preview(result: ExecResult, redact: Pattern[str] | None = None) -> Preview | None:
+    return _preview(result, range(len(result.columns)), redact)[0]
+
+
 def _row_order(gold: list[_Row], pred: list[_Row], tolerance: float) -> list[int]:
     """Line up matching rows within the two previews without drawing from later rows."""
     available = dict(enumerate(pred))

@@ -20,8 +20,9 @@ from fastapi.staticfiles import StaticFiles
 
 from nl2sql_bench.ch_settings import merge_clickhouse
 from nl2sql_bench.config import ClickHouseConfig, Config, ConfigError, load_config, mask_secrets, secret_pattern
-from nl2sql_bench.dataset import load_dataset
+from nl2sql_bench.dataset import dataset_hash, load_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor, Executor
+from nl2sql_bench.gold.editor import DatasetConflict, GoldenEditor, ItemNotFound
 from nl2sql_bench.gold.snapshot import DEFAULT_SNAPSHOTS_DIR, SnapshotError, load_current, verify_snapshot
 from nl2sql_bench.mcp_client import MCPError
 from nl2sql_bench.pipeline.evaluate import evaluation_items
@@ -34,6 +35,7 @@ from nl2sql_bench.run_spec import benchmark_items, prepare_run
 from nl2sql_bench.scoring.metrics import order_difficulties
 from nl2sql_bench.settings import DEFAULT_SETTINGS_PATH, SettingsEntryNotFound, SettingsStore
 from nl2sql_bench.types import GoldenItem
+from nl2sql_bench.web.golden import golden_routes, mask_snapshot_event
 from nl2sql_bench.web.jobs import ACTIVE, ExecutorFactory, GenerationOptions, Job, JobManager
 from nl2sql_bench.web.runs import (
     ITEM_FIELDS, METRIC_FIELDS, compare_runs, legacy_job, prediction_states, read_item, read_metadata,
@@ -111,11 +113,20 @@ def create_app(
 
     app = FastAPI(lifespan=lifespan)
 
+    def credential_pattern() -> re.Pattern[str] | None:
+        return secret_pattern([config_values, *store.redaction_sources()])
+
     def public(value: Any, *sources: object) -> Any:
         return mask_run_data(value, secret_pattern([config_values, *store.redaction_sources(), *sources, value]))
 
     def reply(value: Any, *sources: object, status_code: int = 200) -> JSONResponse:
         return JSONResponse(public(value, *sources), status_code=status_code)
+
+    def current_dataset_hash() -> str | None:
+        try:
+            return dataset_hash(config.dataset.path)
+        except (ConfigError, OSError):
+            return None
 
     def directory(run_id: str) -> Path:
         path = run_path(root, run_id)
@@ -180,11 +191,16 @@ def create_app(
     @app.exception_handler(SnapshotError)
     @app.exception_handler(ConfigError)
     async def invalid_config(_: Request, exc: ConfigError | SnapshotError) -> JSONResponse:
-        return reply({"detail": str(exc)}, status_code=422)
+        return JSONResponse({"detail": mask_secrets(str(exc), redact=credential_pattern())}, status_code=422)
 
     @app.exception_handler(SettingsEntryNotFound)
-    async def missing_setting(_: Request, exc: SettingsEntryNotFound) -> JSONResponse:
-        return reply({"detail": str(exc)}, status_code=404)
+    @app.exception_handler(ItemNotFound)
+    async def missing_entry(_: Request, exc: SettingsEntryNotFound | ItemNotFound) -> JSONResponse:
+        return JSONResponse({"detail": mask_secrets(str(exc), redact=credential_pattern())}, status_code=404)
+
+    @app.exception_handler(DatasetConflict)
+    async def dataset_conflict(_: Request, exc: DatasetConflict) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=409)
 
     @app.exception_handler(ValueError)
     async def invalid_file(_: Request, __: ValueError) -> JSONResponse:
@@ -407,8 +423,13 @@ def create_app(
     def job_stream(
         job: Job | None, record: Record, *, extras: Record | None = None, sources: tuple[object, ...] = (),
     ) -> StreamingResponse:
+        def render(payload: Record) -> Record:
+            if job is not None and job.snapshot:
+                return mask_snapshot_event(payload, credential_pattern())
+            return public(payload, *sources)
+
         history = job.progress.copy() if job is not None else []
-        snapshot = public({**record, **(extras or {}), "progress": history}, *sources)
+        snapshot = render({**record, **(extras or {}), "progress": history})
 
         async def stream() -> AsyncIterator[str]:
             yield _frame("snapshot", snapshot)
@@ -422,10 +443,10 @@ def create_app(
                 cursor += len(updates)
                 current = job.record()
                 for event in updates:
-                    yield _frame("progress", public(event))
+                    yield _frame("progress", render(event))
                 if current["job_status"] != observed:
                     observed = current["job_status"]
-                    yield _frame("status", public(current))
+                    yield _frame("status", render(current))
                 if observed in ACTIVE:
                     try:
                         await asyncio.wait_for(changed.wait(), timeout=15)
@@ -524,14 +545,16 @@ def create_app(
         paths = selected_runs(runs)
         loaded = read_report_runs(paths, config_values, *store.redaction_sources())
         ids = [mask_secrets(path.name, redact=redact) for path in paths]
-        return reply(compare_runs(loaded, ids))
+        return reply(compare_runs(loaded, ids, dataset_hash=current_dataset_hash()))
 
     @app.get("/api/ledger")
     def ledger() -> JSONResponse:
         rows = read_ledger(artifact(root, LEDGER_NAME))
         newest = rows[0] if rows else {}
+        current = current_dataset_hash()
         return reply([
-            {**row, "different_gold": any(row.get(key) != newest.get(key) for key in ("dataset_hash", "snapshot_id"))}
+            {**row, "different_gold": bool(current and row.get("dataset_hash") and row["dataset_hash"] != current),
+             "different_snapshot": row.get("snapshot_id") != newest.get("snapshot_id")}
             for row in rows
         ])
 
@@ -566,4 +589,9 @@ def create_app(
     app.mount("/static", StaticFiles(directory=_STATIC), name="static")
     app.include_router(settings_routes(store, config, directory, reply, scoring_executor))
     app.include_router(prompt_routes(store, config, tuple({root, Path("runs").resolve()}), reply))
+    app.include_router(golden_routes(
+        GoldenEditor(config.dataset, store.path.with_name("golden-edits.jsonl"),
+                     list(config.scoring.difficulty_weights)),
+        root, snapshots, manager, scoring_config, scoring_executor, credential_pattern,
+    ))
     return app

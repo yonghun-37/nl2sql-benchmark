@@ -68,6 +68,10 @@ def _sql_hash(sql: str) -> str:
     return sha256(sql.encode("utf-8")).hexdigest()
 
 
+def item_hash(item: GoldenItem) -> str:
+    return sha256(_json(asdict(item)).encode("ascii")).hexdigest()
+
+
 def _hash_key(value: Any) -> object:
     if isinstance(value, Enum):
         return ["special", value.name]
@@ -199,6 +203,26 @@ def _execute(item: GoldenItem, config: Config, executor: Executor) -> ExecResult
     return result if result.ok else replace(result, error_type="gold_error")
 
 
+def check_gold(
+    item: GoldenItem, config: Config, executor: Executor, *,
+    check_cancel: Callable[[], None] | None = None,
+) -> tuple[ExecResult, list[str]]:
+    first = _execute(item, config, executor)
+    if check_cancel is not None:
+        check_cancel()
+    second = _execute(item, config, executor)
+    warnings = []
+    if (first.ok or second.ok) and not same_result(item.gold_sql, first, second, config.scoring):
+        warnings.append("nondeterministic")
+    if uses_volatile_functions(item.gold_sql):
+        warnings.append("volatile_sql")
+    if first.ok and not first.rows:
+        warnings.append("zero_rows")
+    if first.ok and len(first.rows) > _WARNING_ROWS:
+        warnings.append("many_rows")
+    return first, warnings
+
+
 def _package_versions() -> dict[str, str]:
     packages = {}
     for package in ("nl2sql_bench", "clickhouse-connect", "sqlglot"):
@@ -214,19 +238,57 @@ def create_snapshot(
     ids: Sequence[str] | None = None, on_progress: Callable[[Record], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
 ) -> Record:
+    return _build_snapshot(config, executor, root, ids, on_progress, should_cancel)
+
+
+def refresh_snapshot(
+    config: Config, executor: Executor, ids: Sequence[str], *,
+    root: Path = DEFAULT_SNAPSHOTS_DIR, expected_hash: str | None = None,
+    on_progress: Callable[[Record], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> Record:
+    previous = load_current(root)
+    if previous and Path(previous.manifest["dataset_path"]).resolve() != Path(config.dataset.path).resolve():
+        previous = None
+    return _build_snapshot(
+        config, executor, root, ids, on_progress, should_cancel,
+        previous=previous, refresh=True, expected_hash=expected_hash,
+    )
+
+
+def _build_snapshot(
+    config: Config, executor: Executor, root: Path, ids: Sequence[str] | None,
+    on_progress: Callable[[Record], None] | None, should_cancel: Callable[[], bool] | None, *,
+    previous: Snapshot | None = None, refresh: bool = False, expected_hash: str | None = None,
+) -> Record:
     original_hash = dataset_hash(config.dataset.path)
-    items = _dataset(config)
+    if expected_hash is not None and original_hash != expected_hash:
+        raise SnapshotError("Golden dataset changed before snapshot creation")
+    all_items = _dataset(config)
+    items = all_items
     if ids is not None:
         wanted = set(ids)
-        items = [item for item in items if item.id in wanted]
+        items = [item for item in all_items if item.id in wanted]
         if len(items) != len(wanted):
             raise ConfigError("Snapshot selection contains unknown question IDs")
-    if not items:
+    if not items and not refresh:
         raise ConfigError("Select at least one question for the gold snapshot")
 
     require_resolved(config.clickhouse.max_result_rows)
     databases = {item.db_host: config.clickhouse.profile_for(item.db_host).database for item in items}
     require_resolved(databases)
+    retained = {}
+    if previous is not None:
+        selected = {item.id for item in items}
+        by_id = {item.id: item for item in all_items if item.id not in selected}
+        retained = {
+            entry["id"]: entry for entry in previous.manifest["items"]
+            if (item := by_id.get(entry["id"])) is not None and _matches(entry, item)
+        }
+        for entry in retained.values():
+            if config.clickhouse.profile_for(entry["db_host"]).database != entry["database"]:
+                raise SnapshotError("ClickHouse 데이터베이스가 바뀌었습니다. 골든셋을 다시 불러오세요.")
+            databases[entry["db_host"]] = entry["database"]
     redact = secret_pattern(asdict(config))
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     entries: list[Record] = []
@@ -238,27 +300,25 @@ def create_snapshot(
     with TemporaryDirectory(prefix=".snapshot-", dir=root) as temp:
         staging = Path(temp)
         with gzip.open(staging / "results.jsonl.gz", "wt", encoding="utf-8") as output:
+            if previous is not None and retained:
+                with closing(previous.records()) as records:
+                    for row in records:
+                        check_cancel()
+                        if (entry := retained.pop(row["id"], None)) is not None:
+                            if any(row[key] != entry[key] for key in ("db_host", "gold_sql_hash", "database")):
+                                raise SnapshotError("Active gold snapshot manifest and results disagree")
+                            entries.append(entry)
+                            output.write(_json(row) + "\n")
+                if retained:
+                    raise SnapshotError("Active gold snapshot is missing one or more result records")
             for done, item in enumerate(items, start=1):
                 check_cancel()
                 executed_at = datetime.now(UTC).isoformat()
-                first = _execute(item, config, executor)
-                first_hash = _result_hash(first)
-                check_cancel()
-                second = _execute(item, config, executor)
-                row_count = len(first.rows)
-                warnings = []
-                if (first.ok or second.ok) and not same_result(item.gold_sql, first, second, config.scoring):
-                    warnings.append("nondeterministic")
-                if uses_volatile_functions(item.gold_sql):
-                    warnings.append("volatile_sql")
-                if first.ok and row_count == 0:
-                    warnings.append("zero_rows")
-                if first.ok and row_count > _WARNING_ROWS:
-                    warnings.append("many_rows")
+                first, warnings = check_gold(item, config, executor, check_cancel=check_cancel)
 
                 entry = {
                     "id": item.id, "db_host": item.db_host, "database": databases[item.db_host],
-                    "gold_sql_hash": _sql_hash(item.gold_sql), "ok": first.ok,
+                    "gold_sql_hash": _sql_hash(item.gold_sql), "item_hash": item_hash(item), "ok": first.ok,
                     "error": mask_secrets(first.error, redact=redact), "error_type": first.error_type,
                     "error_category": first.error_category, "error_code": first.error_code,
                     "error_name": first.error_name,
@@ -268,7 +328,7 @@ def create_snapshot(
                 output.write(_json({
                     **entry, "columns": list(first.columns), "column_types": list(first.column_types),
                     "rows": [[encode_value(cell) for cell in row] for row in first.rows],
-                    "row_count": row_count, "result_hash": first_hash,
+                    "row_count": len(first.rows), "result_hash": _result_hash(first),
                     "order_sensitive": row_order_matters(item.gold_sql, config.scoring),
                     "ms": first.ms, "executed_at": executed_at,
                 }) + "\n")
@@ -279,8 +339,6 @@ def create_snapshot(
                     })
 
         check_cancel()
-        if dataset_hash(config.dataset.path) != original_hash:
-            raise SnapshotError("Golden dataset changed during snapshot creation")
         ok = sum(entry["ok"] for entry in entries)
         manifest = {
             "dataset_path": config.dataset.path, "dataset_hash": original_hash, "item_count": len(entries), "success_count": ok,
@@ -289,6 +347,8 @@ def create_snapshot(
         }
         while True:
             check_cancel()
+            if dataset_hash(config.dataset.path) != original_hash:
+                raise SnapshotError("Golden dataset changed during snapshot creation")
             completed = datetime.now(UTC)
             snapshot_id = completed.strftime("%Y%m%d-%H%M%S")
             manifest.update(snapshot_id=snapshot_id, created_at=completed.isoformat())

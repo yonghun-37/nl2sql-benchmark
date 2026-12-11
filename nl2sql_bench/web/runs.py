@@ -136,7 +136,7 @@ def read_report_runs(directories: Sequence[Path], *config: object) -> list[Run]:
     return runs
 
 
-def compare_runs(runs: Sequence[Run], ids: Sequence[str]) -> Record:
+def compare_runs(runs: Sequence[Run], ids: Sequence[str], *, dataset_hash: str | None = None) -> Record:
     leaderboard = []
     by_difficulty = {}
     mismatch_reasons = {}
@@ -147,7 +147,11 @@ def compare_runs(runs: Sequence[Run], ids: Sequence[str]) -> Record:
 
     for run, run_id, label in zip(runs, ids, run_labels(runs), strict=True):
         overall = {key: run.overall.get(key) for key in METRIC_FIELDS}
-        leaderboard.append({**run.meta, "run_id": run_id, "label": label, "overall": overall})
+        digest = run.report_meta.get("dataset_hash")
+        leaderboard.append({
+            **run.meta, "run_id": run_id, "label": label, "overall": overall, "dataset_hash": digest,
+            "different_gold": bool(dataset_hash and digest and digest != dataset_hash),
+        })
         by_difficulty[run_id] = {difficulty: metrics.get("ex") for difficulty, metrics in run.by_difficulty.items()}
         mismatch_reasons[run_id] = overall["mismatch_reasons"]
         observed.update(run.by_difficulty)
@@ -168,6 +172,7 @@ def compare_runs(runs: Sequence[Run], ids: Sequence[str]) -> Record:
         "difficulties": order_difficulties(observed, (name for run in runs for name in run.difficulty_order)),
         "matrix": list(matrix.values()),
         "snapshot_mismatch": len({run.meta.get("snapshot_id") for run in runs}) > 1,
+        "dataset_mismatch": len({row["dataset_hash"] for row in leaderboard if row["dataset_hash"]}) > 1,
         "question_set_mismatch": {
             "mismatch": any(questions != common for questions in question_sets),
             "common_count": len(common),
@@ -176,7 +181,7 @@ def compare_runs(runs: Sequence[Run], ids: Sequence[str]) -> Record:
     }
 
 
-def _outcome(row: Record | None) -> str:
+def run_outcome(row: Record | None) -> str:
     if row is None or row.get("mismatch_reason") == "no_sql":
         return "unsubmitted"
     if row.get("mismatch_reason") in {"gold_error", "gold_missing", "pred_error", "timeout"} or row.get("status") in {"error", "timeout"}:
@@ -204,7 +209,7 @@ def select_run_questions(
         ids = string_list(value["run_ids"], "run_ids")
         if not ids:
             raise ConfigError("Select at least one run")
-        groups = [{row["id"] for row in result_states(directory(run_id)) if _outcome(row) == "wrong"}
+        groups = [{row["id"] for row in result_states(directory(run_id)) if run_outcome(row) == "wrong"}
                   for run_id in ids]
         return sorted(set.intersection(*groups))
 
@@ -234,4 +239,4 @@ def select_run_questions(
         scope = list(predictions)
     if kind == "same_as_run":
         return scope
-    return [qid for qid in scope if _outcome(results.get(qid, predictions.get(qid))) in statuses]
+    return [qid for qid in scope if run_outcome(results.get(qid, predictions.get(qid))) in statuses]

@@ -10,7 +10,9 @@ from uuid import uuid4
 
 from nl2sql_bench.config import ClickHouseConfig, Config, ConfigError, mask_secrets, secret_pattern
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor, Executor
-from nl2sql_bench.gold.snapshot import DEFAULT_SNAPSHOTS_DIR, SnapshotCancelled, SnapshotError, create_snapshot
+from nl2sql_bench.gold.snapshot import (
+    DEFAULT_SNAPSHOTS_DIR, SnapshotCancelled, SnapshotError, create_snapshot, refresh_snapshot,
+)
 from nl2sql_bench.mcp_client import MCPError
 from nl2sql_bench.pipeline.evaluate import EvaluationCancelled, EvaluationError, evaluate
 from nl2sql_bench.pipeline.generate import GenerationError, SystemFactory, generate
@@ -57,6 +59,8 @@ class Job:
     cancel_requested: Event = field(default_factory=Event)
     generation_task: asyncio.Task[Path] | None = None
     snapshot: bool = False
+    refresh_ids: list[str] | None = None
+    snapshot_dataset_hash: str | None = None
 
     def record(self) -> Record:
         return {
@@ -144,8 +148,11 @@ class JobManager:
         self._queue.put_nowait(job)
         return job
 
-    def enqueue_snapshot(self) -> Job:
-        job = Job(self.snapshots_dir / uuid4().hex, None, None, snapshot=True)
+    def enqueue_snapshot(self, *, ids: list[str] | None = None, dataset_hash: str | None = None) -> Job:
+        job = Job(
+            self.snapshots_dir / uuid4().hex, None, None, snapshot=True,
+            refresh_ids=ids, snapshot_dataset_hash=dataset_hash,
+        )
         self.snapshot_job = job
         self._queue.put_nowait(job)
         return job
@@ -198,10 +205,17 @@ class JobManager:
             if job.snapshot:
                 def snapshot() -> None:
                     config = self.scoring_config()
-                    create_snapshot(
-                        config, self.executor_factory(config.clickhouse), root=self.snapshots_dir,
-                        on_progress=progress, should_cancel=job.cancel_requested.is_set,
-                    )
+                    executor = self.executor_factory(config.clickhouse)
+                    if job.refresh_ids is None:
+                        create_snapshot(
+                            config, executor, root=self.snapshots_dir, on_progress=progress,
+                            should_cancel=job.cancel_requested.is_set,
+                        )
+                    else:
+                        refresh_snapshot(
+                            config, executor, job.refresh_ids, root=self.snapshots_dir, on_progress=progress,
+                            should_cancel=job.cancel_requested.is_set, expected_hash=job.snapshot_dataset_hash,
+                        )
 
                 await asyncio.to_thread(snapshot)
             else:

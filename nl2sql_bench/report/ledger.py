@@ -3,7 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from nl2sql_bench.pipeline.locking import acquire_file_lock
+from nl2sql_bench.pipeline.locking import acquire_file_lock, repair_jsonl_tail
 from nl2sql_bench.report.load import Record, mcp_metadata, prompt_label
 
 
@@ -42,19 +42,7 @@ def append_ledger(path: Path, entry: Record) -> None:
         raise OSError("Invalid ledger path")
     with path.open("a+b", buffering=0) as output:
         acquire_file_lock(output)
-        end = output.seek(0, 2)
-        pos = end
-        # A process may have stopped while writing its last line.
-        while pos:
-            start = max(0, pos - 4096)
-            output.seek(start)
-            newline = output.read(pos - start).rfind(b"\n")
-            if newline >= 0:
-                pos = start + newline + 1
-                break
-            pos = start
-        if pos != end:
-            output.truncate(pos)
+        pos = repair_jsonl_tail(output)
         try:
             if output.write(data) != len(data):
                 raise OSError("Incomplete ledger write")

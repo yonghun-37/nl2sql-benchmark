@@ -35,6 +35,7 @@
         <a href="#/new" id="new-tab">새 평가</a>
         <a href="#/compare" id="compare-tab">결과 비교</a>
         <a href="#/ledger" id="ledger-tab">기록</a>
+        <a href="#/golden" id="golden-tab">골든셋<span id="golden-tab-dirty" class="golden-dirty" aria-label="저장하지 않은 변경사항" hidden>●</span></a>
         <a href="#/prompts" id="prompts-tab">프롬프트</a>
         <a href="#/settings" id="settings-tab">설정</a>
         <button class="theme-toggle" id="theme-toggle" type="button" aria-label="테마 · 시스템" title="테마 · 시스템">
@@ -326,6 +327,103 @@
         <button id="run-action" class="button" type="button" hidden></button>
       </div>
     </section>
+  </template>
+
+  <template id="golden-view">
+    <header class="page-heading">
+      <h1>골든셋</h1>
+      <div class="actions">
+        <button class="button" id="golden-reload" type="button">다시 불러오기</button>
+        <button class="button primary" id="golden-add" type="button">문항 추가</button>
+      </div>
+    </header>
+    <section id="golden-refresh-notice" class="notice" aria-label="스냅샷 갱신" hidden>
+      <p>골든셋이 바뀌었습니다. 정답 스냅샷을 다시 만들어야 이 문항이 스냅샷으로 채점됩니다</p>
+      <button class="button" type="button" id="golden-refresh">변경 문항 스냅샷 갱신</button>
+    </section>
+    <p id="golden-status" class="message" role="status" hidden></p>
+    <p id="golden-error" class="message error" role="alert" hidden></p>
+    <div id="golden-errors" class="notice" role="alert" hidden></div>
+    <div class="golden-layout">
+      <section class="golden-list" aria-labelledby="golden-list-heading">
+        <h2 id="golden-list-heading">문항 목록</h2>
+        <label class="field">
+          <span class="field-label">검색 <kbd>/</kbd></span>
+          <input type="search" id="golden-search" placeholder="ID, 질문, SQL">
+        </label>
+        <div class="golden-filters">
+          <label class="field"><span class="field-label">난이도</span><select id="golden-filter-difficulty"></select></label>
+          <label class="field"><span class="field-label">DB 호스트</span><select id="golden-filter-host"></select></label>
+        </div>
+        <div class="golden-list-summary">
+          <p id="golden-count" class="num muted" role="status"></p>
+          <span class="muted">↑ ↓ 이동 · Enter 열기</span>
+        </div>
+        <div class="golden-list-columns muted" aria-hidden="true">
+          <span>ID</span><span>난이도</span><span>DB 호스트</span><span>질문</span>
+        </div>
+        <ul id="golden-items" class="plain-list"></ul>
+        <p id="golden-empty" class="muted empty" hidden>검색 조건에 맞는 문항이 없습니다.</p>
+        <div id="golden-pages" class="actions golden-pages" hidden>
+          <button class="button" id="golden-prev" type="button">이전</button>
+          <span id="golden-page" class="num muted"></span>
+          <button class="button" id="golden-next" type="button">다음</button>
+        </div>
+      </section>
+      <section class="golden-detail" aria-label="문항 편집">
+        <p id="golden-select-note" class="muted">목록에서 문항을 선택하세요.</p>
+        <form id="golden-form" class="form-stack" hidden>
+          <header class="section-heading golden-detail-heading">
+            <h2 id="golden-item-title" class="num"></h2>
+            <div class="actions">
+              <button class="button" id="golden-delete" type="button">삭제</button>
+              <button class="button primary" id="golden-save" type="submit">저장</button>
+            </div>
+          </header>
+          <label id="golden-new-id" class="field" hidden><span class="field-label">문항 ID</span><input id="golden-id" autocomplete="off"></label>
+          <label class="field"><span class="field-label">질문</span><textarea id="golden-question" rows="2" required></textarea></label>
+          <div class="golden-fields">
+            <label class="field"><span class="field-label">난이도</span><select id="golden-difficulty"></select></label>
+            <label class="field"><span class="field-label">DB 호스트</span><input id="golden-host" required></label>
+          </div>
+          <div>
+            <div class="section-heading golden-sql-heading">
+              <label for="golden-sql" class="field-label">정답 SQL</label>
+              <button class="button" id="golden-format" type="button">정렬</button>
+            </div>
+            <div class="prompt-code-editor golden-code">
+              <pre id="golden-lines" aria-hidden="true"></pre>
+              <div class="prompt-code-input">
+                <pre id="golden-highlight" aria-hidden="true"></pre>
+                <textarea id="golden-sql" wrap="off" spellcheck="false" autocapitalize="off" required></textarea>
+              </div>
+            </div>
+          </div>
+          <div id="golden-extra" class="golden-extra" hidden><h3>추가 필드</h3><dl></dl></div>
+        </form>
+        <section id="golden-result" class="section" aria-labelledby="golden-result-heading" hidden>
+          <header class="section-heading">
+            <h3 id="golden-result-heading">결과</h3>
+            <button class="button" id="golden-run" type="button">실행해 보기</button>
+          </header>
+          <div id="golden-result-body"></div>
+        </section>
+        <section id="golden-history" class="section" aria-labelledby="golden-history-heading" hidden>
+          <h3 id="golden-history-heading">이 문항 기록</h3>
+          <div id="golden-history-body"></div>
+        </section>
+      </section>
+    </div>
+    <dialog id="golden-confirm" aria-labelledby="golden-confirm-title" aria-describedby="golden-confirm-message">
+      <form method="dialog">
+        <h2 id="golden-confirm-title"></h2>
+        <p id="golden-confirm-message"></p>
+        <div class="actions">
+          <button class="button" value="cancel" autofocus>취소</button>
+          <button class="button primary" id="golden-confirm-action" value="confirm"></button>
+        </div>
+      </form>
+    </dialog>
   </template>
 
   <template id="ledger-view">

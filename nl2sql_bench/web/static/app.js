@@ -1,6 +1,7 @@
 import {$, button, count, element, errorText, get, option, post, request, showMessage} from "./ui.js";
 import {settingsView} from "./settings-view.js";
 import {promptsView} from "./prompts-view.js";
+import {goldenView} from "./golden-view.js";
 import {leakageBadge, promptLabel, renderPromptDiff} from "./prompt-diff.js";
 import {newView} from "./new-view.js";
 
@@ -51,7 +52,7 @@ let selected = new Set();
 let routeController;
 let currentDetail;
 let liveRun;
-let promptGuard;
+let routeGuard;
 let lastRoute = location.hash;
 
 function enableThemeToggle() {
@@ -680,6 +681,7 @@ function renderLeaderboard(leaders) {
     const name = run.system || run.run_id;
     const system = rowTitle(row, name);
     if (run.run_id !== name) system.append(element("span", "muted", run.run_id));
+    if (run.different_gold) system.append(element("span", "ledger-difference", "골든셋 다름"));
     const metrics = run.overall;
     row.insertCell().append(element("span", "score num", indexScore(metrics.benchmark_index)));
     const ex = row.insertCell();
@@ -909,6 +911,8 @@ async function compareView(ids, signal) {
     warnings.push(`실행마다 문항 세트가 다릅니다. 공통 문항은 ${count(data.question_set_mismatch.common_count)}개입니다.`);
   }
   if (data.snapshot_mismatch) warnings.push("실행마다 사용한 정답 스냅샷이 다릅니다.");
+  if (data.dataset_mismatch) warnings.push("실행마다 사용한 골든셋이 다릅니다.");
+  if (leaders.some((run) => run.different_gold)) warnings.push("현재 골든셋과 다른 데이터로 채점한 실행이 있습니다.");
   showMessage($("compare-warning"), warnings.join(" "));
   for (const format of ["xlsx", "csv"]) {
     const button = $(`export-${format}`);
@@ -975,7 +979,8 @@ async function ledgerView(signal) {
       count(run.items), indexScore(run.benchmark_index), percentage(run.ex),
       indexScore(run.r_ves), indexScore(run.tool_calls_mean),
     ]) row.insertCell().append(element("span", "num", value));
-    row.insertCell().append(element("span", run.different_gold ? "ledger-difference" : "", run.different_gold ? "골든셋 다름" : "–"));
+    const difference = [run.different_gold && "골든셋 다름", run.different_snapshot && "스냅샷 다름"].filter(Boolean).join(" · ");
+    row.insertCell().append(element("span", difference ? "ledger-difference" : "", difference || "–"));
     row.addEventListener("click", (event) => {
       if (!event.target.closest("a") && !window.getSelection().toString()) link.click();
     });
@@ -1184,7 +1189,7 @@ detail.addEventListener("close", () => {
 });
 
 async function showRoute() {
-  promptGuard = undefined;
+  routeGuard = undefined;
   if (detail.open) detail.close();
   routeController?.abort();
   routeController = new AbortController();
@@ -1192,7 +1197,8 @@ async function showRoute() {
   const [path, search] = (location.hash || "#/new").split("?", 2);
   const query = new URLSearchParams(search);
   const tabs = {"#/new": ["new-tab", "새 평가"], "#/compare": ["compare-tab", "결과 비교"],
-    "#/ledger": ["ledger-tab", "기록"], "#/prompts": ["prompts-tab", "프롬프트"], "#/settings": ["settings-tab", "설정"]};
+    "#/ledger": ["ledger-tab", "기록"], "#/golden": ["golden-tab", "골든셋"],
+    "#/prompts": ["prompts-tab", "프롬프트"], "#/settings": ["settings-tab", "설정"]};
   const tab = tabs[path];
   const title = tab?.[1] ?? "실행 기록";
   document.title = `${title} · NL2SQL 채점`;
@@ -1211,9 +1217,12 @@ async function showRoute() {
           void refreshRuns();
         },
       });
+    } else if (path === "#/golden") {
+      showPageMessage(title, "골든셋을 불러오는 중입니다.");
+      await goldenView(signal, (guard) => { routeGuard = guard; });
     } else if (path === "#/prompts") {
       showPageMessage(title, "프롬프트를 불러오는 중입니다.");
-      await promptsView(signal, (guard) => { promptGuard = guard; });
+      await promptsView(signal, (guard) => { routeGuard = guard; });
     } else if (path === "#/settings") {
       showPageMessage(title, "설정을 불러오는 중입니다.");
       await settingsView(signal, query);
@@ -1230,6 +1239,7 @@ async function showRoute() {
   } catch (error) {
     const recovery = {
       "#/new": "연결 설정과 골든셋 경로를 확인하세요.",
+      "#/golden": "설정된 골든셋 파일 경로를 확인하세요.",
       "#/settings": "설정 파일에 접근할 수 있는지 확인하세요.",
     };
     if (!signal.aborted) showPageMessage(title, errorText(error, recovery[path] ?? "실행 기록과 주소를 확인하세요."), true);
@@ -1255,8 +1265,8 @@ document.querySelector(".skip-link").addEventListener("click", (event) => {
   main.focus();
 });
 function openRoute() {
-  if (promptGuard && !promptGuard()) {
-    window.history.replaceState(window.history.state, "", lastRoute || "#/prompts");
+  if (routeGuard && !routeGuard()) {
+    window.history.replaceState(window.history.state, "", lastRoute);
     return;
   }
   lastRoute = location.hash;
