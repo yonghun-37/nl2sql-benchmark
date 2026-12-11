@@ -92,3 +92,21 @@ Korean hints per category, e.g.:
 - ch-check output with a fake client, including the hints and no secrets.
 
 Final message per AGENTS.md.
+
+## F. ClickHouse connection settings in the web UI (gap found by the user)
+The user never entered DB credentials. Today they come only from the YAML `clickhouse:` section
+(`${CH_USER}`/`${CH_PASSWORD}`), and if that section is missing the built-in defaults are used
+silently: user `default`, empty password, port 8123, database `default`. That alone fails every
+query with an auth error on a real server.
+- Add a "ClickHouse 연결" section to Settings, above 정답 스냅샷, stored in `.nlb/settings.json` like
+  the other registries (password write-only, `${VAR}` allowed, never returned, masked in logs):
+  default profile (port, user, password, database, secure, settings_mode, use_env_proxy) and
+  per-host overrides (host → database/port/user/password…). Pre-fill the host list from the distinct
+  `db_host` values of the golden set, showing the item count per host.
+- Precedence: settings.json > YAML > built-in defaults. Show where each effective value came from
+  ("설정", "YAML", "기본값").
+- If the effective profile still uses the built-in defaults for user/password, warn everywhere it
+  matters: on the settings section, at the new-run confirm step, and in `nlb ch-check` / `nlb run`
+  ("ClickHouse 계정이 설정되지 않아 기본값(default/빈 비밀번호)으로 접속합니다").
+- A "연결 확인" button per host runs the ch-check block for that host only.
+- Tests: precedence, the secret never returned, the defaults warning, and the host list from the golden set.
