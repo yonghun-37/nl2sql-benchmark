@@ -1,15 +1,17 @@
 import json
 import os
 import re
+from base64 import urlsafe_b64decode
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, NoReturn
 from urllib.parse import urlsplit
 
 from nl2sql_bench.config import (
-    ConfigError, load_config, mask_secrets, require_resolved, resolve_env, validate_mcp_transport,
+    ConfigError, load_config, mask_secrets, require_resolved, resolve_env, secret_pattern, validate_mcp_transport,
 )
 
 type Record = dict[str, Any]
@@ -31,10 +33,65 @@ _REGISTRIES = {"connections": _CONNECTION, "mcp_servers": _SERVER}
 _ENTRY_ID = re.compile(r"[A-Za-z0-9_-]+")
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_BEARER_PREFIX = re.compile(r"^Bearer\s+", re.IGNORECASE)
+_QUOTED_SECRET = re.compile(r"""(["'])(.*)\1""", re.DOTALL)
+_TOKEN_CHARS = re.compile(r"[A-Za-z0-9._~+/=-]+")
+_JWT_SHAPE = re.compile(r"[A-Za-z0-9_-]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+")
+_JSONC_STRING_OR_COMMENT = re.compile(r'"(?:[^"\\]|\\.)*"|//[^\r\n]*')
+_OPENCODE_ENV = re.compile(r"\{env:([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 class SettingsEntryNotFound(ConfigError):
     """A requested registry entry does not exist."""
+
+
+def normalize_secret(value: str, *, bearer: bool = True) -> str:
+    """Clean a literal credential copied from another tool."""
+    value = value.lstrip()
+    outer = _QUOTED_SECRET.fullmatch(value.rstrip())
+    if outer:
+        value = outer[2].lstrip()
+    if bearer:
+        value = _BEARER_PREFIX.sub("", value)
+    value = value.rstrip()
+    if bearer and not outer and (inner := _QUOTED_SECRET.fullmatch(value)):
+        value = inner[2].strip()
+    if not any(char.isspace() for char in value):
+        return value
+    compact = re.sub(r"[ \r\n]", "", value)
+    if _TOKEN_CHARS.fullmatch(compact):
+        return compact
+    raise ConfigError("토큰에 공백이나 줄바꿈이 섞여 있습니다")
+
+
+def token_summary(token: str) -> str:
+    """Describe the normalized token using unverified JWT payload claims."""
+    length = f"토큰 {len(token)}자"
+    match = _JWT_SHAPE.fullmatch(token)
+    if match is None:
+        return f"{length} · JWT 아님"
+    facts = [length, "JWT"]
+    payload = match[1]
+    try:
+        claims = json.loads(urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except (ValueError, RecursionError):
+        return " · ".join(facts)
+    if not isinstance(claims, dict):
+        return " · ".join(facts)
+    if type(exp := claims.get("exp")) in (int, float):
+        try:
+            expires = datetime.fromtimestamp(exp, UTC)
+            local_time = expires.astimezone().strftime("%Y-%m-%d %H:%M")
+        except (ValueError, OverflowError, OSError):
+            pass
+        else:
+            expired = " (만료됨)" if expires <= datetime.now(UTC) else ""
+            facts.append(f"만료 {local_time}{expired}")
+    for name in ("sub", "iss"):
+        if isinstance(claim := claims.get(name), str) and claim:
+            text = "".join(char if char.isprintable() else " " for char in claim)
+            facts.append(f"{name}={text.replace(token, '***')}")
+    return " · ".join(facts)
 
 
 def _reject_constant(_: str) -> NoReturn:
@@ -90,8 +147,8 @@ def _next_id(entries: list[Record], name: str) -> str:
     return entry_id
 
 
-def _import_settings(config_path: Path) -> Record:
-    config = load_config(config_path, resolve=False)
+def _import_settings(config_path: Path | None) -> Record:
+    systems = load_config(config_path, resolve=False).systems if config_path is not None else []
     connections: list[Record] = []
     servers: list[Record] = []
 
@@ -104,7 +161,7 @@ def _import_settings(config_path: Path) -> Record:
             return
         entries.append(entry)
 
-    for system in config.systems:
+    for system in systems:
         if not isinstance(system.name, str) or not system.name.strip():
             continue
         llm, mcp = system.llm, system.mcp
@@ -205,9 +262,9 @@ def public_entry(entry: Record, registry: str, redact: re.Pattern[str] | None) -
 
 
 class SettingsStore:
-    def __init__(self, path: str | Path, config_path: str | Path) -> None:
+    def __init__(self, path: str | Path, config_path: str | Path | None) -> None:
         self.path = Path(path).absolute()
-        self.config_path = Path(config_path).absolute()
+        self.config_path = Path(config_path).absolute() if config_path is not None else None
 
     def read(self) -> Record:
         """Read an existing settings file without initializing it."""
@@ -259,6 +316,9 @@ class SettingsStore:
     def resolve(self, value: Record) -> Record:
         resolved = resolve_env(value)
         require_resolved(resolved)
+        for field in ("api_key", "token"):
+            if field in resolved:
+                resolved[field] = normalize_secret(resolved[field], bearer=field == "token")
         return resolved
 
     def redaction_sources(self, settings: Record | None = None) -> list[Record]:
@@ -295,6 +355,8 @@ class SettingsStore:
                 if body.get("id", entry_id) != entry_id:
                     raise ConfigError("Settings IDs cannot be changed")
             patch = {key: value for key, value in body.items() if key != "id"}
+            if isinstance(value := patch.get(secret), str) and not _ENV_REF.search(value):
+                patch[secret] = normalize_secret(value, bearer=secret == "token")
             if patch.get(secret) == "":
                 patch.pop(secret)
             if registry == "connections" and isinstance(headers := patch.get("headers"), dict):
@@ -314,3 +376,47 @@ class SettingsStore:
 
     def delete(self, registry: str, entry_id: str) -> None:
         self.update(lambda data: data[registry].remove(registry_entry(data, registry, entry_id)))
+
+    def import_opencode(self, path: Path) -> list[str]:
+        try:
+            text = path.read_text(encoding="utf-8")
+            if path.suffix == ".jsonc":
+                text = _JSONC_STRING_OR_COMMENT.sub(
+                    lambda match: "" if match[0].startswith("//") else match[0], text,
+                )
+            data = json.loads(text, parse_constant=_reject_constant)
+        except (OSError, ValueError, RecursionError):
+            raise ConfigError("OpenCode 설정 파일을 읽을 수 없거나 JSON 형식이 올바르지 않습니다") from None
+        if not isinstance(data, dict) or not isinstance(servers := data.get("mcp", {}), dict):
+            raise ConfigError("OpenCode의 mcp 설정은 객체여야 합니다")
+
+        def add(settings: Record) -> list[str]:
+            entries = settings["mcp_servers"]
+            existing = {entry["id"] for entry in entries}
+            results: list[tuple[str, str]] = []
+            for name, server in servers.items():
+                if not isinstance(server, dict) or server.get("type") != "remote":
+                    continue
+                if name in existing:
+                    results.append((name, "이미 존재함"))
+                    continue
+                headers = server.get("headers", {})
+                if not isinstance(headers, dict):
+                    raise ConfigError("OpenCode의 MCP headers 설정은 객체여야 합니다")
+                authorization = next((value for key, value in headers.items() if key.lower() == "authorization"), "")
+                if not isinstance(authorization, str):
+                    raise ConfigError("OpenCode의 Authorization 값은 문자열이어야 합니다")
+                token = normalize_secret(authorization)
+                if match := _OPENCODE_ENV.fullmatch(token):
+                    token = "${" + match[1] + "}"
+                entry = {
+                    **_SERVER, "id": name, "name": name, "url": server.get("url"), "token": token,
+                    "auth": "bearer" if token else "none",
+                }
+                _validate_entry(entry, "mcp_servers")
+                entries.append(entry)
+                results.append((name, "가져옴 · 토큰 ***" if token else "가져옴 · 인증 없음"))
+            redact = secret_pattern([data, *self.redaction_sources(settings)])
+            return [f"{mask_secrets(name, redact=redact)} · {message}" for name, message in results]
+
+        return self.update(add)

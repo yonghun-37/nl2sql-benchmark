@@ -1,7 +1,9 @@
 import asyncio
 import json
 import ssl
+from base64 import urlsafe_b64encode
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -73,8 +75,17 @@ def _mock_http(
     monkeypatch.setattr("nl2sql_bench.mcp_client._MCPHTTPClient", make_client)
 
 
-def test_sdk_session_paginates_and_routes_concurrent_tool_results(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sdk_session_paginates_and_routes_concurrent_tool_results(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     from nl2sql_bench.mcp_client import MCPError, open_mcp
+    from nl2sql_bench.settings import SettingsStore
+
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text("dataset: {path: unused}\n", encoding="utf-8")
+    store = SettingsStore(tmp_path / "settings.json", config_file)
+    store.edit("mcp_servers", {"name": "Fixture", "url": _URL, "auth": "bearer", "token": f"bearer  {_TOKEN}"})
+    saved_token = store.read()["mcp_servers"][0]["token"]
 
     methods: list[str] = []
 
@@ -146,7 +157,7 @@ def test_sdk_session_paginates_and_routes_concurrent_tool_results(monkeypatch: p
             })
 
         _mock_http(monkeypatch, httpx.MockTransport(handle))
-        async with open_mcp(MCPConfig(_URL, token=_TOKEN)) as mcp:
+        async with open_mcp(MCPConfig(_URL, token=saved_token)) as mcp:
             assert await mcp.list_tools() == [
                 ToolSpec("search_metadata", "Read metadata", {"type": "object"}),
                 ToolSpec("get_details", "Read metadata", {"type": "object"}),
@@ -509,12 +520,56 @@ def test_cli_probes_without_config_and_prints_each_attempt(
         return httpx.Response(404, text=f"untrusted body {_TOKEN}")
 
     _mock_http(monkeypatch, httpx.MockTransport(handle))
-    monkeypatch.setenv("NLB_TEST_MCP_TOKEN", _TOKEN)
+    monkeypatch.setenv("NLB_TEST_MCP_TOKEN", ' "bEaReR   synthetic-\nmcp-token" ')
     assert main(["mcp-tools", "--url", _URL, "--token-env", "NLB_TEST_MCP_TOKEN", "--no-proxy"]) == 1
     output = capsys.readouterr()
     assert output.out.splitlines() == [
+        f"토큰 {len(_TOKEN)}자 · JWT 아님",
         f"Streamable HTTP · {_URL} · HTTP 404", f"SSE · {_URL} · HTTP 404", f"SSE(/sse) · {_URL}/sse · HTTP 404",
     ]
     assert "MCP 서버 앱이 설치" in output.err
     assert "untrusted body" not in output.err
     assert _TOKEN not in output.out + output.err
+
+
+def test_cli_diagnoses_actual_header_and_redacts_reflected_credentials(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path,
+) -> None:
+    from nl2sql_bench.cli import main
+
+    api_key = "synthetic-catalog-api-key"
+    payload = urlsafe_b64encode(json.dumps({"sub": api_key}).encode()).decode().rstrip("=")
+    token = f"e30.{payload}.c2ln"
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "dataset: {path: unused}\nsystems:\n"
+        "  - name: hygiene\n    type: llm_mcp\n"
+        f"    llm: {{provider: openai_compat, model: sample, api_key: {api_key}}}\n"
+        f"    mcp: {{url: '{_URL}'}}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("NLB_TEST_MCP_TOKEN", f'Bearer "{token}"')
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.headers["Authorization"] == f"Bearer {token}"
+        if request.method == "GET":
+            return httpx.Response(405)
+        payload = json.loads(request.content)
+        if payload["method"] == "initialize":
+            result = {
+                "protocolVersion": payload["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                "serverInfo": {"name": "fixture", "version": "1"},
+            }
+        elif payload["method"] == "tools/list":
+            result = {"tools": [{"name": token, "inputSchema": {"type": "object"}}]}
+        else:
+            return httpx.Response(202)
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+
+    _mock_http(monkeypatch, httpx.MockTransport(handle))
+    assert main(["mcp-tools", "--config", str(config_file), "--system", "hygiene",
+                 "--token-env", "NLB_TEST_MCP_TOKEN", "--transport", "streamable_http"]) == 0
+    output = capsys.readouterr()
+    assert f"토큰 {len(token)}자 · JWT · sub=***" in output.out
+    assert output.out.splitlines()[-1] == "***"
+    assert token not in output.out + output.err and api_key not in output.out + output.err

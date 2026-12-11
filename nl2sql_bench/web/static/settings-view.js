@@ -107,6 +107,39 @@ function editor(kind, entry, signal, begin, end, saved, closed) {
     auth.value = entry?.auth ?? "none";
     const token = secretInput(entry?.token);
     const tokenField = secretField("토큰", token, entry?.token);
+    const tokenHint = element("span", "hint");
+    tokenHint.id = "mcp-token-hint";
+    tokenHint.setAttribute("role", "status");
+    tokenHint.hidden = true;
+    token.setAttribute("aria-describedby", tokenHint.id);
+    tokenField.append(tokenHint);
+    function updateTokenHint() {
+      const quoted = /^(["'])(.*)\1$/s;
+      let value = token.value.trimStart();
+      const outer = quoted.exec(value.trimEnd());
+      if (outer) value = outer[2].trimStart();
+      const bearer = /^Bearer\s+/i;
+      const hasBearer = bearer.test(value);
+      value = value.replace(bearer, "").trimEnd();
+      if (!outer) value = (quoted.exec(value)?.[2] ?? value).trim();
+      const compact = value.replace(/[ \r\n]/g, "");
+      const messages = [];
+      if (token.value.trim() && !/\$\{[A-Za-z_][A-Za-z0-9_]*\}/.test(value)) {
+        const length = /^[A-Za-z0-9._~+/=-]+$/.test(compact) ? compact.length : value.length;
+        messages.push(`토큰 ${count(length)}자`);
+      }
+      if (hasBearer) messages.push("앞의 'Bearer '는 자동으로 제거됩니다");
+      showMessage(tokenHint, messages.join(" · "));
+    }
+    token.addEventListener("input", updateTokenHint);
+    token.addEventListener("paste", (event) => {
+      const pasted = event.clipboardData?.getData("text/plain");
+      if (!pasted || !/[\r\n]/.test(pasted)) return;
+      // Password inputs discard newlines on paste. Keep a separator for server validation.
+      event.preventDefault();
+      token.setRangeText(pasted.replace(/[\r\n]+/g, " "), token.selectionStart, token.selectionEnd, "end");
+      updateTokenHint();
+    });
     const syncAuth = () => { tokenField.hidden = auth.value !== "bearer"; };
     auth.addEventListener("change", syncAuth);
     syncAuth();
@@ -285,6 +318,7 @@ function registry(kind, entries, signal, addOnOpen) {
             result.textContent = `연결됨 · ${transport} · 도구 ${count(catalog.tools.length)}개`;
           }
         }
+        if (!isConnection && catalog?.token_info) result.textContent += `\n${catalog.token_info}`;
         expansion.hidden = isConnection && (!catalog || !!catalog.error);
         expansionTitle.textContent = isConnection ? "모델 목록" : "기본 도구";
         content.replaceChildren();

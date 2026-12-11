@@ -47,7 +47,7 @@ def test_chat_completion_converts_tools_and_usage(monkeypatch: pytest.MonkeyPatc
 
     async def chat() -> None:
         config = LLMConfig(
-            "openai_compat", "proxy-model", "https://proxy.example/v1", "synthetic-key", 0.2,
+            "openai_compat", "proxy-model", "https://proxy.example/v1", ' "synthetic-\nkey" ', 0.2,
             extra={"max_tokens": 50, "seed": 7, "vendor_option": "custom"},
         )
         async with OpenAICompatClient(config) as client:

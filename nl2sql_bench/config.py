@@ -320,8 +320,18 @@ def _load_clickhouse(
 
 
 def _load_system(
-    llm: dict[str, Any], mcp: dict[str, Any] | None = None, **options: Any
+    llm: dict[str, Any], mcp: dict[str, Any] | None = None, *, resolve: bool, **options: Any
 ) -> SystemConfig:
+    from nl2sql_bench.settings import normalize_secret
+
+    for section, key in ((llm, "api_key"), (mcp, "token")):
+        if not isinstance(section, dict):
+            continue
+        value = section.get(key)
+        if isinstance(value, str) and not isinstance(value, _UnresolvedEnv) and (
+            resolve or not _ENV_REFERENCE.search(value)
+        ):
+            section[key] = normalize_secret(value, bearer=key == "token")
     return SystemConfig(
         llm=LLMConfig(**llm),
         mcp=MCPConfig(**mcp) if mcp is not None else None,
@@ -361,7 +371,7 @@ def load_config(
         system_sections = sections.pop("systems", [])
         if not isinstance(system_sections, list):
             raise ConfigError("systems must be a list")
-        systems = [_load_system(**system) for system in system_sections]
+        systems = [_load_system(**system, resolve=resolve) for system in system_sections]
         presets = sections.get("question_presets", [])
         if not isinstance(presets, list) or any(not isinstance(preset, dict) for preset in presets):
             raise ConfigError("question_presets must be a list of objects")

@@ -10,6 +10,45 @@ from nl2sql_bench.types import ExecResult
 from tests.fakes import FakeExecutor
 
 
+def test_mcp_import_opencode_line_comments_references_and_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    source = Path("opencode.jsonc")
+    source.write_text(
+        r'''
+{
+  // Import remote MCP servers.
+  "mcp": {
+    "meta": {"type": "remote", "url": "https://tools.test/mcp//v1",
+             "headers": {"authorization": "bearer   fixture-\nimported-token"}},
+    "deferred": {"type": "remote", "url": "https://other.test/mcp",
+                 "headers": {"Authorization": "Bearer {env:OPENCODE_TEST_TOKEN}"}}, // keep reference
+    "local": {"type": "local", "command": ["fixture"]}
+  }
+}
+''',
+        encoding="utf-8",
+    )
+    assert main(["mcp-import-opencode"]) == 0
+    output = capsys.readouterr()
+    assert "meta" in output.out and "deferred" in output.out and "***" in output.out
+    assert "fixture-imported-token" not in output.out + output.err
+    settings_path = Path(".nlb/settings.json")
+    servers = {entry["id"]: entry for entry in loads(settings_path.read_text())["mcp_servers"]}
+    assert set(servers) == {"meta", "deferred"}
+    assert servers["meta"]["url"] == "https://tools.test/mcp//v1"
+    assert servers["meta"]["transport"] == "auto" and servers["meta"]["auth"] == "bearer"
+    assert servers["meta"]["token"] == "fixture-imported-token"
+    assert servers["deferred"]["token"] == "${OPENCODE_TEST_TOKEN}"
+
+    updated = source.read_text().replace("tools.test", "changed.test")
+    source.write_text(updated)
+    assert main(["mcp-import-opencode", str(source)]) == 0
+    assert "meta" in capsys.readouterr().out
+    assert {entry["id"]: entry for entry in loads(settings_path.read_text())["mcp_servers"]} == servers
+
+
 def test_validate_example_without_service_credentials(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

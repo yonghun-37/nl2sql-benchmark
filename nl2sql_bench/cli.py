@@ -11,7 +11,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from nl2sql_bench.config import (
-    MCP_TRANSPORTS, Config, ConfigError, MCPConfig, SystemConfig, load_config, mask_secrets, secret_pattern,
+    MCP_TRANSPORTS, Config, ConfigError, MCPConfig, SystemConfig, load_config, mask_secrets, require_resolved,
+    secret_pattern,
 )
 from nl2sql_bench.dataset import load_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
@@ -25,7 +26,7 @@ from nl2sql_bench.report.export import export_runs
 from nl2sql_bench.report.load import Record, load_runs
 from nl2sql_bench.run_spec import benchmark_items, prepare_run
 from nl2sql_bench.scoring.metrics import order_difficulties
-from nl2sql_bench.settings import DEFAULT_SETTINGS_PATH, SettingsStore
+from nl2sql_bench.settings import DEFAULT_SETTINGS_PATH, SettingsStore, normalize_secret, token_summary
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -67,6 +68,11 @@ def _build_parser() -> argparse.ArgumentParser:
     mcp_tools.add_argument("--token-env", metavar="VAR", help="Read the Bearer token from this environment variable")
     mcp_tools.add_argument("--transport", choices=MCP_TRANSPORTS)
     mcp_tools.add_argument("--no-proxy", action="store_true", help="Ignore system HTTP proxy settings")
+
+    mcp_import = commands.add_parser("mcp-import-opencode", help="Import OpenCode remote MCP servers")
+    mcp_import.add_argument("path", nargs="?", help="OpenCode settings file, defaults to opencode.json or opencode.jsonc")
+    mcp_import.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
+    mcp_import.add_argument("--config", help="Seed a new settings file from this benchmark YAML first")
 
     report = commands.add_parser("report", help="Build an offline HTML dashboard")
     report.add_argument("--runs", nargs="+", required=True)
@@ -232,9 +238,9 @@ def _presets(args: argparse.Namespace) -> int:
     return 0
 
 
-async def _mcp_tool_names(config: MCPConfig) -> list[str]:
+async def _mcp_tool_names(config: MCPConfig, redact: re.Pattern[str] | None) -> list[str]:
     def print_attempt(label: str, url: str, result: str) -> None:
-        print(f"{label} · {url} · {result}", flush=True)
+        print(f"{label} · {mask_secrets(url, redact=redact)} · {result}", flush=True)
 
     async with open_mcp(config, on_attempt=print_attempt) as client:
         tools, hidden = filter_tools(await client.list_tools(), config)
@@ -243,6 +249,7 @@ async def _mcp_tool_names(config: MCPConfig) -> list[str]:
 
 def _mcp_tools(args: argparse.Namespace) -> int:
     config: Config | None = None
+    redact: re.Pattern[str] | None = None
     try:
         if args.config:
             if not args.system:
@@ -267,13 +274,34 @@ def _mcp_tools(args: argparse.Namespace) -> int:
             mcp = replace(mcp, token=token, auth="bearer")
         mcp = replace(mcp, transport=args.transport or mcp.transport,
                       use_env_proxy=mcp.use_env_proxy and not args.no_proxy)
-        tools = asyncio.run(_mcp_tool_names(mcp))
+        token = None
+        if mcp.auth == "bearer" and isinstance(mcp.token, str):
+            require_resolved(mcp.token)
+            token = normalize_secret(mcp.token)
+        redact = secret_pattern([asdict(config) if config is not None else {}, asdict(mcp), {"token": token}])
+        if token:
+            print(mask_secrets(token_summary(token), redact=redact), flush=True)
+        tools = asyncio.run(_mcp_tool_names(mcp, redact))
     except (OSError, ValueError) as exc:
-        print(f"MCP tool inspection failed. {exc}", file=sys.stderr)
+        print(f"MCP tool inspection failed. {mask_secrets(str(exc), redact=redact)}", file=sys.stderr)
         return 1
-    redact = secret_pattern([asdict(config) if config is not None else {}, asdict(mcp)])
     for name in mask_secrets(tools, redact=redact):
         print(name)
+    return 0
+
+
+def _mcp_import_opencode(args: argparse.Namespace) -> int:
+    path = Path(args.path) if args.path else next(
+        (candidate for candidate in (Path("opencode.json"), Path("opencode.jsonc")) if candidate.is_file()),
+        Path("opencode.json"),
+    )
+    try:
+        results = SettingsStore(args.settings, args.config).import_opencode(path)
+    except (OSError, ConfigError) as exc:
+        print(f"OpenCode MCP 가져오기 실패. {exc}", file=sys.stderr)
+        return 1
+    for result in results:
+        print(result)
     return 0
 
 
@@ -372,6 +400,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _generate(args)
     if args.command == "mcp-tools":
         return _mcp_tools(args)
+    if args.command == "mcp-import-opencode":
+        return _mcp_import_opencode(args)
     if args.command == "serve":
         return _serve(args)
     if args.command == "presets":

@@ -4,7 +4,7 @@ import re
 import ssl
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 
@@ -22,6 +22,7 @@ from mcp.types import JSONRPCMessage, PaginatedRequestParams, TextContent
 
 from nl2sql_bench.config import ConfigError, MCPConfig, mask_secrets, require_resolved, secret_pattern
 from nl2sql_bench.llm.base import ToolSpec
+from nl2sql_bench.settings import normalize_secret
 
 
 SUBMIT_SQL_NAME = "submit_sql"
@@ -437,9 +438,12 @@ async def open_mcp(
         raise ConfigError("mcp.url must be a non-empty string")
     if config.auth not in ("none", "bearer"):
         raise ConfigError("mcp.auth must be none or bearer")
-    if config.auth == "bearer" and (not isinstance(config.token, str) or not config.token.strip()):
-        raise ConfigError("mcp.token must be a non-empty Bearer token")
-    redact = secret_pattern(asdict(config))
+    raw_token = config.token
+    if config.auth == "bearer":
+        if not isinstance(raw_token, str) or not (token := normalize_secret(raw_token)):
+            raise ConfigError("mcp.token must be a non-empty Bearer token")
+        config = replace(config, token=token)
+    redact = secret_pattern([asdict(config), {"token": raw_token}])
     endpoint = mask_secrets({"url": config.url}, redact=redact)["url"]
     if endpoint != config.url:
         raise ConfigError(f"MCP URL must exclude credentials. Use mcp.token for Bearer authentication at {endpoint}")

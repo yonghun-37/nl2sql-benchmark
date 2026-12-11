@@ -53,7 +53,7 @@ def request(client: TestClient, method: str, url: str, expected: int = 200, **kw
 def test_connection_masking_filter_and_refresh(settings_client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     from nl2sql_bench import model_registry
 
-    monkeypatch.setenv("TEST_WEB_NLB_KEY", _KEY)
+    monkeypatch.setenv("TEST_WEB_NLB_KEY", f' "{_KEY[:13]}\n{_KEY[13:]}" ')
     requests: list[httpx.Request] = []
     proxy_options: list[bool] = []
     status = 200
@@ -149,7 +149,7 @@ def test_mcp_and_spec_reverify_and_save_snapshot(
     request(client, "POST", "/api/settings/connections", 201, json={**_CONNECTION, "api_key": _KEY})
     server = request(client, "POST", "/api/settings/mcp", 201, json={
         "id": "meta", "name": "Metadata", "url": "https://tools.test/mcp",
-        "auth": "bearer", "token": _TOKEN, "default_tools": ["lookup", "run_sql"],
+        "auth": "bearer", "token": f' "Bearer   {_TOKEN}" ', "default_tools": ["lookup", "run_sql"],
         "transport": "sse", "use_env_proxy": False,
     })
     assert server["token"] == {"set": True, "env": None}
@@ -159,6 +159,7 @@ def test_mcp_and_spec_reverify_and_save_snapshot(
     assert request(client, "PUT", "/api/settings/mcp/meta", json={"transport": "auto"})["transport"] == "auto"
     verified = request(client, "POST", "/api/settings/mcp/meta/verify")
     assert (verified["transport"], verified["url"]) == ("sse", catalog.url)
+    assert verified["token_info"] == f"토큰 {len(_TOKEN)}자 · JWT 아님"
     assert {entry["name"]: entry["blocked"] for entry in verified["tools"]} == {"lookup": False, "run_sql": True}
     assert next(entry["reason"] for entry in verified["tools"] if entry["blocked"])
     for url in ("/api/settings/mcp", "/api/settings/mcp/meta", "/api/settings/defaults", "/api/prompts"):
@@ -190,6 +191,37 @@ def test_mcp_and_spec_reverify_and_save_snapshot(
     request(client, "PUT", "/api/settings/mcp/meta", json={"token": "", "enabled": False})
     request(client, "DELETE", "/api/settings/mcp/meta", 204)
     request(client, "GET", "/api/settings/mcp/meta", 404)
+
+
+def test_mcp_verify_shows_resolved_token_facts_even_on_failure(
+    settings_client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nl2sql_bench import mcp_registry
+    from nl2sql_bench.mcp_client import MCPError
+
+    token = "e30.eyJzdWIiOiJmaXh0dXJlIn0.c2ln"
+    monkeypatch.setenv("TEST_WEB_WRAPPED_TOKEN", f" 'bearer  {token[:10]}\n{token[10:]}' ")
+
+    @asynccontextmanager
+    async def open_catalog(config: MCPConfig) -> AsyncIterator[Catalog]:
+        assert config.token == token
+        if config.auth == "bearer":
+            raise MCPError(f"HTTP 401 {config.token}")
+        yield Catalog()
+
+    monkeypatch.setattr(mcp_registry, "open_mcp", open_catalog)
+    server = request(settings_client, "POST", "/api/settings/mcp", 201, json={
+        "id": "meta", "name": "Metadata", "url": "https://tools.test/mcp",
+        "auth": "bearer", "token": "${TEST_WEB_WRAPPED_TOKEN}",
+    })
+    assert server["token"] == {"set": True, "env": "TEST_WEB_WRAPPED_TOKEN"}
+    result = request(settings_client, "POST", "/api/settings/mcp/meta/verify")
+    assert result["error"] == "HTTP 401 ***"
+    assert result["token_info"] == f"토큰 {len(token)}자 · JWT · sub=fixture"
+    assert token not in json.dumps(result)
+
+    error = request(settings_client, "PUT", "/api/settings/mcp/meta", 422, json={"token": "x y!"})
+    assert error["detail"] == "토큰에 공백이나 줄바꿈이 섞여 있습니다"
 
 
 def test_question_selection_and_question_set_comparison(

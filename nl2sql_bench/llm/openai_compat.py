@@ -9,6 +9,7 @@ from openai.types.chat import ChatCompletionMessageParam, ChatCompletionToolPara
 
 from nl2sql_bench.config import ConfigError, LLMConfig, require_resolved
 from nl2sql_bench.llm.base import LLMResponse, Message, ToolCall, ToolSpec, Usage
+from nl2sql_bench.settings import normalize_secret
 
 
 _MAX_ATTEMPTS = 5
@@ -45,7 +46,8 @@ class OpenAICompatClient:
 
     def __init__(self, config: LLMConfig) -> None:
         require_resolved(config)
-        if not config.base_url or (not config.api_key and not config.api_key_optional):
+        api_key = normalize_secret(config.api_key, bearer=False) if config.api_key is not None else ""
+        if not config.base_url or (not api_key and not config.api_key_optional):
             raise ConfigError("The LiteLLM proxy requires llm.base_url and llm.api_key")
         if not isinstance(config.extra, dict):
             raise ConfigError("llm.extra must be a mapping")
@@ -56,7 +58,7 @@ class OpenAICompatClient:
             "Authorization" if key.lower() == "authorization" else key: value
             for key, value in config.headers.items()
         }
-        self._omit_auth = not config.api_key and "Authorization" not in headers
+        self._omit_auth = not api_key and "Authorization" not in headers
         restrict_redirects = config.api_key_optional or bool(headers)
         http_client = None
         if restrict_redirects or not config.use_env_proxy:
@@ -64,7 +66,7 @@ class OpenAICompatClient:
                 follow_redirects=not restrict_redirects, trust_env=config.use_env_proxy,
             )
         self._client = AsyncOpenAI(
-            base_url=config.base_url, api_key=config.api_key or "unused", max_retries=0,
+            base_url=config.base_url, api_key=api_key or "unused", max_retries=0,
             default_headers=headers, **({"http_client": http_client} if http_client is not None else {}),
         )
 

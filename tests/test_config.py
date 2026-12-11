@@ -63,7 +63,7 @@ systems:
 def test_masked_dump_covers_default_and_nested_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("NLB_TEST_API_KEY", 'fake-key: [#] "quoted"')
+    monkeypatch.setenv("NLB_TEST_API_KEY", 'fake-key:[#]"quoted"')
     path = tmp_path / "config.yaml"
     path.write_text(
         """
@@ -96,7 +96,7 @@ systems:
     assert masked["systems"][0]["mcp"]["tool_allowlist"] == ["get_table"]
     assert masked["systems"][0]["mcp"]["tool_denylist"] == ["execute_query"]
     assert config.dataset.split == "test"
-    assert config.systems[0].llm.api_key == 'fake-key: [#] "quoted"'
+    assert config.systems[0].llm.api_key == 'fake-key:[#]"quoted"'
 
     override = config.clickhouse.profile_for("192.0.2.10")
     assert (override.database, override.password, override.port, override.username) == (
@@ -106,6 +106,30 @@ systems:
         "bench",
     )
     assert config.clickhouse.profile_for("192.0.2.11").password == "fake-default"
+
+
+def test_yaml_normalizes_credentials_after_resolving_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NLB_HYGIENE_TOKEN", "fixture-\nlong-token")
+    config_file = tmp_path / "config.yaml"
+    config_file.write_text(
+        "dataset: {path: unused}\nsystems:\n"
+        '  - name: hygiene\n    type: llm_mcp\n'
+        '    llm: {provider: openai_compat, model: sample, api_key: \'"fixture-api-key"\'}\n'
+        "    mcp: {url: 'https://metadata.example/mcp', token: 'bearer   ${NLB_HYGIENE_TOKEN}'}\n",
+        encoding="utf-8",
+    )
+
+    resolved = load_config(config_file, env_file=None).systems[0]
+    assert resolved.llm.api_key == "fixture-api-key"
+    assert resolved.mcp and resolved.mcp.token == "fixture-long-token"
+    raw = load_config(config_file, resolve=False).systems[0]
+    assert raw.mcp and raw.mcp.token == "bearer   ${NLB_HYGIENE_TOKEN}"
+    monkeypatch.delenv("NLB_HYGIENE_TOKEN")
+    missing = load_config(config_file, env_file=None).systems[0]
+    with pytest.raises(ConfigError, match="Missing environment variable NLB_HYGIENE_TOKEN"):
+        require_resolved(missing.mcp)
 
 
 def test_invalid_yaml_error_excludes_source_values(tmp_path: Path) -> None:

@@ -12,7 +12,9 @@ from nl2sql_bench.mcp_registry import discover, server_config
 from nl2sql_bench.model_registry import ModelRegistry
 from nl2sql_bench.questions import parse_preset, preset_list, question_presets, resolve_questions
 from nl2sql_bench.run_spec import benchmark_items, prompt_paths
-from nl2sql_bench.settings import DEFAULTS, Record, SettingsStore, public_entry, registry_entry
+from nl2sql_bench.settings import (
+    DEFAULTS, Record, SettingsStore, normalize_secret, public_entry, registry_entry, token_summary,
+)
 from nl2sql_bench.web.runs import select_run_questions
 
 type Reply = Callable[..., JSONResponse]
@@ -87,16 +89,21 @@ def settings_routes(
         settings = store.load()
         entry = registry_entry(settings, "mcp_servers", entry_id)
         sources = store.redaction_sources(settings)
+        token_info = None
         try:
             mcp = server_config(store, entry)
             sources.append(asdict(mcp))
+            if mcp.auth == "bearer" and mcp.token and (token := normalize_secret(mcp.token)):
+                sources.append({"token": token})
+                token_info = token_summary(token)
             catalog, connection = await discover(mcp)
         except (ConfigError, MCPError) as exc:
-            return reply({"tools": [], "error": str(exc)}, *sources)
+            return reply({"tools": [], "error": str(exc), "token_info": token_info}, *sources)
         return reply({
             "tools": [{"name": tool.name, "description": tool.description, "blocked": tool.name in catalog.blocked,
                        "reason": catalog.blocked.get(tool.name)} for tool in catalog.tools],
             "error": None,
+            "token_info": token_info,
             **asdict(connection),
         }, *sources)
 

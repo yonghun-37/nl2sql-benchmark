@@ -175,7 +175,9 @@ def test_cli_lists_filtered_tools_and_generation_records_one_session(
     monkeypatch.setattr("nl2sql_bench.cli.open_mcp", connect, raising=False)
     args = ["--config", "config.yaml", "--system", "sample"]
     assert main(["mcp-tools", *args]) == 0
-    assert capsys.readouterr().out.splitlines() == ["search_metadata", "run_sql (hidden)"]
+    assert capsys.readouterr().out.splitlines() == [
+        f"토큰 {len(_TOKEN)}자 · JWT 아님", "search_metadata", "run_sql (hidden)",
+    ]
     assert lifetimes == ["open", "close"]
     lifetimes.clear()
 

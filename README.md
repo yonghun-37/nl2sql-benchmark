@@ -163,9 +163,13 @@ nlb mcp-tools --url http://host:8585/mcp --token-env OM_TOKEN
 ```
 
 - 명령은 시도한 전송 방식, URL, 결과를 줄마다 출력한다. 연결되면 찾은 도구를 출력하고 차단된 도구에 `(hidden)`을 붙인다. YAML의 허용·차단 목록도 확인하려면 `--config configs/local.yaml --system gpt-x+om`을 사용한다.
+- 웹 **연결 확인**과 `mcp-tools`는 토큰 길이와 JWT 형식 여부를 표시한다. JWT에는 확인 가능한 경우 로컬 만료 시각, `만료됨` 상태, `sub`, `iss`가 표시된다. 만료 시각은 서명 검증 없이 읽는다.
+- OpenCode 설정 등에서 복사한 `Bearer …`를 붙여 넣으면 접두사, 바깥 따옴표와 앞뒤 공백이 정리된다. 토큰이 줄바꿈으로 나뉘었으면 허용 문자만 남는 경우 이어 붙인다. 공백 오류가 표시되면 발급 화면에서 토큰을 다시 복사한다.
 - `404` 또는 웹 페이지 응답이면 URL에 `/mcp`가 포함되는지 확인한다. 배포 경로가 있는 경우 `http://host:8585/openmetadata/mcp`처럼 배포 경로까지 입력한다. OpenMetadata에서 **Settings → Applications**에 MCP Server 앱이 설치되어 있어야 한다. `401`·`403`이면 프로필의 **Access Token**에서 새 개인 토큰을 발급하거나 봇 JWT의 권한을 확인한다. [OpenMetadata 연결 가이드](https://docs.open-metadata.org/v1.12.x/how-to-guides/mcp/connect), [MCP 서버 설치 및 인증](https://docs.open-metadata.org/v1.12.x/how-to-guides/mcp)
 - 기본 `auto`는 Streamable HTTP를 먼저 시도하고, 전송 방식 또는 경로가 맞지 않으면 같은 URL에서 SSE를 시도한 뒤 필요하면 `/sse`를 붙여 시도한다. 서버 설정을 알고 있으면 `--transport streamable_http` 또는 `--transport sse`를 지정한다. 명시 모드는 입력한 URL을 사용한다. 웹에서는 **전송 방식**, YAML에서는 `mcp.transport`를 사용한다.
 - 사내 주소로 연결할 때 프록시 진단이 나오면 같은 명령에 `--no-proxy`를 추가해 비교한다. 웹 설정에서 해당 MCP 서버나 모델 연결의 **시스템 프록시 사용 (HTTP_PROXY)**을 끄거나 `NO_PROXY`에 호스트를 추가할 수 있다. YAML에서 끄려면 `mcp.use_env_proxy` 또는 `llm.use_env_proxy`를 `false`로 지정한다.
+
+OpenCode에서 이미 원격 MCP 서버를 설정했다면 `nlb mcp-import-opencode /path/to/opencode.jsonc`로 가져올 수 있다. 경로를 생략하면 현재 디렉터리에서 `opencode.json`과 `opencode.jsonc`를 순서대로 찾는다. `{env:VAR}` 참조는 `${VAR}`로 저장하고 같은 ID는 건너뛴다. 처음 설정 파일을 만들 때 기존 YAML 연결도 가져오려면 `--config configs/local.yaml`을 함께 지정한다.
 
 ## 7. 보안 및 데이터 보관
 
@@ -178,6 +182,7 @@ nlb mcp-tools --url http://host:8585/mcp --token-env OM_TOKEN
 | --- | --- | --- |
 | `nlb validate` | `--config PATH` `[--exec]` | 골든셋 스키마를 검증한다. `--exec`를 지정하면 정답 SQL도 실행한다. |
 | `nlb mcp-tools` | `--config PATH --system NAME` 또는 `--url URL [--token-env VAR]`, `[--transport MODE] [--no-proxy]` | MCP 연결을 점검하고 도구 목록을 표시한다. |
+| `nlb mcp-import-opencode` | `[PATH] [--settings PATH] [--config PATH]` | OpenCode에 등록된 원격 MCP 서버를 가져온다. |
 | `nlb generate` | `--config PATH --system NAME` `[--run-id ID]` `[--resume]` `[--limit N]` `[--difficulty LEVEL]` `[--ids ID1,ID2]` | SQL을 생성해 `runs/<id>/predictions.jsonl`에 저장한다. |
 | `nlb evaluate` | `--config PATH --run runs/<id>` | 기존 또는 외부에서 만든 예측 파일을 채점해 `results.jsonl`과 `summary.json`을 작성한다. |
 | `nlb run` | `--config PATH`, `--system NAME` 또는 `--model CONN/MODEL [--mcp IDS] [--settings PATH] [--preset NAME]`, 공통 문항 선택 옵션 | 생성과 채점을 순서대로 실행한다. |
