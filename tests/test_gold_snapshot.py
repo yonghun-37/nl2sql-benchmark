@@ -1,3 +1,4 @@
+import gzip
 import json
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -13,6 +14,14 @@ from nl2sql_bench.pipeline.evaluate import evaluate
 from nl2sql_bench.scoring.compare import compare
 from nl2sql_bench.types import ExecResult
 from tests.fakes import FakeExecutor
+
+
+class SequentialExecutor:
+    def __init__(self, *results: ExecResult) -> None:
+        self.results = iter(results)
+
+    def execute(self, host: str, sql: str) -> ExecResult:
+        return next(self.results)
 
 
 @pytest.fixture
@@ -168,6 +177,71 @@ def test_snapshot_row_warnings_limits_and_cancel(config: Config, tmp_path: Path)
     assert not list(tmp_path.glob(".snapshot-*"))
 
 
+@pytest.mark.parametrize(("sql", "strict_order", "order_sensitive"), [
+    ("SELECT 1", "auto", False),
+    ("SELECT * FROM (SELECT 1 ORDER BY 1)", "auto", False),
+    ("SELECT 1 ORDER BY 1", "auto", True),
+    ("SELECT 1", "always", True),
+    ("SELECT 1 ORDER BY 1", "never", False),
+])
+def test_snapshot_equality_respects_row_order(
+    config: Config, tmp_path: Path, sql: str, strict_order: str, order_sensitive: bool,
+) -> None:
+    from nl2sql_bench.gold.snapshot import create_snapshot, load_current, verify_snapshot
+
+    dataset = Path(config.dataset.path)
+    dataset.write_text(dataset.read_text().replace("SELECT 1", sql))
+    config.scoring.strict_order = strict_order
+    first = ExecResult(True, ("n",), [(1,), (2,), (2,)])
+    reordered = ExecResult(True, ("n",), first.rows[::-1])
+    manifest = create_snapshot(config, SequentialExecutor(first, reordered), root=tmp_path)
+    assert manifest["items"][0]["warnings"] == (["nondeterministic"] if order_sensitive else [])
+    report = verify_snapshot(config, FakeExecutor({sql: reordered}), root=tmp_path)
+    assert report["changed"] == ([{"id": "q1", "reason": "result_changed"}] if order_sensitive else [])
+    snapshot = load_current(tmp_path)
+    assert snapshot is not None
+    assert next(snapshot.records())["order_sensitive"] is order_sensitive
+
+
+@pytest.mark.parametrize(("relative_delta", "float_tol", "changed"), [
+    (1e-12, 1e-6, False),
+    (1e-3, 1e-6, True),
+    (1e-12, 0, True),
+])
+def test_snapshot_equality_uses_float_tolerance(
+    config: Config, tmp_path: Path, relative_delta: float, float_tol: float, changed: bool,
+) -> None:
+    from nl2sql_bench.gold.snapshot import create_snapshot, verify_snapshot
+
+    config.scoring.float_tol = float_tol
+    total = 100.25
+    first = ExecResult(True, ("total",), [(total,)])
+    repeated = ExecResult(True, ("total",), [(total * (1 + relative_delta),)])
+    manifest = create_snapshot(config, SequentialExecutor(first, repeated), root=tmp_path)
+    assert manifest["items"][0]["warnings"] == (["nondeterministic"] if changed else [])
+    report = verify_snapshot(config, FakeExecutor({"SELECT 1": repeated}), root=tmp_path)
+    assert report["changed"] == ([{"id": "q1", "reason": "result_changed"}] if changed else [])
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_verify_uses_current_scoring_for_existing_snapshots(config: Config, tmp_path: Path, legacy: bool) -> None:
+    from nl2sql_bench.gold.snapshot import create_snapshot, verify_snapshot
+
+    first = ExecResult(True, ("n",), [(1,), (2,)])
+    reordered = ExecResult(True, ("n",), first.rows[::-1])
+    config.scoring.strict_order = "always"
+    manifest = create_snapshot(config, FakeExecutor({"SELECT 1": first}), root=tmp_path)
+    if legacy:
+        path = tmp_path / manifest["snapshot_id"] / "results.jsonl.gz"
+        with gzip.open(path, "rt", encoding="utf-8") as source:
+            record = json.loads(source.readline())
+        record.pop("order_sensitive", None)
+        with gzip.open(path, "wt", encoding="utf-8") as output:
+            output.write(json.dumps(record) + "\n")
+    config.scoring.strict_order = "auto"
+    assert verify_snapshot(config, FakeExecutor({"SELECT 1": reordered}), root=tmp_path)["changed"] == []
+
+
 def test_hashes_distinguish_order_and_canonicalize_maps(config: Config, tmp_path: Path) -> None:
     from nl2sql_bench.gold.snapshot import create_snapshot, load_current, verify_snapshot
 
@@ -180,7 +254,7 @@ def test_hashes_distinguish_order_and_canonicalize_maps(config: Config, tmp_path
     reordered = [(dict(reversed(list(value.items()))),) for value, in reversed(values)]
     second = FakeExecutor({"SELECT 1": ExecResult(True, ("n",), reordered)})
     report = verify_snapshot(config, second, root=tmp_path)
-    assert report["changed"] == [{"id": "q1", "reason": "result_changed"}]
+    assert report["changed"] == []
     create_snapshot(config, second, root=tmp_path)
     snapshot = load_current(tmp_path)
     assert snapshot is not None

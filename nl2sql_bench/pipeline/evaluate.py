@@ -20,10 +20,10 @@ from nl2sql_bench.dataset import dataset_hash, filter_items, load_dataset
 from nl2sql_bench.executor.clickhouse import Executor
 from nl2sql_bench.gold.snapshot import DEFAULT_SNAPSHOTS_DIR, load_current
 from nl2sql_bench.pipeline.locking import acquire_prediction_lock
-from nl2sql_bench.scoring.compare import compare_with_alignment
+from nl2sql_bench.scoring.compare import compare_with_alignment, row_order_matters
 from nl2sql_bench.scoring.metrics import UNGRADED_REASONS, compute_metrics
 from nl2sql_bench.scoring.preview import result_previews
-from nl2sql_bench.scoring.sql_norm import em_norm, has_top_level_order_by
+from nl2sql_bench.scoring.sql_norm import em_norm
 from nl2sql_bench.types import ExecResult, GoldenItem
 
 
@@ -116,9 +116,7 @@ def _score(
     if pred_sql is not None and status == "ok":
         pred = executor.execute(item.db_host, pred_sql)
         exact_match = em_norm(item.gold_sql, pred_sql)
-    ordered = scoring.strict_order == "always" or (
-        scoring.strict_order == "auto" and gold.ok and pred.ok and has_top_level_order_by(item.gold_sql)
-    )
+    ordered = gold.ok and pred.ok and row_order_matters(item.gold_sql, scoring)
     ex, reason, alignment = compare_with_alignment(gold, pred, ordered, scoring)
     gold_preview, pred_preview = result_previews(
         gold, pred, alignment, float(scoring.float_tol), ordered=ordered, matched=ex, redact=redact,

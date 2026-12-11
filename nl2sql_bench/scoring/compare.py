@@ -6,6 +6,7 @@ from typing import Any
 
 from nl2sql_bench.config import ScoringConfig, require_resolved
 from nl2sql_bench.scoring.normalize import normalize_value
+from nl2sql_bench.scoring.sql_norm import has_top_level_order_by
 from nl2sql_bench.types import ExecResult
 
 
@@ -179,6 +180,14 @@ def _match_with_tolerance(
         return None
 
     return search(())
+
+
+def row_order_matters(gold_sql: str, cfg: ScoringConfig) -> bool:
+    """Apply the configured row-order policy to a gold query."""
+    require_resolved(cfg.strict_order)
+    return cfg.strict_order == "always" or (
+        cfg.strict_order == "auto" and has_top_level_order_by(gold_sql)
+    )
 
 
 def compare(

@@ -341,9 +341,9 @@ MCP 서버 (Streamable HTTP):
 ### 14.1 저장
 - 위치: `gold_snapshots/<snapshot_id>/` (`.gitignore`). `snapshot_id` = 생성 시각 `YYYYmmdd-HHMMSS`. `gold_snapshots/current` 파일에 활성 스냅샷 id.
 - `manifest.json`: 생성 시각, 골든셋 경로·해시, 문항 수, 성공/실패 수, ClickHouse 호스트별 database, 패키지 버전.
-- `results.jsonl.gz`: 문항당 1줄 `{id, db_host, database, gold_sql_hash, ok, error, error_type, columns, column_types, rows, row_count, result_hash, ms, executed_at}`.
+- `results.jsonl.gz`: 문항당 1줄 `{id, db_host, database, gold_sql_hash, ok, error, error_type, columns, column_types, rows, row_count, result_hash, order_sensitive, ms, executed_at}`.
 - 값은 **타입 보존 인코딩**으로 저장한다 (예: `{"$t":"decimal","v":"1.10"}`, datetime/date/UUID/IPv4/bytes/Array/Tuple/Map/NaN/Inf 포함). 불러온 결과로 비교한 판정이 실시간 실행 결과로 비교한 판정과 항상 같아야 한다.
-- `result_hash`: 정규화된 결과 기준 (행 순서 무관 버전과 순서 포함 버전 둘 다).
+- `result_hash`에는 정규화된 결과의 순서 포함·순서 무관 해시를 모두 저장한다. `order_sensitive`는 생성 시 설정에 해당하는 해시가 `ordered`인지 나타낸다.
 - 결과가 `max_result_rows`를 넘는 정답은 실패로 기록 (골든셋 점검 대상).
 
 ### 14.2 사용
@@ -354,9 +354,9 @@ MCP 서버 (Streamable HTTP):
 - summary.json과 run_meta에 `gold_source`, `snapshot_id`, 스냅샷에서 가져온 문항 수를 기록. 비교 화면에서 실행끼리 스냅샷이 다르면 경고.
 
 ### 14.3 점검
-- `nlb gold snapshot [--ids/--preset]`: 정답 SQL 전체 실행 → 새 스냅샷 생성 후 활성화. 각 정답을 **두 번** 실행해 결과 해시가 다르면 `nondeterministic` 경고 (ORDER BY 없는 LIMIT 등).
+- `nlb gold snapshot [--ids/--preset]`은 각 정답 SQL을 **두 번** 실행해 스냅샷을 만들고 활성화한다. 두 실행 결과가 채점 규칙에 따라 다르면 `nondeterministic` 경고를 기록한다.
 - 정적 점검 경고: 정답 SQL에 `now()`, `today()`, `yesterday()`, `rand*()`, `generateUUID*()` 등 실행마다 달라지는 함수 사용; 결과 0행; 결과 행 수 과다(> 10,000).
-- `nlb gold verify`: 정답을 다시 실행해 스냅샷 해시와 비교 → 데이터가 정말 고정인지 확인. 달라진 문항 목록 출력.
+- `nlb gold verify`는 스냅샷에서 복원한 결과를 다시 실행한 결과와 비교한다. 생성과 검증 모두 §4.2의 `scoring.strict_order`와 `scoring.float_tol`을 적용한다. 행 순서를 무시하는 문항에서 행 배치만 바뀐 경우에는 변경을 보고하지 않는다.
 - `nlb gold status`: 활성 스냅샷 요약, 실패·경고 문항.
 
 ### 14.4 결과 미리보기

@@ -19,10 +19,11 @@ from typing import Any
 from sqlglot import exp, parse
 from sqlglot.errors import SqlglotError
 
-from nl2sql_bench.config import Config, ConfigError, mask_secrets, require_resolved, secret_pattern
+from nl2sql_bench.config import Config, ConfigError, ScoringConfig, mask_secrets, require_resolved, secret_pattern
 from nl2sql_bench.dataset import dataset_hash, load_dataset
 from nl2sql_bench.executor.clickhouse import Executor
 from nl2sql_bench.gold.codec import decode_value, encode_value
+from nl2sql_bench.scoring.compare import compare, row_order_matters
 from nl2sql_bench.scoring.normalize import normalize_value
 from nl2sql_bench.types import ExecResult, GoldenItem
 
@@ -98,6 +99,12 @@ def _result_hash(result: ExecResult) -> dict[str, str] | None:
         return checksum.hexdigest()
 
     return {"ordered": digest(row_hashes), "unordered": digest(sorted(row_hashes))}
+
+
+def same_result(gold_sql: str, a: ExecResult, b: ExecResult, cfg: ScoringConfig) -> bool:
+    """Compare two executions of a gold query with scoring semantics."""
+    equal, _ = compare(a, b, ordered=row_order_matters(gold_sql, cfg), cfg=cfg)
+    return equal
 
 
 @dataclass(frozen=True)
@@ -238,7 +245,7 @@ def create_snapshot(
                 second = _execute(item, config, executor)
                 row_count = len(first.rows)
                 warnings = []
-                if first.ok != second.ok or first_hash != _result_hash(second):
+                if (first.ok or second.ok) and not same_result(item.gold_sql, first, second, config.scoring):
                     warnings.append("nondeterministic")
                 if uses_volatile_functions(item.gold_sql):
                     warnings.append("volatile_sql")
@@ -257,7 +264,9 @@ def create_snapshot(
                 output.write(_json({
                     **entry, "columns": list(first.columns), "column_types": list(first.column_types),
                     "rows": [[encode_value(cell) for cell in row] for row in first.rows],
-                    "row_count": row_count, "result_hash": first_hash, "ms": first.ms, "executed_at": executed_at,
+                    "row_count": row_count, "result_hash": first_hash,
+                    "order_sensitive": row_order_matters(item.gold_sql, config.scoring),
+                    "ms": first.ms, "executed_at": executed_at,
                 }) + "\n")
                 if on_progress is not None:
                     on_progress({
@@ -309,7 +318,7 @@ def verify_snapshot(config: Config, executor: Executor, *, root: Path = DEFAULT_
             live = _execute(item, config, executor)
             if not live.ok:
                 reason = "execution_failed"
-            elif _result_hash(live) != row["result_hash"]:
+            elif not same_result(item.gold_sql, execution_result(row), live, config.scoring):
                 reason = "result_changed"
             else:
                 continue
