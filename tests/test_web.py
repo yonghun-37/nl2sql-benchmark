@@ -142,6 +142,48 @@ def test_serves_setup(client: TestClient, solver: Solver) -> None:
     }
 
 
+def test_clickhouse_profiles_show_sources_and_keep_password_write_only(
+    paths: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nl2sql_bench.web.app import create_app
+
+    config, runs = paths
+    config.write_text(config.read_text() + "\nclickhouse:\n  hosts: {fixture.test: {port: 8443}}\n")
+    monkeypatch.setenv("NLB_CH_TEST_PASSWORD", "synthetic-db-password")
+    with TestClient(create_app(config, runs, settings_path=tmp_path / "settings.json"),
+                    base_url="http://localhost") as client:
+        url = "/api/settings/clickhouse"
+        initial = client.get(url).json()
+        assert initial["hosts"]["fixture.test"]["count"] == 2
+        assert initial["hosts"]["fixture.test"]["values"]["port"] == 8443
+        assert initial["hosts"]["fixture.test"]["sources"]["port"] == "YAML"
+        assert initial["hosts"]["fixture.test"]["password_source"] == "기본값"
+        assert "기본값(default/빈 비밀번호)" in initial["hosts"]["fixture.test"]["warning"]
+        selection = client.post("/api/questions/resolve", headers=_HEADERS, json={"ids": ["q1"]}).json()
+        assert "기본값(default/빈 비밀번호)" in selection["clickhouse_warnings"]["fixture.test"]
+        saved = client.put(url, headers=_HEADERS, json={
+            "values": {"port": 8124, "username": "reader", "password": "${NLB_CH_TEST_PASSWORD}"},
+        })
+        assert saved.status_code == 200
+        assert "synthetic-db-password" not in saved.text and "NLB_CH_TEST_PASSWORD" not in saved.text
+        host = saved.json()["hosts"]["fixture.test"]
+        assert host["values"]["port"] == 8124
+        assert host["sources"]["port"] == "설정"
+        assert host["password_source"] == "설정"
+        assert host["warning"] is None
+        selection = client.post("/api/questions/resolve", headers=_HEADERS, json={"ids": ["q1"]}).json()
+        assert selection["clickhouse_warnings"] == {}
+        empty = client.put(url, headers=_HEADERS, json={
+            "host": "fixture.test", "values": {"database": "warehouse", "password": ""},
+        }).json()["hosts"]["fixture.test"]
+        assert empty["password_override"] and not empty["password_set"]
+        assert empty["values"]["database"] == "warehouse" and empty["sources"]["database"] == "설정"
+        inherited = client.put(url, headers=_HEADERS, json={
+            "host": "fixture.test", "values": {"password": None},
+        }).json()["hosts"]["fixture.test"]
+        assert inherited["password_set"] and not inherited["password_override"]
+
+
 def test_serves_frontend_assets_locally(client: TestClient) -> None:
     index = client.get("/")
     assert index.status_code == 200

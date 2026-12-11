@@ -11,12 +11,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from nl2sql_bench.ch_settings import account_warnings, merge_clickhouse
 from nl2sql_bench.config import (
     MCP_TRANSPORTS, Config, ConfigError, MCPConfig, SystemConfig, load_config, mask_secrets, require_resolved,
     secret_pattern,
 )
-from nl2sql_bench.dataset import load_dataset
+from nl2sql_bench.dataset import filter_items, load_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
+from nl2sql_bench.executor.diagnostics import check_clickhouse
 from nl2sql_bench.gold.snapshot import create_snapshot, load_current, verify_snapshot
 from nl2sql_bench.mcp_client import filter_tools, open_mcp
 from nl2sql_bench.pipeline.evaluate import evaluate
@@ -31,6 +33,7 @@ from nl2sql_bench.report.single import build_run_reports
 from nl2sql_bench.run_spec import benchmark_items, prepare_run
 from nl2sql_bench.scoring.metrics import order_difficulties
 from nl2sql_bench.settings import DEFAULT_SETTINGS_PATH, SettingsStore, normalize_secret, token_summary
+from nl2sql_bench.types import GoldenItem
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -39,6 +42,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     validate = commands.add_parser("validate", help="Check the golden dataset")
     validate.add_argument("--config", required=True)
+    validate.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
     validate.add_argument("--exec", dest="execute", action="store_true", help="Execute every gold SQL query")
 
     for command, help_text in (("generate", "Generate SQL predictions"), ("run", "Generate and score SQL predictions")):
@@ -63,6 +67,13 @@ def _build_parser() -> argparse.ArgumentParser:
     evaluate = commands.add_parser("evaluate", help="Score SQL predictions")
     evaluate.add_argument("--config", required=True)
     evaluate.add_argument("--run", required=True)
+    evaluate.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
+
+    check = commands.add_parser("ch-check", help="Check ClickHouse connections and sample gold SQL")
+    check.add_argument("--config", required=True)
+    check.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
+    check.add_argument("--host", help="Check only this host")
+    check.add_argument("--sample", default=3, type=int, help="Number of gold queries to check per host")
 
     mcp_tools = commands.add_parser("mcp-tools", help="Check an MCP server and list its tools")
     mcp_source = mcp_tools.add_mutually_exclusive_group(required=True)
@@ -114,15 +125,47 @@ def _build_parser() -> argparse.ArgumentParser:
     snapshot.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
     verify = gold_commands.add_parser("verify", help="Compare the active snapshot to live results")
     verify.add_argument("--config", required=True)
+    verify.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
     status = gold_commands.add_parser("status", help="Show the active snapshot and its issues")
     status.add_argument("--config", help="Configuration for masking known credentials")
+    status.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
 
     return parser
 
 
-def _validate(config_path: str, execute: bool) -> int:
+def _with_clickhouse_settings(config: Config, store: SettingsStore) -> Config:
+    return replace(config, clickhouse=merge_clickhouse(config.clickhouse, store.clickhouse()))
+
+
+def _ch_check(args: argparse.Namespace) -> int:
+    try:
+        if args.sample < 0:
+            raise ConfigError("--sample must be non-negative")
+        config = _with_clickhouse_settings(load_config(args.config), SettingsStore(args.settings, args.config))
+        items = benchmark_items(config)
+        hosts = [args.host] if args.host is not None else sorted({item.db_host for item in items})
+        failed = False
+        for host in hosts:
+            output, ok = check_clickhouse(config, host, items, args.sample)
+            print(output)
+            failed |= not ok
+    except (OSError, ValueError) as exc:
+        print(f"ClickHouse 점검 실패. {exc}", file=sys.stderr)
+        return 1
+    return int(failed)
+
+
+def _warn_clickhouse_accounts(config: Config, items: Sequence[GoldenItem]) -> None:
+    redact = secret_pattern(asdict(config))
+    for host, warning in account_warnings(config.clickhouse, (item.db_host for item in items)).items():
+        print(mask_secrets(f"{host} · {warning}", redact=redact), file=sys.stderr)
+
+
+def _validate(config_path: str, execute: bool, settings_path: str) -> int:
     try:
         config = load_config(config_path)
+        if execute:
+            config = _with_clickhouse_settings(config, SettingsStore(settings_path, config_path))
         items, errors = load_dataset(config.dataset.path, config.dataset.field_map)
     except (ConfigError, OSError) as exc:
         print(f"Validation failed. {exc}", file=sys.stderr)
@@ -161,14 +204,18 @@ def _validate(config_path: str, execute: bool) -> int:
     return 1 if errors or failures else 0
 
 
-def _evaluate(config_path: str, run_dir: str) -> int:
+def _evaluate(config_path: str, run_dir: str, settings_path: str, *, config: Config | None = None) -> int:
     try:
-        config = load_config(config_path)
-        evaluate(config, run_dir, ClickHouseExecutor(config.clickhouse))
+        if config is None:
+            config = _with_clickhouse_settings(load_config(config_path), SettingsStore(settings_path, config_path))
+        summary = evaluate(config, run_dir, ClickHouseExecutor(config.clickhouse))
     except (OSError, ValueError) as exc:
         print(f"Evaluation failed. {exc}", file=sys.stderr)
         return 1
     print(f"Wrote results.jsonl and summary.json to {run_dir}")
+    gold_errors = summary["metrics"]["overall"]["gold_errors"]
+    if gold_errors:
+        print(f"채점 불가(정답 실행 실패) {gold_errors}문항")
     return 0
 
 
@@ -177,8 +224,11 @@ def _generate(args: argparse.Namespace) -> int:
     config = None
     try:
         config = load_config(args.config)
-        if args.command == "run" and args.model is not None:
+        if args.command == "run":
             store = SettingsStore(args.settings, args.config)
+            config = _with_clickhouse_settings(config, store)
+        if args.command == "run" and args.model is not None:
+            assert store is not None
             run_dir = asyncio.run(_generate_from_spec(args, config, store))
         else:
             if args.command == "run" and (args.mcp is not None or args.preset is not None):
@@ -187,6 +237,10 @@ def _generate(args: argparse.Namespace) -> int:
                 [item_id.strip() for item_id in args.ids.split(",") if item_id.strip()]
                 if args.ids is not None else None
             )
+            if args.command == "run":
+                _warn_clickhouse_accounts(config, filter_items(
+                    benchmark_items(config), ids=ids, difficulty=args.difficulty, limit=args.limit,
+                ))
             run_dir = asyncio.run(generate(
                 config, args.system, run_id=args.run_id, resume=args.resume, limit=args.limit,
                 difficulty=args.difficulty, ids=ids,
@@ -201,7 +255,7 @@ def _generate(args: argparse.Namespace) -> int:
 
     print(f"Wrote predictions.jsonl to {run_dir}")
     if args.command == "run":
-        return _evaluate(args.config, str(run_dir))
+        return _evaluate(args.config, str(run_dir), args.settings, config=config)
     return 0
 
 
@@ -224,6 +278,7 @@ async def _generate_from_spec(args: argparse.Namespace, config: Config, store: S
     run = await prepare_run(config, store, {
         "model": {"connection_id": connection_id, "model_id": model_id}, "mcp": servers, "questions": questions,
     }, question_limit=args.limit)
+    _warn_clickhouse_accounts(config, filter_items(benchmark_items(config), ids=run.spec.questions.ids))
     prefix = re.sub(r"[^A-Za-z0-9._+-]+", "-", run.system.name)[:64]
     run_id = args.run_id if args.run_id is not None else f"{prefix}-{datetime.now(UTC):%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
     redact = secret_pattern([asdict(config), asdict(run.system), *store.redaction_sources()])
@@ -332,7 +387,7 @@ def _gold(args: argparse.Namespace) -> int:
     config = None
     try:
         if args.config is not None:
-            config = load_config(args.config)
+            config = _with_clickhouse_settings(load_config(args.config), SettingsStore(args.settings, args.config))
         redact = secret_pattern(asdict(config)) if config is not None else None
         if args.gold_command == "status":
             snapshot = load_current()
@@ -452,9 +507,11 @@ def _serve(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.command == "validate":
-        return _validate(args.config, args.execute)
+        return _validate(args.config, args.execute, args.settings)
     if args.command == "evaluate":
-        return _evaluate(args.config, args.run)
+        return _evaluate(args.config, args.run, args.settings)
+    if args.command == "ch-check":
+        return _ch_check(args)
     if args.command in ("generate", "run"):
         return _generate(args)
     if args.command == "mcp-tools":

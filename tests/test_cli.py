@@ -3,11 +3,57 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from clickhouse_connect.driver.exceptions import DatabaseError
+from clickhouse_connect.driver.query import QueryResult
 
 from nl2sql_bench.cli import main
 from nl2sql_bench.config import ClickHouseConfig, ConfigError
 from nl2sql_bench.types import ExecResult
 from tests.fakes import FakeExecutor
+
+
+def test_ch_check_uses_effective_profile_and_scrubs_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    Path("config.yaml").write_text(
+        "dataset: {path: golden.jsonl}\nclickhouse: {default: {password: synthetic-db-password}}\n"
+    )
+    Path("golden.jsonl").write_text(
+        '{"id":"q1","question":"One","gold_sql":"SELECT missing","db_host":"local","difficulty":"easy"}\n'
+        '{"id":"q2","question":"Two","gold_sql":"SELECT 2","db_host":"local","difficulty":"easy"}\n'
+        '{"id":"q3","question":"Three","gold_sql":"SELECT 3","db_host":"elsewhere","difficulty":"easy"}\n'
+    )
+
+    class Client:
+        server_settings: dict[str, object] = {}
+        sends_settings = False
+
+        def set_client_setting(self, key: str, value: object) -> None:
+            self.sends_settings = True
+
+        def query(self, sql: str, *, settings: dict[str, object] | None = None) -> QueryResult:
+            if sql.startswith("SELECT version"):
+                return QueryResult(result_set=[("25.8", "reader", "test", 1)])
+            if settings or self.sends_settings:
+                raise DatabaseError("Cannot modify settings in readonly mode", code=164)
+            if sql == "SELECT getSetting('readonly')":
+                return QueryResult(result_set=[(1,)])
+            assert sql == "SELECT missing"
+            raise DatabaseError("unknown table synthetic-db-password", code=60)
+
+    def connect(**options: object) -> Client:
+        assert options["host"] == "local"
+        assert options["password"] == "synthetic-db-password"
+        return Client()
+
+    monkeypatch.setattr("clickhouse_connect.get_client", connect)
+    assert main(["ch-check", "--config", "config.yaml", "--host", "local", "--sample", "1"]) == 1
+    output = capsys.readouterr().out
+    assert "settings_mode auto가 자동으로 전환합니다" in output
+    assert "unknown_table" in output and "60" in output and "기본 DB" in output
+    assert "unknown table ***" in output and "synthetic-db-password" not in output
+    assert "q2" not in output and "elsewhere" not in output
 
 
 def test_mcp_import_opencode_line_comments_references_and_collision(

@@ -84,6 +84,8 @@ def _tables(run: Run) -> list[tuple[str, list[str], list[list[str]]]]:
         ("도구 호출 (평균 / p50 / p90)", _distribution(overall.get("tool_calls"), legacy_mean=overall.get("tool_calls_mean"))),
         ("최대 단계 도달률", _percent(overall.get("max_steps_hit_rate"))),
     ]
+    if overall.get("gold_errors"):
+        headline.insert(len(score_labels) + 1, ("채점 불가(정답 실행 실패)", str(overall["gold_errors"])))
     buckets = overall.get("ex_by_tool_calls") or {}
     reasons = overall.get("mismatch_reasons") or {}
     by_tool = overall.get("tool_calls_by_name") or {}

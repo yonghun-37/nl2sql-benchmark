@@ -697,6 +697,14 @@ mark { background: var(--rule-soft); color: var(--ink); text-decoration: underli
 }
 
 .gold-settings { margin-top: 12px; }
+.ch-profile { border-bottom: 1px solid var(--rule-soft); padding: 10px 0; }
+.ch-profile > summary { cursor: pointer; font-weight: 600; }
+.ch-profile-form { padding: 12px 0 4px; max-width: 780px; }
+.ch-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr)); gap: 12px; }
+.ch-warning { display: block; margin: 4px 0 0 1em; color: var(--grader); font-weight: 400; }
+.ch-output { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
+#clickhouse-account-warning { white-space: pre-line; }
+.run-execution-errors { padding-block: 8px 14px; }
 #gold-progress { width: min(100%, 360px); accent-color: var(--grader); }
 .gold-issue-list { margin: 6px 0 14px; padding-inline-start: 22px; overflow-wrap: anywhere; }
 .preview-pair { margin-top: 10px; }

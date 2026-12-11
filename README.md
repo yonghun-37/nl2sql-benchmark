@@ -44,7 +44,7 @@ dataset:
     difficulty: level
 ```
 
-`clickhouse.default`에 포트, 기본 데이터베이스, TLS 사용 여부를 맞춘다. 호스트별 설정이 다르면 골든셋의 `db_host` 값으로 `clickhouse.hosts`의 키를 지정하고 필요한 값만 덮어쓴다. 실행할 시스템의 `llm.model`에는 사내 LiteLLM에 등록된 모델 별칭을 입력한다. 아래 명령은 예제의 MCP 시스템 이름인 `gpt-x+om`을 사용한다.
+`clickhouse.default`에 포트, 기본 데이터베이스, TLS 사용 여부를 맞춘다. 호스트별 설정이 다르면 골든셋의 `db_host` 값으로 `clickhouse.hosts`의 키를 지정하고 필요한 값만 덮어쓴다. 웹의 **설정 → ClickHouse 연결**에서 같은 항목을 설정할 수 있다. 저장한 웹 설정은 YAML보다 우선하며, 각 필드에 `설정`, `YAML`, `기본값`이 표시된다. 실행할 시스템의 `llm.model`에는 사내 LiteLLM에 등록된 모델 별칭을 입력한다. 아래 명령은 예제의 MCP 시스템 이름인 `gpt-x+om`을 사용한다.
 
 저장소 루트에 `.env`를 만들고 사내에서 발급받은 값으로 설정한다. YAML의 `${VAR}`가 해당 값을 참조하며, 셸 환경변수가 같은 이름의 `.env` 값보다 우선한다.
 
@@ -177,7 +177,31 @@ nlb mcp-tools --url http://host:8585/mcp --token-env OM_TOKEN
 
 OpenCode에서 이미 원격 MCP 서버를 설정했다면 `nlb mcp-import-opencode /path/to/opencode.jsonc`로 가져올 수 있다. 경로를 생략하면 현재 디렉터리에서 `opencode.json`과 `opencode.jsonc`를 순서대로 찾는다. `{env:VAR}` 참조는 `${VAR}`로 저장하고 같은 ID는 건너뛴다. 처음 설정 파일을 만들 때 기존 YAML 연결도 가져오려면 `--config configs/local.yaml`을 함께 지정한다.
 
-## 7. 보안 및 데이터 보관
+## 7. ClickHouse 연결 문제 해결
+
+```bash
+nlb ch-check --config configs/local.yaml
+nlb ch-check --config configs/local.yaml --host 192.0.2.10 --sample 1
+```
+
+호스트마다 접속 대상, 프록시 사용 여부, 서버·계정·기본 DB, 읽기 전용 값과 설정 적용 여부를 표시한다. 기본으로 앞의 정답 SQL 3개를 실행한다. 연결과 설정 전송만 확인하려면 `--sample 0`을 사용한다. 웹에서는 **설정 → 정답 스냅샷 → ClickHouse 점검**으로 전체를 확인하거나 **ClickHouse 연결 → 연결 확인**에서 호스트 하나만 확인할 수 있다.
+
+| 분류 | 코드 또는 증상 | 확인할 항목 |
+| --- | --- | --- |
+| `connect` | DNS, 연결 거부, 프록시, 포트 오류 | HTTP 8123 또는 TLS 8443을 확인한다. 9000과 9440은 네이티브 포트다. `db_host`에는 호스트명 또는 IP만 넣고 포트는 프로필에 설정한다. 프록시 연결이라면 `NO_PROXY`에 DB 호스트를 추가하거나 `use_env_proxy: false`를 지정한다. |
+| `tls` | 인증서, TLS 연결 실패 | `secure`와 포트, 인증서가 신뢰하는 호스트 이름을 확인한다. |
+| `auth` | 516, 192 | `CH_USER`, `CH_PASSWORD` 또는 웹 연결 프로필을 확인한다. 기본값은 `default` 계정과 빈 비밀번호다. |
+| `readonly_settings` | 164 또는 읽기 전용 설정 변경 거부 | `settings_mode: auto`(기본)는 읽기 전용을 확인한 뒤 설정을 빼고 한 번 재시도한다. `none`을 지정하려면 읽기 전용 계정이 필요하다. |
+| `unknown_table`, `unknown_database` | 60, 81 | 호스트 프로필의 기본 `database`를 골든 SQL에서 사용하는 데이터베이스에 맞춘다. |
+| `syntax`, `unknown_column` | 62, 47 | 정답 SQL이면 골든셋을 확인한다. 예측 SQL이면 답안의 문법과 컬럼 이름을 확인한다. |
+| `timeout`, `too_many_rows`, `memory` | 159/209, 158/396, 241 | 쿼리의 실행 시간, 결과 행 수와 DB 메모리 제한을 확인한다. |
+| `guard`, `other` | 읽기 전용 SQL 검사 또는 기타 오류 | 단일 SELECT/WITH인지 확인하거나 점검에 출력되는 서버 메시지를 확인한다. |
+
+`.nlb/settings.json`에 저장한 비밀번호는 화면에서 다시 표시되지 않는다. `${CH_PASSWORD}` 같은 환경변수 참조를 저장할 수 있다. 웹에서 다른 파일을 사용하면 CLI에서도 같은 `--settings PATH`를 지정한다. 실행 답안지에서 정답 또는 예측 오류 분류를 선택하면 해당 문항을 볼 수 있다. 정답 실행 실패는 EX 분모에서 제외하고 **채점 불가(정답 실행 실패)**로 집계한다.
+
+연결 오류를 수정했거나 기본 DB를 변경했고 활성 스냅샷을 쓰고 있다면 **정답 스냅샷**에서 다시 검증하거나 새 스냅샷을 만든다. `none` 모드는 계정의 서버 제한을 따른다. 서버가 초과 시 결과 일부를 반환하도록 설정되어 있으면 클라이언트는 잘린 결과를 구분할 수 없다.
+
+## 8. 보안 및 데이터 보관
 
 - 풀이 모델은 ClickHouse 접속정보나 쿼리 실행 도구를 받지 않는다. 정답 SQL 검증과 채점에서만 읽기 전용 ClickHouse 계정과 실행 시간 제한을 사용한다.
 - `data/`의 실제 골든셋, `runs/`, `reports/`, `gold_snapshots/`, `.env`, `.nlb/`, `configs/local*.yaml`은 Git에 커밋하지 않는다. 결과와 트레이스에도 실제 질문, SQL, 도구 응답이 포함될 수 있으므로 사내 PC에 보관한다. 저장소에는 합성 샘플 `data/sample_golden.jsonl`만 둔다.
@@ -187,6 +211,7 @@ OpenCode에서 이미 원격 MCP 서버를 설정했다면 `nlb mcp-import-openc
 | 명령 | 주요 옵션 | 동작 |
 | --- | --- | --- |
 | `nlb validate` | `--config PATH` `[--exec]` | 골든셋 스키마를 검증한다. `--exec`를 지정하면 정답 SQL도 실행한다. |
+| `nlb ch-check` | `--config PATH [--host HOST] [--sample N] [--settings PATH]` | ClickHouse의 연결, 설정 전송, 정답 SQL을 호스트별로 진단한다. |
 | `nlb mcp-tools` | `--config PATH --system NAME` 또는 `--url URL [--token-env VAR]`, `[--transport MODE] [--no-proxy]` | MCP 연결을 점검하고 도구 목록을 표시한다. |
 | `nlb mcp-import-opencode` | `[PATH] [--settings PATH] [--config PATH]` | OpenCode에 등록된 원격 MCP 서버를 가져온다. |
 | `nlb generate` | `--config PATH --system NAME` `[--run-id ID]` `[--resume]` `[--limit N]` `[--difficulty LEVEL]` `[--ids ID1,ID2]` | SQL을 생성해 `runs/<id>/predictions.jsonl`에 저장한다. |

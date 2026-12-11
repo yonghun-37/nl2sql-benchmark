@@ -336,6 +336,7 @@ def test_cli_runs_same_spec_with_two_servers_and_lists_yaml_presets(
     assert "Small set: 1" in capsys.readouterr().out
     assert cli.main(["run", *base, "--model", "fixture/org/model", "--mcp", "east,west",
                      "--preset", "Small set", "--run-id", "cli-fixture"]) == 0
+    assert "ClickHouse 계정이 설정되지 않아 기본값(default/빈 비밀번호)" in capsys.readouterr().err
     run = runs / "cli-fixture"
     meta = json.loads((run / "run_meta.json").read_text())
     assert meta["spec"]["questions"] == {"preset": "Small set", "ids": ["q1"], "rule": None}

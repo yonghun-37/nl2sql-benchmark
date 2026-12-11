@@ -3,7 +3,7 @@ import json
 import re
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import Enum
@@ -178,6 +178,7 @@ def execution_result(row: Record) -> ExecResult:
     return ExecResult(
         ok=row["ok"], columns=row["columns"], rows=decode_value(row["rows"]),
         ms=row["ms"], error=row["error"], error_type=row["error_type"], column_types=row["column_types"],
+        error_category=row.get("error_category"), error_code=row.get("error_code"), error_name=row.get("error_name"),
     )
 
 
@@ -192,9 +193,10 @@ def _execute(item: GoldenItem, config: Config, executor: Executor) -> ExecResult
     result = executor.execute(item.db_host, item.gold_sql)
     if result.ok and len(result.rows) > int(config.clickhouse.max_result_rows):
         return ExecResult(
-            False, ms=result.ms, error="ClickHouse exceeded max_result_rows", error_type="pred_error",
+            False, ms=result.ms, error="too_many_rows: ClickHouse exceeded max_result_rows",
+            error_type="gold_error", error_category="too_many_rows",
         )
-    return result
+    return result if result.ok else replace(result, error_type="gold_error")
 
 
 def _package_versions() -> dict[str, str]:
@@ -258,6 +260,8 @@ def create_snapshot(
                     "id": item.id, "db_host": item.db_host, "database": databases[item.db_host],
                     "gold_sql_hash": _sql_hash(item.gold_sql), "ok": first.ok,
                     "error": mask_secrets(first.error, redact=redact), "error_type": first.error_type,
+                    "error_category": first.error_category, "error_code": first.error_code,
+                    "error_name": first.error_name,
                     "warnings": warnings,
                 }
                 entries.append(entry)

@@ -74,11 +74,21 @@ def prediction_states(directory: Path) -> list[Record]:
 
 def result_states(directory: Path) -> list[Record]:
     fields = ("id", "difficulty", "status", "ex", "mismatch_reason")
-    return [
-        {key: row.get(key) for key in fields}
-        for row in _rows(directory, "results.jsonl")
-        if isinstance(row.get("id"), str)
-    ]
+    states = []
+    for row in _rows(directory, "results.jsonl"):
+        if not isinstance(row.get("id"), str):
+            continue
+        state = {key: row.get(key) for key in fields}
+        for side in ("gold", "pred"):
+            execution = row.get(f"{side}_exec")
+            if isinstance(execution, dict) and (category := execution.get("error_category")):
+                state[f"{side}_error_category"] = category
+            elif (side == "gold" and row.get("mismatch_reason") == "gold_error") or (
+                side == "pred" and isinstance(execution, dict) and execution.get("error")
+            ):
+                state[f"{side}_error_category"] = "other"
+        states.append(state)
+    return states
 
 
 def trace_summary(directory: Path, trace_path: object, *, redact: re.Pattern[str] | None) -> Record | None:

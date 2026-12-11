@@ -50,3 +50,6 @@ class ExecResult:
     error_type: str | None = None
     column_types: Sequence[str] = ()
     server_ms: float | None = None
+    error_code: int | None = None
+    error_name: str | None = None
+    error_category: str | None = None

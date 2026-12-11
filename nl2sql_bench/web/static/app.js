@@ -1,4 +1,4 @@
-import {$, count, element, errorText, get, option, post, request, showMessage} from "./ui.js";
+import {$, button, count, element, errorText, get, option, post, request, showMessage} from "./ui.js";
 import {settingsView} from "./settings-view.js";
 import {newView} from "./new-view.js";
 
@@ -245,7 +245,7 @@ function bubble(id, mark, reason, open, runLabel) {
 }
 
 function keyboardGrid(grid, rows) {
-  const first = grid.querySelector(".bubble");
+  const first = grid.querySelector(".bubble:not([hidden])");
   if (!first) return () => {};
   let current = first;
   current.tabIndex = 0;
@@ -276,6 +276,7 @@ function keyboardGrid(grid, rows) {
   grid.addEventListener("focusin", focus);
   grid.addEventListener("keydown", keydown);
   return () => {
+    current.tabIndex = -1;
     grid.removeEventListener("focusin", focus);
     grid.removeEventListener("keydown", keydown);
   };
@@ -283,7 +284,7 @@ function keyboardGrid(grid, rows) {
 
 function wrappedRows(grid) {
   const rows = new Map();
-  for (const button of grid.querySelectorAll(".bubble")) {
+  for (const button of grid.querySelectorAll(".bubble:not([hidden])")) {
     const top = button.offsetTop;
     if (!rows.has(top)) rows.set(top, []);
     rows.get(top).push(button);
@@ -385,7 +386,9 @@ async function runView(id, signal) {
     if (entry.mark !== mark || entry.reason !== reason) {
       setBubble(entry.button, question, mark, reason, "", animate && (mark === "correct" || mark === "wrong"));
     }
-    Object.assign(entry, {mark, reason, graded});
+    Object.assign(entry, {
+      mark, reason, graded, gold: cell.gold_error_category, pred: cell.pred_error_category,
+    });
   }
 
   for (const item of payload.sheet.items) {
@@ -410,7 +413,78 @@ async function runView(id, signal) {
     sheet.append(band);
   }
   if (!entries.size) sheet.append(element("p", "empty", "선택된 문항이 없습니다. 새 평가에서 실행 조건을 확인하세요."));
-  keyboardGrid(sheet, () => wrappedRows(sheet));
+  let releaseKeyboard = keyboardGrid(sheet, () => wrappedRows(sheet));
+  let failureFilter = null;
+
+  function renderExecutionErrors(summary) {
+    const parent = $("run-execution-errors");
+    const rows = [];
+    const totals = {gold: 0, pred: 0};
+    for (const [side, label] of [["gold", "정답 실행 실패"], ["pred", "예측 실행 실패"]]) {
+      const categories = new Map(Object.entries(summary?.error_breakdown?.[side] ?? {}));
+      if (!summary?.error_breakdown) {
+        for (const entry of entries.values()) {
+          const category = entry[side];
+          if (category) categories.set(category, (categories.get(category) ?? 0) + 1);
+        }
+      }
+      totals[side] = [...categories.values()].reduce((total, n) => total + n, 0);
+      if (!totals[side]) continue;
+      const row = element("div", "actions");
+      row.append(element("strong", "", `${label} ${count(totals[side])}`));
+      for (const [category, total] of categories) {
+        const filter = button(`${category} ${count(total)}`);
+        filter.setAttribute("aria-label", `${label} ${category} ${count(total)}문항`);
+        filter.setAttribute("aria-pressed", String(failureFilter?.side === side && failureFilter?.category === category));
+        filter.addEventListener("click", () => {
+          failureFilter = failureFilter?.side === side && failureFilter?.category === category ? null : {side, category};
+          applyFailureFilter(summary);
+          const filters = [...parent.querySelectorAll("button")];
+          (filters.find((control) => control.getAttribute("aria-label") === filter.getAttribute("aria-label"))
+            ?? filters[0])?.focus();
+        });
+        row.append(filter);
+      }
+      rows.push(row);
+    }
+    const executedGold = entries.size - (summary?.metrics?.overall?.gold_missing ?? 0);
+    if (totals.gold * 2 > executedGold) {
+      const warning = element("p", "notice", "채점 환경 문제일 가능성이 큽니다 → ");
+      const check = element("a", "", "ClickHouse 점검");
+      check.href = "#/settings?check=clickhouse";
+      warning.append(check);
+      rows.unshift(warning);
+    }
+    if (failureFilter) {
+      const clear = button("필터 초기화");
+      clear.addEventListener("click", () => {
+        failureFilter = null;
+        applyFailureFilter(summary);
+        parent.querySelector("button")?.focus();
+      });
+      const label = element("p", "muted", `표시 ${count([...entries.values()].filter(({button}) => !button.hidden).length)}문항`);
+      label.setAttribute("role", "status");
+      const actions = element("div", "actions");
+      actions.append(label, clear);
+      rows.push(actions);
+    }
+    parent.replaceChildren(...rows);
+    parent.hidden = !rows.length;
+  }
+
+  function applyFailureFilter(summary) {
+    for (const entry of entries.values()) {
+      entry.button.hidden = !!failureFilter && entry[failureFilter.side] !== failureFilter.category;
+    }
+    for (const band of sheet.querySelectorAll(".sheet-band")) {
+      band.hidden = !band.querySelector(".bubble:not([hidden])");
+    }
+    releaseKeyboard();
+    releaseKeyboard = keyboardGrid(sheet, () => wrappedRows(sheet));
+    renderExecutionErrors(summary);
+  }
+
+  renderExecutionErrors(payload.summary);
 
   function renderRun() {
     const isActive = active(job.job_status);
@@ -472,6 +546,7 @@ async function runView(id, signal) {
           return;
         }
         for (const item of fresh.sheet.items) updateItem(item.id, item, true);
+        applyFailureFilter(fresh.summary);
       }
       renderRun();
       if (currentDetail?.runID === id) void loadDetail(currentDetail);
@@ -914,6 +989,11 @@ function sqlColumn(title, source, execution, tokens, common) {
     }
   }
   section.append(element("h3", "", title), rows, sql);
+  if (execution?.error_category) {
+    const code = execution.error_code == null ? "" : ` · 코드 ${execution.error_code}`;
+    const name = execution.error_name ? ` · ${execution.error_name}` : "";
+    section.append(element("p", "error", `${execution.error_category}${code}${name}`));
+  }
   if (execution?.error) section.append(element("p", "error", execution.error));
   return section;
 }

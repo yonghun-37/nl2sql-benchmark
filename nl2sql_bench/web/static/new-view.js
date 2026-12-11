@@ -376,6 +376,7 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
   let mcpInvalid = false;
   let questions;
   let questionText = "문항을 선택하세요.";
+  let clickhouseWarnings = {};
   let unknownQuestions = false;
   let customName = false;
   let submitting = false;
@@ -413,6 +414,8 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
       return row;
     }));
     $("gold-basis").textContent = goldBasis();
+    showMessage($("clickhouse-account-warning"), Object.entries(clickhouseWarnings)
+      .map(([host, warning]) => `${host} · ${warning}`).join("\n"));
     start.disabled = submitting || !model || mcpInvalid || !questions?.ids.length || unknownQuestions || !$("prompt").value;
   }
 
@@ -450,10 +453,11 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
   modelPicker(connections, saved?.model, signal, (selection) => { model = selection; updateSummary(); });
   questionPicker({
     dataset: setup.dataset, presets, saved: saved?.questions, matrixIDs, getRuns, signal,
-    onChange(selection, summary, unknown) {
+    onChange(selection, summary, unknown, warnings = {}) {
       questions = selection;
       questionText = summary;
       unknownQuestions = unknown;
+      clickhouseWarnings = warnings;
       updateSummary();
     },
   });

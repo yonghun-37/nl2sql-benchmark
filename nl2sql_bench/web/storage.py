@@ -12,6 +12,7 @@ _RUN_ID = re.compile(r"[A-Za-z0-9._+-]+")
 _LABEL_MAPS = {
     "by_db_host", "by_difficulty", "difficulty_weights", "hosts", "mismatch_reasons", "tool_calls_by_name",
     "cells", "per_run_counts", "counts_by_difficulty", "mcp_catalog_hashes", "mcp_servers",
+    "clickhouse_warnings", "clickhouse_settings_modes",
 }
 
 

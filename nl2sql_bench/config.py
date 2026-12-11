@@ -14,6 +14,9 @@ _ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _SECRET_FIELDS = {"password", "api_key", "token", "access_token", "authorization"}
 _URL_FIELDS = {"base_url", "url"}
 MCP_TRANSPORTS = ("auto", "streamable_http", "sse")
+CLICKHOUSE_SETTINGS_MODES = ("auto", "send", "none")
+CLICKHOUSE_DEFAULT_ACCOUNT_WARNING = "ClickHouse 계정이 설정되지 않아 기본값(default/빈 비밀번호)으로 접속합니다"
+type ClickHouseSources = tuple[tuple[str, str], ...]
 
 
 class ConfigError(ValueError):
@@ -77,6 +80,16 @@ class ClickHouseProfile:
     password: str = field(default="", repr=False)
     database: str = "default"
     secure: bool = False
+    settings_mode: str = "auto"
+    use_env_proxy: bool = True
+
+    def __post_init__(self) -> None:
+        if type(self.secure) is str and self.secure.lower() in {"true", "false"}:
+            self.secure = self.secure.lower() == "true"
+        if not isinstance(self.settings_mode, _UnresolvedEnv) and self.settings_mode not in CLICKHOUSE_SETTINGS_MODES:
+            raise ConfigError("clickhouse.settings_mode must be auto, send, or none")
+        if not isinstance(self.use_env_proxy, _UnresolvedEnv) and type(self.use_env_proxy) is not bool:
+            raise ConfigError("clickhouse.use_env_proxy must be a boolean")
 
 
 @dataclass
@@ -85,10 +98,31 @@ class ClickHouseConfig:
     hosts: dict[str, dict[str, str | int | bool]] = field(default_factory=dict, repr=False)
     max_execution_time: int = 30
     max_result_rows: int = 100_000
+    default_sources: ClickHouseSources = field(default=(), repr=False)
+    host_sources: dict[str, ClickHouseSources] = field(default_factory=dict, repr=False)
 
     def profile_for(self, host: str) -> ClickHouseProfile:
         """Return the defaults with the host's overrides applied."""
         return replace(self.default, **self.hosts.get(host, {}))
+
+    def profile_sources(self, host: str | None = None) -> dict[str, str]:
+        sources = dict.fromkeys(_CLICKHOUSE_PROFILE_FIELDS, "기본값")
+        sources.update(self.default_sources)
+        if host is not None:
+            sources.update(self.host_sources.get(host, ()))
+        return sources
+
+    def account_warning(self, host: str | None = None) -> str | None:
+        profile = self.default if host is None else self.profile_for(host)
+        sources = self.profile_sources(host)
+        if profile.username == "default" and profile.password == "" and (
+            sources["username"] == "기본값" or sources["password"] == "기본값"
+        ):
+            return CLICKHOUSE_DEFAULT_ACCOUNT_WARNING
+        return None
+
+
+_CLICKHOUSE_PROFILE_FIELDS = tuple(attribute.name for attribute in fields(ClickHouseProfile))
 
 
 @dataclass
@@ -183,6 +217,8 @@ class Config:
     def masked_dump(self) -> dict[str, Any]:
         """Return a copy suitable for writing to benchmark metadata."""
         values = asdict(self)
+        values["clickhouse"].pop("default_sources")
+        values["clickhouse"].pop("host_sources")
         return mask_secrets(values, redact=secret_pattern(values))
 
 
@@ -320,15 +356,17 @@ def mask_secrets(
     return mask(value)
 
 
-def _load_clickhouse(
-    default: dict[str, Any] | None = None, **options: Any
-) -> ClickHouseConfig:
-    profile = ClickHouseProfile(**default) if default is not None else ClickHouseProfile()
+def _load_clickhouse(default: dict[str, Any] | None = None, **options: Any) -> ClickHouseConfig:
+    defaults = {key: options.pop(key) for key in ("settings_mode", "use_env_proxy") if key in options}
+    defaults.update({} if default is None else default)
+    profile = ClickHouseProfile(**defaults)
     config = ClickHouseConfig(default=profile, **options)
     if not isinstance(config.hosts, dict):
         raise ConfigError("clickhouse.hosts must map host names to profile overrides")
-    for host in config.hosts:
+    config.default_sources = tuple((key, "YAML") for key in defaults)
+    for host, overrides in config.hosts.items():
         config.profile_for(host)
+        config.host_sources[host] = tuple((key, "YAML") for key in overrides)
     return config
 
 

@@ -313,6 +313,37 @@ class SettingsStore:
             _write_settings(self.path, data)
             return result
 
+    def clickhouse(self) -> Record:
+        """Read connection overrides without initializing settings for CLI-only users."""
+        from nl2sql_bench.ch_settings import read_profiles
+
+        try:
+            value = self.read().get("clickhouse", {})
+        except FileNotFoundError:
+            return {}
+        read_profiles(value)
+        return value
+
+    def edit_clickhouse(self, host: str | None, values: object) -> Record:
+        from nl2sql_bench.ch_settings import profile_patch, read_profiles
+
+        patch = profile_patch(values, partial=True)
+
+        def edit(data: Record) -> Record:
+            default, hosts = read_profiles(data.get("clickhouse", {}))
+            profile = default if host is None else hosts.setdefault(host, {})
+            for key, value in patch.items():
+                if value is None:
+                    profile.pop(key, None)
+                else:
+                    profile[key] = value
+            if host is not None and not profile:
+                hosts.pop(host)
+            data["clickhouse"] = {"default": default, "hosts": hosts}
+            return data["clickhouse"]
+
+        return self.update(edit)
+
     def resolve(self, value: Record) -> Record:
         resolved = resolve_env(value)
         require_resolved(resolved)

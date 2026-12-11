@@ -67,11 +67,20 @@ def test_evaluate_writes_results_and_exact_metrics(
         "a": FakeExecutor({"SELECT 1 AS one": row(1), "select 1 as n": row(1),
                            "SELECT 2": row(2), "SELECT 6": row(6)}),
         "b": FakeExecutor({"SELECT 1 AS one": row(10), "SELECT 10": row(10),
-                           "SELECT 3": row(3), "SELECT missing": ExecResult(False, error="unknown column"),
-                           "SELECT 5": row(5)}),
+                           "SELECT 3": row(3), "SELECT missing": ExecResult(
+                               False, error="unknown column", error_type="pred_error",
+                               error_category="unknown_column", error_code=47,
+                           ),
+                           "SELECT 5": ExecResult(
+                               False, error="invalid query", error_type="pred_error",
+                               error_category="syntax", error_code=62,
+                           )}),
     }
 
     class RecordingExecutor:
+        def effective_modes(self) -> dict[str, str]:
+            return {"a": "send", "b": "none", "unused": "send"}
+
         def execute(self, host: str, sql: str) -> ExecResult:
             with lock:
                 calls[host, sql] += 1
@@ -96,13 +105,18 @@ def test_evaluate_writes_results_and_exact_metrics(
     assert rows[0]["gold_exec"] == {"ok": True, "rows": 1, "ms": 2, "error": None}
     assert rows[3]["status"] == "no_sql"
     assert rows[4]["gold_exec"]["error"] == "unknown column"
-    assert rows[4]["pred_exec"]["ok"] is True
+    assert rows[4]["gold_exec"]["error_type"] == "gold_error"
+    assert rows[4]["gold_exec"]["error_code"] == 47
+    assert rows[4]["pred_exec"]["error_code"] == 62
 
     raw_summary = (run_dir / "summary.json").read_text(encoding="utf-8")
     assert "synthetic-password" not in raw_summary
     assert "synthetic-key" not in raw_summary
     assert "synthetic-token" not in raw_summary
     summary = json.loads(raw_summary)
+    assert summary["error_breakdown"] == {"gold": {"unknown_column": 1}, "pred": {"syntax": 1}}
+    run_meta = json.loads((run_dir / "run_meta.json").read_text())
+    assert run_meta["clickhouse_settings_modes"] == {"a": "send", "b": "none"}
     meta = summary["meta"]
     assert (meta["run_id"], meta["system"], meta["model"]) == ("recorded-run", "baseline", "test-model")
     assert meta["config"]["clickhouse"]["default"]["password"] == "***"
@@ -118,7 +132,7 @@ def test_evaluate_writes_results_and_exact_metrics(
     assert overall["ex_ci_95"] == pytest.approx([0.11762077423264783, 0.769275718723987])
     expected = {
         "items": 6, "scored": 5, "gold_errors": 1, "gold_missing": 0, "ex": 0.4,
-        "valid_sql_rate": 4 / 6, "em_norm": 1 / 6,
+        "valid_sql_rate": 3 / 6, "em_norm": 1 / 6,
         "latency_ms": {"p50": 30, "p90": 46, "mean": 30},
         "input_tokens": {"sum": 150, "mean": 25}, "output_tokens": {"sum": 15, "mean": 2.5},
         "total_tokens": {"sum": 165, "mean": 27.5}, "llm_calls_mean": 1.2, "tool_calls_mean": None,

@@ -34,7 +34,7 @@ ClickHouse (readonly) ◄── [evaluate] ┘──► runs/<run_id>/results.js
 | `difficulty` | 난이도 (문자열 그대로 사용, 예: easy/medium/hard 또는 상/중/하) | Y |
 | `extra` | 매핑 외 나머지 필드는 전부 보존 | - |
 
-DB 접속정보(포트, 계정, 비밀번호, database)는 골든셋이 아니라 config/환경변수에서 가져온다. `db_host` → 접속 프로파일 매핑을 지원한다 (호스트별 기본 database가 다를 수 있으므로).
+골든셋의 `db_host`로 접속 프로필을 고른다. 포트, 계정, 비밀번호, 기본 데이터베이스는 설정 저장소와 YAML에서 읽고 환경변수 참조를 해석한다. 필드별 우선순위는 웹 설정 호스트 → 웹 설정 기본 → YAML 호스트 → YAML 기본 → 내장 기본값이다.
 
 ### 3.2 predictions.jsonl (1줄 = 1문항)
 ```json
@@ -56,18 +56,25 @@ DB 접속정보(포트, 계정, 비밀번호, database)는 골든셋이 아니�
 ```
 `mismatch_reason`: `pred_error | gold_error | row_count | values | column_count | order | timeout | no_sql`
 
+실행 실패 시 해당 `gold_exec` 또는 `pred_exec`에 `error_type`, `error_category`, `error_code`, `error_name`을 저장한다. `error`에는 분류와 마스킹한 서버 메시지를 합쳐 최대 500자로 기록한다. 드라이버가 서버 코드나 이름을 제공하지 않으면 해당 값은 null일 수 있다.
+
 R-VES 측정 시 `ves`에 `{gold_ms, pred_ms, ratio, reward, clock}`를 저장한다. 측정에 사용한 시계는 `ves_clock`에도 기록한다. 실행 실패에는 `ves.reason`을 추가한다.
 
 ### 3.4 summary.json
 run 메타(시스템 설정, 모델, 시작/종료 시각, git commit, 골든셋 해시) + 지표(전체/난이도별).
 
+`error_breakdown`의 `gold`, `pred`에 실행 오류 분류별 문항 수를 기록한다. `run_meta.json`의 `clickhouse_settings_modes`에는 호스트별 유효 모드(`send` 또는 `none`)를 저장한다. 웹 답안지에서 오류 분류를 선택하면 해당 정답·예측 실행 실패 문항만 표시한다. 문항 상세에는 코드, 오류 이름과 메시지를 표시한다.
+
 ## 4. 채점 규칙
 
 ### 4.1 실행 (ClickHouse)
-- `clickhouse-connect` 사용. 세션 설정: `readonly=1`, `max_execution_time`(기본 30s), `max_result_rows`(기본 100000, `result_overflow_mode='break'` 금지 → 초과 시 에러로 기록).
-- 실행 전 가드: 단일 statement만 허용, `SELECT`/`WITH`로 시작하지 않으면 실행하지 않고 `pred_error`.
+- `clickhouse-connect`의 HTTP 인터페이스를 사용한다. `clickhouse.settings_mode`와 호스트별 `settings_mode`는 `auto`(기본), `send`, `none`을 지원한다. `send`는 `readonly=1`, `max_execution_time`(기본 30초), `max_result_rows`(기본 100000), `timeout_overflow_mode=throw`, `result_overflow_mode=throw`, `wait_end_of_query=1`을 적용한다.
+- `none`은 쿼리 실행 전 `SELECT getSetting('readonly')`가 1 이상인지 확인한다. 드라이버의 자동 설정을 포함한 쿼리별 설정은 전송하지 않으며 `send_receive_timeout`을 적용한다. 스트리밍 결과는 최대 행 수보다 한 행 더 읽어 초과를 오류로 기록한다. `auto`는 `send`로 시작하고, 쿼리 설정이 읽기 전용 오류로 거부되면 같은 호스트의 계정을 확인한다. 읽기 전용인 경우에만 `none`으로 전환하고 원래 쿼리를 한 번 다시 실행한다. `readonly=2` 계정에서는 서버의 `readonly` 값을 유지하고 다른 실행 설정은 전송한다.
+- 정답과 예측 모두 실행 전에 단일 읽기 전용 SELECT/WITH 쿼리인지 확인한다. 가드 실패는 `guard`로 분류한다.
+- `clickhouse.use_env_proxy`(기본 true)와 호스트별 덮어쓰기를 지원한다. false는 드라이버에 직접 연결 풀을 전달한다. 기본 모드는 드라이버가 HTTP/HTTPS 프록시와 `NO_PROXY`를 해석한다.
 - gold와 pred는 **같은 evaluate 실행 안에서** 실행한다 (데이터 변동 영향 최소화). gold 결과는 run 내에서만 캐시.
-- gold 실행 실패 문항은 채점 대상에서 제외하고 `gold_error`로 별도 집계 (골든셋 품질 점검용).
+- 정답 실행 실패는 `gold_error`로 기록하고 EX 분모에서 제외한다. 요약·보고서에 채점 불가 문항 수를 별도로 집계한다.
+- `nlb ch-check`와 웹의 **ClickHouse 점검**은 호스트별 접속 프로필, 프록시 사용 여부, 서버 식별 정보와 읽기 전용 값, 설정 전송 결과, 앞 N개 정답 SQL의 결과와 한국어 안내를 보여준다.
 
 ### 4.2 결과 비교 (EX)
 1. 값 정규화: `None`→NULL 센티넬, `Decimal`/`float`→ 상대오차 `1e-6` 기준 비교 가능한 형태(반올림 키), `datetime/date`→ISO 문자열, `UUID`/`IPv4`→str, 배열/튜플은 재귀 정규화, `bytes`→hex.
@@ -151,6 +158,7 @@ nlb validate   --config cfg.yaml                    # 골든셋 스키마 검사
 nlb generate   --config cfg.yaml --system NAME [--run-id ID] [--resume] [--limit N]
 nlb evaluate   --config cfg.yaml --run runs/<id>
 nlb run        --config cfg.yaml --system NAME      # generate + evaluate
+nlb ch-check   --config cfg.yaml [--host HOST] [--sample N]
 nlb report     --runs runs/* --out reports/dashboard.html
 nlb report-run runs/<id>
 nlb ledger     [--runs-dir runs] [--csv reports/ledger.csv]
@@ -168,6 +176,8 @@ clickhouse:
     "10.0.0.5": {database: sales}
   max_execution_time: 30
   max_result_rows: 100000
+  settings_mode: auto          # auto | send | none
+  use_env_proxy: true
 scoring:
   float_tol: 1.0e-6
   strict_order: auto           # auto | always | never
@@ -324,6 +334,7 @@ API (모두 JSON, POST는 `X-NLB: 1` 헤더 필수 + Host 헤더가 localhost인
 - 비밀값(`api_key`, `token`)은 API 응답에서 절대 원문을 보내지 않는다: `{"set": true, "env": "LITELLM_API_KEY"|null}` 형태. 수정 시 빈 값 = 기존 값 유지, `${VAR}` = 환경변수 참조.
 - 설정 저장, YAML 로드와 인증 헤더 생성 시 API 키와 MCP 토큰의 앞뒤 공백 및 짝이 맞는 바깥 따옴표 한 쌍을 제거한다. MCP 토큰은 대소문자와 관계없이 앞의 `Bearer `도 제거한다. 내부 스페이스와 줄바꿈은 제거 후 토큰 문자 집합(`[A-Za-z0-9._~+/=-]`)에 맞을 때만 정리한다. 환경변수 참조는 값을 해석한 뒤 적용한다.
 - 첫 실행 시 settings.json이 없으면 YAML config의 기존 `systems`에서 연결·MCP를 가져와 초기화(가져오기 1회).
+- `clickhouse.default`와 `clickhouse.hosts`에는 웹에서 저장한 접속 프로필 필드만 기록한다. 설정 화면은 골든셋의 호스트와 문항 수, 필드별 유효값의 출처를 표시한다. 비밀번호는 쓰기 전용이며 `${VAR}`를 지원한다. 기본 계정으로 접속하는 경우 설정, 새 평가 확인 단계, `nlb run`, `nlb ch-check`에 안내를 표시한다.
 
 ### 13.3 연결 관리 (설정 화면)
 OpenAI 호환 연결:

@@ -4,6 +4,7 @@ import {
 } from "./ui.js";
 
 import {goldSettings} from "./gold-view.js";
+import {clickhouseSettings} from "./clickhouse-view.js";
 
 const catalogs = {connections: new Map(), mcp: new Map()};
 const envHint = "${ENV_NAME}으로 환경변수를 참조할 수 있습니다";
@@ -425,4 +426,5 @@ export async function settingsView(signal, query) {
   $("main").replaceChildren($("settings-view").content.cloneNode(true));
   kinds.forEach((kind, index) => registry(kind, lists[index], signal, query.get("add") === kind));
   void goldSettings(signal);
+  void clickhouseSettings(signal, query.get("check") === "clickhouse");
 }

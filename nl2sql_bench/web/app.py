@@ -8,6 +8,7 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
 from typing import Any, Literal
 from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -17,9 +18,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from nl2sql_bench.config import ConfigError, load_config, mask_secrets, secret_pattern
+from nl2sql_bench.ch_settings import merge_clickhouse
+from nl2sql_bench.config import ClickHouseConfig, Config, ConfigError, load_config, mask_secrets, secret_pattern
 from nl2sql_bench.dataset import dataset_hash, load_dataset
-from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
+from nl2sql_bench.executor.clickhouse import ClickHouseExecutor, Executor
 from nl2sql_bench.gold.snapshot import DEFAULT_SNAPSHOTS_DIR, SnapshotError, load_current, verify_snapshot
 from nl2sql_bench.mcp_client import MCPError
 from nl2sql_bench.pipeline.evaluate import evaluation_items
@@ -75,9 +77,26 @@ def create_app(
     redact = secret_pattern(config_values)
     root = Path(runs_dir).resolve()
     snapshots = Path(snapshots_dir).resolve()
+    executor_lock = Lock()
+    cached_executor: tuple[ClickHouseConfig, ClickHouseExecutor] | None = None
+
+    def scoring_config() -> Config:
+        return replace(config, clickhouse=merge_clickhouse(config.clickhouse, store.clickhouse()))
+
+    def scoring_executor(clickhouse: ClickHouseConfig) -> Executor:
+        if executor_factory is not ClickHouseExecutor:
+            return executor_factory(clickhouse)
+        nonlocal cached_executor
+        with executor_lock:
+            if cached_executor is None or cached_executor[0] != clickhouse:
+                cached_executor = clickhouse, ClickHouseExecutor(
+                    clickhouse, secret_sources=[config_values, *store.redaction_sources()],
+                )
+            return cached_executor[1]
+
     manager = JobManager(
-        config, root, redact=redact, system_factory=system_factory, executor_factory=executor_factory,
-        snapshots_dir=snapshots,
+        config, root, redact=redact, system_factory=system_factory, executor_factory=scoring_executor,
+        snapshots_dir=snapshots, scoring_config=scoring_config,
     )
 
     @asynccontextmanager
@@ -439,7 +458,8 @@ def create_app(
 
     @app.post("/api/gold/verify")
     def verify_gold() -> JSONResponse:
-        return reply(verify_snapshot(config, executor_factory(config.clickhouse), root=snapshots))
+        effective = scoring_config()
+        return reply(verify_snapshot(effective, scoring_executor(effective.clickhouse), root=snapshots))
 
     @app.get("/api/runs/{run_id}/items/{qid:path}")
     @app.get("/api/runs/{run_id}/items")
@@ -520,5 +540,5 @@ def create_app(
         return FileResponse(_STATIC / "index.html")
 
     app.mount("/static", StaticFiles(directory=_STATIC), name="static")
-    app.include_router(settings_routes(store, config, directory, reply))
+    app.include_router(settings_routes(store, config, directory, reply, scoring_executor))
     return app

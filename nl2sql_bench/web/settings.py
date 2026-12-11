@@ -1,12 +1,16 @@
 import asyncio
+from collections import Counter
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import JSONResponse
 
+from nl2sql_bench.ch_settings import account_warnings, merge_clickhouse, public_clickhouse
 from nl2sql_bench.config import Config, ConfigError, secret_pattern
+from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
+from nl2sql_bench.executor.diagnostics import check_clickhouse
 from nl2sql_bench.mcp_client import MCPError
 from nl2sql_bench.mcp_registry import discover, server_config
 from nl2sql_bench.model_registry import ModelRegistry
@@ -16,16 +20,55 @@ from nl2sql_bench.settings import (
     DEFAULTS, Record, SettingsStore, normalize_secret, public_entry, registry_entry, token_summary,
 )
 from nl2sql_bench.web.runs import select_run_questions
+from nl2sql_bench.web.jobs import ExecutorFactory
 
 type Reply = Callable[..., JSONResponse]
 
 
 def settings_routes(
     store: SettingsStore, config: Config, directory: Callable[[str], Path], reply: Reply,
+    executor_factory: ExecutorFactory,
 ) -> APIRouter:
     router = APIRouter(prefix="/api")
     models = ModelRegistry(store)
     config_values = asdict(config)
+
+    @router.get("/settings/clickhouse")
+    def get_clickhouse() -> JSONResponse:
+        raw = store.clickhouse()
+        counts = Counter(item.db_host for item in benchmark_items(config))
+        return reply(public_clickhouse(config.clickhouse, raw, counts), *store.redaction_sources(raw))
+
+    @router.put("/settings/clickhouse")
+    def save_clickhouse(body: Record) -> JSONResponse:
+        raw = store.clickhouse()
+        counts = Counter(item.db_host for item in benchmark_items(config))
+        host = body.get("host")
+        if host is not None and (
+            not isinstance(host, str) or host not in counts.keys() | config.clickhouse.hosts.keys() | raw.get("hosts", {}).keys()
+        ):
+            raise HTTPException(404, "골든셋 또는 프로필에서 ClickHouse 호스트를 찾을 수 없습니다")
+        saved = store.edit_clickhouse(host, body.get("values"))
+        return reply(public_clickhouse(config.clickhouse, saved, counts), *store.redaction_sources(saved))
+
+    @router.post("/settings/clickhouse/check")
+    def diagnose_clickhouse(body: Record) -> JSONResponse:
+        items = benchmark_items(config)
+        effective = replace(config, clickhouse=merge_clickhouse(config.clickhouse, store.clickhouse()))
+        hosts = {item.db_host for item in items}
+        host = body.get("host")
+        if host is not None:
+            if not isinstance(host, str) or (host not in hosts and host not in effective.clickhouse.hosts):
+                raise HTTPException(404, "골든셋 또는 프로필에서 ClickHouse 호스트를 찾을 수 없습니다")
+            hosts = {host}
+        executor = executor_factory(effective.clickhouse)
+        diagnostic_executor = executor if isinstance(executor, ClickHouseExecutor) else None
+        result = [
+            check_clickhouse(effective, name, items, 3, executor=diagnostic_executor)
+            for name in sorted(hosts)
+        ]
+        return reply({"ok": bool(result) and all(ok for _, ok in result),
+                      "output": "\n\n".join(output for output, _ in result)})
 
     def registry_routes(route: str, registry: str) -> None:
         path = f"/settings/{route}"
@@ -128,7 +171,10 @@ def settings_routes(
         resolved = resolve_questions(
             items, presets, body, run_selection=lambda kind, choice: select_run_questions(kind, choice, items, directory),
         )
-        return reply(resolved.preview())
+        selected = set(resolved.ids)
+        clickhouse = merge_clickhouse(config.clickhouse, store.clickhouse())
+        warnings = account_warnings(clickhouse, (item.db_host for item in items if item.id in selected))
+        return reply({**resolved.preview(), "clickhouse_warnings": warnings})
 
     @router.post("/questions/presets", status_code=201)
     def save_preset(body: Record) -> JSONResponse:

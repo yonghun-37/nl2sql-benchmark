@@ -85,12 +85,14 @@ class JobManager:
         self, config: Config, runs_dir: Path, *, redact: re.Pattern[str] | None = None,
         system_factory: SystemFactory | None = None, executor_factory: ExecutorFactory = ClickHouseExecutor,
         snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR,
+        scoring_config: Callable[[], Config] | None = None,
     ) -> None:
         self.config = config
         self.runs_dir = runs_dir
         self.redact = redact
         self.system_factory = system_factory
         self.executor_factory = executor_factory
+        self.scoring_config = scoring_config or (lambda: config)
         self.jobs: dict[str, Job] = {}
         self.snapshots_dir = snapshots_dir
         self.snapshot_job: Job | None = None
@@ -190,20 +192,18 @@ class JobManager:
         def progress(event: Record) -> None:
             loop.call_soon_threadsafe(job.add_progress, event)
 
-        def executor() -> Executor:
-            return self.executor_factory(self.config.clickhouse)
-
         try:
             if job.snapshot:
                 def snapshot() -> None:
+                    config = self.scoring_config()
                     create_snapshot(
-                        self.config, executor(), root=self.snapshots_dir,
+                        config, self.executor_factory(config.clickhouse), root=self.snapshots_dir,
                         on_progress=progress, should_cancel=job.cancel_requested.is_set,
                     )
 
                 await asyncio.to_thread(snapshot)
             else:
-                await self._run_evaluation(job, executor, progress)
+                await self._run_evaluation(job, progress)
         except (asyncio.CancelledError, EvaluationCancelled, SnapshotCancelled):
             self._finish(job, "interrupted" if self._stopping else "cancelled")
         except (ConfigError, EvaluationError, GenerationError, MCPError, SnapshotError) as exc:
@@ -218,9 +218,7 @@ class JobManager:
         else:
             self._finish(job, "done")
 
-    async def _run_evaluation(
-        self, job: Job, executor: Callable[[], Executor], progress: Callable[[Record], None],
-    ) -> None:
+    async def _run_evaluation(self, job: Job, progress: Callable[[Record], None]) -> None:
         options = job.generation
         if options is not None:
             assert job.system is not None
@@ -241,14 +239,13 @@ class JobManager:
             raise EvaluationCancelled
         for name in ("run_meta.json", "predictions.jsonl", "summary.json", "results.jsonl"):
             artifact(job.directory, name)
-        config = self.config
-        if job.ves_enabled is not None:
-            ves = replace(config.scoring.ves, enabled=job.ves_enabled)
-            config = replace(config, scoring=replace(config.scoring, ves=ves))
-
         def score() -> Record:
+            config = self.scoring_config()
+            if job.ves_enabled is not None:
+                ves = replace(config.scoring.ves, enabled=job.ves_enabled)
+                config = replace(config, scoring=replace(config.scoring, ves=ves))
             return evaluate(
-                config, job.directory, executor(),
+                config, job.directory, self.executor_factory(config.clickhouse),
                 on_progress=progress, should_cancel=job.cancel_requested.is_set,
                 prompt_in_run_only=True, snapshots_dir=self.snapshots_dir,
             )

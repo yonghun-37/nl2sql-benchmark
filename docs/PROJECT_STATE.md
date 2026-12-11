@@ -19,4 +19,5 @@ NL2SQL 시스템을 ClickHouse 골든셋으로 평가하고 결과를 파일로 
 - MCP 연결 확인은 Streamable HTTP와 SSE, 연결별 프록시 설정, 한국어 오류 진단을 지원한다. `nlb mcp-tools --url`로 설정 파일 없이 점검할 수 있고, 실행 메타데이터는 서버별로 연결된 전송 방식과 URL을 기록한다. 웹의 시스템·라이트·다크 선택은 브라우저에 저장되고 오프라인 대시보드는 운영체제 테마를 따른다. [연결 구현 기록](specs/mcp-system/result.md), [테마 검증 및 화면](specs/web-dark/result.md)
 - API 키와 MCP 토큰은 저장·로드·전송 단계에서 복사 과정의 공백과 따옴표를 정리한다. MCP 연결 확인은 원문을 숨긴 채 JWT 형식과 만료를 표시한다. `nlb mcp-import-opencode`로 원격 서버를 추가할 수 있다. [인증 정보 정리 기록](specs/mcp-system/result.md#티켓-16-인증-정보-정리)
 - 평가는 R-VES와 도구 사용 효율을 집계하고 실행별 HTML·Markdown 보고서와 원장을 생성한다. `nlb report-run`은 보고서를 재생성하고 `nlb ledger`와 웹 기록 탭은 최신 실행별 점수를 표시한다. [티켓 17 구현 기록 및 화면](specs/rves-report/result.md)
+- ClickHouse의 접속 설정은 웹에서 기본·호스트별로 관리할 수 있다. CLI와 웹의 연결 점검은 정답 SQL을 표본 실행하며, 답안지는 정답·예측 오류를 분류해 표시한다. 읽기 전용 계정이 쿼리 설정을 거부하면 확인 후 설정 없이 재시도한다. [티켓 19 구현 기록](specs/clickhouse-diagnostics/result.md)
 - 로컬 검증 명령과 구현 세부 사항은 [티켓 01 구현 기록](specs/project-skeleton/result.md)에 있다.

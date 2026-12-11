@@ -1,43 +1,62 @@
+from __future__ import annotations
+
+import logging
+import os
+from collections.abc import Sequence
+from contextlib import closing
+from functools import cache
+from ipaddress import IPv6Address
+from itertools import islice
 from math import isfinite
 from threading import Lock
 from time import perf_counter
-from typing import Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+from urllib.parse import parse_qsl, urlencode
 
 import clickhouse_connect
 from clickhouse_connect.driver.client import Client
 from clickhouse_connect.driver.exceptions import Error, ProgrammingError
+from clickhouse_connect.driver.httputil import check_env_proxy, default_pool_manager, get_proxy_manager
+from clickhouse_connect.driver.query import QueryResult
 
-from nl2sql_bench.config import ClickHouseConfig, ConfigError, require_resolved
+from nl2sql_bench.config import ClickHouseConfig, ConfigError, mask_secrets, require_resolved, secret_pattern
+from nl2sql_bench.executor.errors import error_details, execution_error, protect_driver_logs
 from nl2sql_bench.executor.guard import SQLGuardError, guard_sql
 from nl2sql_bench.types import ExecResult
 
+if TYPE_CHECKING:
+    from urllib3 import HTTPResponse, PoolManager
 
-_TIMEOUT_CODES = {159, 209}
-_TIMEOUT_NAMES = {"TIMEOUT_EXCEEDED", "SOCKET_TIMEOUT"}
-_HTTP_TIMEOUT_MESSAGES = ("HTTP driver received HTTP status 408", "HTTP driver received HTTP status 504")
+_LOGGER = logging.getLogger(__name__)
+_READONLY_QUERY = "SELECT getSetting('readonly')"
+_CONNECTION_QUERY = "SELECT version(), currentUser(), currentDatabase(), getSetting('readonly')"
 _QUERY_CACHE_SETTING_ERRORS = {"UNKNOWN_SETTING", "READONLY", "SETTING_CONSTRAINT_VIOLATION"}
+_HTTP_METADATA = {"database", "client_protocol_version", "query_id", "compress", "decompress"}
 
 
 class Executor(Protocol):
     def execute(self, host: str, sql: str) -> ExecResult: ...
 
 
-def _is_timeout(error: BaseException) -> bool:
-    current: BaseException | None = error
-    while current is not None:
-        if isinstance(current, TimeoutError):
-            return True
-        if isinstance(current, Error):
-            if current.code is not None:
-                return current.code in _TIMEOUT_CODES
-            if current.name is not None:
-                return current.name in _TIMEOUT_NAMES
-            if str(current).startswith(_HTTP_TIMEOUT_MESSAGES):
-                return True
-        if "timed out" in str(current).lower():
-            return True
-        current = current.__cause__
-    return False
+class _SettingsFreePool:
+    """Keep driver-generated query settings off the wire, including during bootstrap."""
+
+    def __init__(self, pool: PoolManager) -> None:
+        self._pool = pool
+
+    def request(self, method: str, url: str, **kwargs: Any) -> HTTPResponse:
+        endpoint, _, query = url.partition("?")
+        metadata = [(key, value) for key, value in parse_qsl(query, keep_blank_values=True) if key in _HTTP_METADATA]
+        return self._pool.request(method, f"{endpoint}?{urlencode(metadata)}" if metadata else endpoint, **kwargs)
+
+    def clear(self) -> None:
+        self._pool.clear()
+
+
+@cache
+def _settings_free_pool(pool: PoolManager) -> _SettingsFreePool:
+    # The driver tracks a connection age per pool, so reuse one wrapper per shared pool.
+    return _SettingsFreePool(pool)
 
 
 def _server_ms(summary: dict[str, object]) -> float | None:
@@ -62,7 +81,7 @@ def _cache_setting_rejected(exc: BaseException) -> bool:
 
 
 class ClickHouseExecutor:
-    def __init__(self, config: ClickHouseConfig) -> None:
+    def __init__(self, config: ClickHouseConfig, *, secret_sources: object = ()) -> None:
         require_resolved(config.max_execution_time)
         require_resolved(config.max_result_rows)
         self._max_execution_time = int(config.max_execution_time)
@@ -78,44 +97,186 @@ class ClickHouseExecutor:
             "wait_end_of_query": 1,
         }
         self._config = config
+        proxy_urls = [os.environ.get(f"{scheme}_proxy") or os.environ.get(f"{scheme.upper()}_PROXY")
+                      for scheme in ("http", "https")]
+        self._redact = secret_pattern([
+            {"password": config.default.password}, config.hosts, secret_sources,
+            *({"url": url if "://" in url else f"http://{url}"} for url in proxy_urls if url),
+        ])
         self._clients: dict[str, Client] = {}
+        self._modes: dict[str, str] = {}
+        self._fallback_checked: set[str] = set()
         self._cache_setting_rejected_hosts: set[str] = set()
         self._lock = Lock()
 
-    def _client(self, host: str) -> Client:
+    def effective_modes(self) -> dict[str, str]:
+        with self._lock:
+            return dict(sorted(self._modes.items()))
+
+    def _proxy(self, host: str) -> str | None:
+        profile = self._config.profile_for(host)
+        require_resolved((profile.use_env_proxy, profile.secure, profile.port))
+        if not profile.use_env_proxy:
+            return None
+        if profile.secure and (proxy := check_env_proxy("https", host, profile.port)):
+            return proxy if proxy.startswith("http") else f"https://{proxy}"
+        return check_env_proxy("http", host, profile.port)
+
+    def proxy_in_effect(self, host: str) -> bool:
+        return bool(self._proxy(host))
+
+    def _new_client(self, host: str, *, send: bool) -> Client:
+        profile = self._config.profile_for(host)
+        require_resolved(profile)
+        if ":" in host:
+            try:
+                IPv6Address(host.removeprefix("[").removesuffix("]"))
+            except ValueError:
+                raise ConnectionError("db_host must contain a host name or IP. Set the port in its profile.") from None
+        if not host or any(character in host for character in "/@?#") or any(character.isspace() for character in host):
+            raise ConnectionError("db_host must contain a host name or IP. Set the port in its profile.")
+        proxy = self._proxy(host)
+        pool = get_proxy_manager(host, proxy) if proxy else default_pool_manager()
+        client = clickhouse_connect.get_client(
+            host=host, port=profile.port, username=profile.username, password=profile.password,
+            database=profile.database, secure=profile.secure, interface="https" if profile.secure else "http",
+            autogenerate_session_id=False,
+            send_receive_timeout=self._max_execution_time, show_clickhouse_errors="scrub",
+            pool_mgr=pool if send else _settings_free_pool(pool),
+        )
+        if send:
+            try:
+                readonly = client.server_settings.get("readonly")
+                for key, value in self._settings.items():
+                    # ClickHouse prevents readonly=2 accounts from changing readonly itself.
+                    if key == "readonly" and readonly is not None and str(readonly.value) in {"1", "2"}:
+                        continue
+                    client.set_client_setting(key, value)
+            except Exception:
+                self._close(client)
+                raise
+        return client
+
+    @staticmethod
+    def _readonly(client: Client) -> bool:
+        with closing(client.query(_READONLY_QUERY)) as result:
+            row = result.first_row
+            if row is None:
+                raise ConfigError("ClickHouse 읽기 전용 설정을 확인할 수 없습니다")
+            return int(row[0]) >= 1
+
+    def _client(self, host: str) -> tuple[Client, str]:
         with self._lock:
             client = self._clients.get(host)
             if client is None:
                 profile = self._config.profile_for(host)
-                require_resolved(profile)
-                try:
-                    client = clickhouse_connect.get_client(
-                        host=host,
-                        port=profile.port,
-                        username=profile.username,
-                        password=profile.password,
-                        database=profile.database,
-                        secure=profile.secure,
-                        autogenerate_session_id=False,
-                        send_receive_timeout=self._max_execution_time,
-                        show_clickhouse_errors="scrub",
-                        settings=self._settings.copy(),
-                    )
-                except ProgrammingError as exc:
-                    for name, value in self._settings.items():
-                        if str(exc) == f"Setting {name} is readonly":
-                            raise ConfigError(
-                                f"ClickHouse read-only setting {name} must match the benchmark value {value}"
-                            ) from None
-                    raise
+                mode = "none" if profile.settings_mode == "none" else "send"
+                self._modes[host] = mode
+                client = self._new_client(host, send=mode == "send")
+                if mode == "none" and not self._readonly(client):
+                    self._close(client)
+                    raise ConfigError("이 계정은 쓰기 가능 계정입니다. settings_mode=none은 읽기 전용 계정에서만 허용됩니다")
                 self._clients[host] = client
-            return client
+            return client, self._modes[host]
+
+    @staticmethod
+    def _close(client: Client) -> None:
+        close = getattr(client, "close", None)
+        if close is not None:
+            close()
+
+    def _fallback(self, host: str, error: Exception) -> Client | None:
+        if self._config.profile_for(host).settings_mode != "auto" or error_details(error)[0] != "readonly_settings":
+            return None
+        with self._lock:
+            if self._modes.get(host) == "none":
+                return self._clients.get(host)
+            if host in self._fallback_checked:
+                return None
+            self._fallback_checked.add(host)
+            probe = None
+            try:
+                probe = self._new_client(host, send=False)
+                if not self._readonly(probe):
+                    self._close(probe)
+                    return None
+            except Exception:
+                if probe is not None:
+                    self._close(probe)
+                return None
+            self._clients[host] = probe
+            self._modes[host] = "none"
+            _LOGGER.warning("ClickHouse %s: 읽기 전용 계정을 확인해 settings_mode=none으로 전환했습니다.",
+                            mask_secrets(host, redact=self._redact))
+            return probe
+
+    def connection_probe(self, host: str) -> tuple[Sequence[object] | None, ExecResult | None, ExecResult | None]:
+        """Run the identity and settings checks separately from the scored queries."""
+        with protect_driver_logs(self._redact):
+            return self._connection_probe(host)
+
+    def _connection_probe(self, host: str) -> tuple[Sequence[object] | None, ExecResult | None, ExecResult | None]:
+        try:
+            client = self._new_client(host, send=False)
+        except Exception as exc:
+            return None, execution_error(exc, self._redact), None
+        try:
+            try:
+                with closing(client.query(_CONNECTION_QUERY)) as result:
+                    identity = result.first_row
+                    if identity is None or len(identity) != 4:
+                        raise ValueError("ClickHouse 연결 점검에 필요한 서버 정보를 받지 못했습니다")
+            except Exception as exc:
+                return None, execution_error(exc, self._redact), None
+        finally:
+            self._close(client)
+        try:
+            sending_client = self._new_client(host, send=True)
+            try:
+                with closing(sending_client.query("SELECT 1")) as result:
+                    _ = result.first_row
+            finally:
+                self._close(sending_client)
+        except Exception as exc:
+            return identity, None, execution_error(exc, self._redact)
+        return identity, None, None
+
+    def _query(
+        self, client: Client, host: str, query: str, mode: str, timed: bool, started: float,
+    ) -> tuple[QueryResult, float]:
+        if timed and mode == "send":
+            with self._lock:
+                disable_cache = host not in self._cache_setting_rejected_hosts
+            if disable_cache:
+                try:
+                    return client.query(query, settings={"use_query_cache": 0}), started
+                except Error as exc:
+                    if not _cache_setting_rejected(exc):
+                        raise
+                    with self._lock:
+                        self._cache_setting_rejected_hosts.add(host)
+                    started = perf_counter()
+        return client.query(query), started
+
+    def _read(
+        self, client: Client, host: str, query: str, mode: str, timed: bool, started: float,
+    ) -> tuple[QueryResult, Sequence[Sequence[object]], float]:
+        if mode == "none" and hasattr(client, "query_rows_stream"):
+            with client.query_rows_stream(query) as stream:
+                result = stream.source
+                rows = list(islice(stream, self._max_result_rows + 1))
+            return result, rows, started
+        result, started = self._query(client, host, query, mode, timed, started)
+        with closing(result):
+            return result, result.result_rows, started
 
     def execute(self, host: str, sql: str) -> ExecResult:
-        return self._execute(host, sql, timed=False)
+        with protect_driver_logs(self._redact):
+            return self._execute(host, sql, timed=False)
 
     def execute_timed(self, host: str, sql: str) -> ExecResult:
-        return self._execute(host, sql, timed=True)
+        with protect_driver_logs(self._redact):
+            return self._execute(host, sql, timed=True)
 
     def _execute(self, host: str, sql: str, *, timed: bool) -> ExecResult:
         started = perf_counter()
@@ -126,43 +287,33 @@ class ClickHouseExecutor:
         try:
             query = guard_sql(sql)
         except SQLGuardError as exc:
-            return ExecResult(False, ms=elapsed_ms(), error=str(exc), error_type="pred_error")
+            return execution_error(exc, self._redact, elapsed_ms())
 
         try:
-            client = self._client(host)
-            disable_cache = False
-            if timed:
-                with self._lock:
-                    disable_cache = host not in self._cache_setting_rejected_hosts
-                started = perf_counter()
-            if disable_cache:
-                try:
-                    result = client.query(query, settings={"use_query_cache": 0})
-                except Error as exc:
-                    if not _cache_setting_rejected(exc):
-                        raise
-                    with self._lock:
-                        self._cache_setting_rejected_hosts.add(host)
+            mode = "send"
+            try:
+                client, mode = self._client(host)
+                if timed:
                     started = perf_counter()
-                    result = client.query(query)
-            else:
-                result = client.query(query)
-            rows = result.result_rows
+                result, rows, started = self._read(client, host, query, mode, timed, started)
+            except ConfigError:
+                raise
+            except Exception as exc:
+                fallback = self._fallback(host, exc) if mode == "send" else None
+                if fallback is None:
+                    raise
+                if timed:
+                    started = perf_counter()
+                result, rows, started = self._read(fallback, host, query, "none", timed, started)
         except ConfigError:
             raise
         except Exception as exc:
-            if _is_timeout(exc):
-                return ExecResult(
-                    False, ms=elapsed_ms(), error="ClickHouse execution timed out", error_type="timeout"
-                )
-            code = f" (code {exc.code})" if isinstance(exc, Error) and exc.code is not None else ""
-            return ExecResult(
-                False, ms=elapsed_ms(), error=f"ClickHouse execution failed{code}", error_type="pred_error"
-            )
+            return execution_error(exc, self._redact, elapsed_ms())
 
         if len(rows) > self._max_result_rows:
             return ExecResult(
-                False, ms=elapsed_ms(), error="ClickHouse exceeded max_result_rows", error_type="pred_error"
+                False, ms=elapsed_ms(), error="too_many_rows: ClickHouse exceeded max_result_rows",
+                error_type="pred_error", error_category="too_many_rows",
             )
         return ExecResult(
             True, columns=result.column_names, rows=rows, ms=elapsed_ms(),

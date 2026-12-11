@@ -62,6 +62,11 @@
       </div>
       <div id="settings-mcp"></div>
     </section>
+    <section class="section" aria-labelledby="clickhouse-heading">
+      <h2 id="clickhouse-heading">ClickHouse 연결</h2>
+      <div id="clickhouse-profiles"></div>
+      <p id="clickhouse-status" class="muted" role="status" hidden></p>
+    </section>
     <section class="section" aria-labelledby="gold-heading">
       <h2 id="gold-heading">정답 스냅샷</h2>
       <div class="form-stack gold-settings">
@@ -69,7 +74,10 @@
         <div class="actions">
           <button class="button" id="make-gold" type="button" disabled>스냅샷 만들기</button>
           <button class="button" id="verify-gold" type="button" disabled>데이터 고정 여부 확인</button>
+          <button class="button" id="check-clickhouse" type="button" aria-describedby="clickhouse-check-status" disabled>ClickHouse 점검</button>
         </div>
+        <p id="clickhouse-check-status" class="muted" role="status" hidden></p>
+        <pre id="clickhouse-output" class="ch-output" hidden></pre>
         <progress id="gold-progress" aria-label="스냅샷 생성 진행률" hidden></progress>
         <p id="gold-status" role="status" hidden></p>
         <p id="gold-error" class="error" role="alert" hidden></p>
@@ -189,6 +197,7 @@
             </div>
             <dl id="run-spec-summary" class="count-list"></dl>
             <p id="gold-basis" class="muted">정답 기준을 확인하는 중입니다.</p>
+            <p id="clickhouse-account-warning" class="notice" role="status" hidden></p>
             <div>
               <label class="check-label"><input type="checkbox" id="ves-enabled" aria-describedby="ves-hint" checked> 효율(R-VES) 측정</label>
               <p id="ves-hint" class="hint"></p>
@@ -222,6 +231,7 @@
         <h2 id="sheet-heading">답안지</h2>
         <ul id="run-legend" class="legend" aria-label="채점 기호"></ul>
       </div>
+      <div id="run-execution-errors" class="form-stack run-execution-errors" hidden></div>
       <div id="run-sheet" class="run-sheet" role="group" aria-labelledby="sheet-heading"></div>
       <div class="sheet-footer">
         <p id="run-counts" class="counts"></p>

@@ -5,7 +5,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from math import isfinite
@@ -107,7 +107,14 @@ def _read_predictions(source: BinaryIO) -> tuple[dict[str, _Record], dict[str, s
 
 
 def _exec_summary(result: ExecResult) -> _Record:
-    return {"ok": result.ok, "rows": len(result.rows), "ms": result.ms, "error": result.error}
+    summary = {"ok": result.ok, "rows": len(result.rows), "ms": result.ms, "error": result.error}
+    if result.error_type in {"gold_error", "gold_missing"} or (
+        result.error_type in {"pred_error", "timeout"} and result.error is not None
+    ):
+        summary["error_type"] = result.error_type
+    if result.error_category is not None:
+        summary.update(error_category=result.error_category, error_code=result.error_code, error_name=result.error_name)
+    return summary
 
 
 def _score(
@@ -141,6 +148,8 @@ def _score(
             timed, item.db_host, item.gold_sql, pred_sql if ex else None, scoring.ves.repeats, should_cancel,
         )
         efficiency = {"ves": ves, "ves_clock": ves["clock"]}
+    if not gold.ok and gold.error_type != "gold_missing":
+        gold = replace(gold, error_type="gold_error")
     return {
         **prediction,
         "id": item.id, "run_id": run_id, "system": system,
@@ -241,9 +250,15 @@ def _write_outputs(
         with (stage / "results.jsonl").open("w", encoding="utf-8") as output:
             for row in results:
                 safe = mask_secrets(row, label_maps={"tool_calls_by_name"})
-                for key in ("gold_sql", "pred_sql", "question", "error", "gold_exec", "pred_exec", "ves"):
+                for key in ("gold_sql", "pred_sql", "question", "error", "ves"):
                     if key in safe:
                         safe[key] = mask_secrets(safe[key], redact=redact)
+                for side in ("gold_exec", "pred_exec"):
+                    execution = safe[side]
+                    if execution["error"] is not None:
+                        execution["error"] = mask_secrets(execution["error"], redact=redact)[:500]
+                    if "error_name" in execution:
+                        execution["error_name"] = mask_secrets(execution["error_name"], redact=redact)
                 output.write(json.dumps(safe, ensure_ascii=False, allow_nan=False) + "\n")
         metadata = mask_secrets(run_meta, label_maps={"dataset_field_map", "mcp_servers", "mcp_catalog_hashes"})
         for name, payload in (("run_meta.json", metadata), ("summary.json", summary)):
@@ -439,6 +454,16 @@ def _evaluate(
         "gold_source": gold_source, "snapshot_id": snapshot.manifest["snapshot_id"] if snapshot is not None else None,
         "snapshot_items": sources["snapshot"], "live_items": sources["live"], "missing_items": sources["missing"],
     }
+    breakdown: dict[str, Counter[str]] = {"gold": Counter(), "pred": Counter()}
+    for row in results:
+        for side, counts in breakdown.items():
+            execution = row[f"{side}_exec"]
+            category = execution.get("error_category")
+            if category or execution.get("error_type") in {"gold_error", "pred_error", "timeout"}:
+                counts[category or "other"] += 1
+    effective_modes = getattr(executor, "effective_modes", None)
+    modes = effective_modes() if effective_modes is not None else {}
+    hosts = {item.db_host for item in items}
     summary = {
         "meta": {
             **gold_metadata,
@@ -456,10 +481,15 @@ def _evaluate(
             },
         },
         "metrics": compute_metrics(results, weights, system_type=system_type, ves_enabled=config.scoring.ves.enabled),
+        "error_breakdown": breakdown,
     }
     if should_cancel is not None and should_cancel():
         raise EvaluationCancelled
-    published_meta = {**run_meta, **gold_metadata, "ves_enabled": config.scoring.ves.enabled}
+    safe_modes = mask_secrets({host: mode for host, mode in modes.items() if host in hosts}, redact=redact, redact_keys=True)
+    published_meta = {
+        **run_meta, **gold_metadata, "ves_enabled": config.scoring.ves.enabled,
+        "clickhouse_settings_modes": safe_modes,
+    }
     _write_outputs(run_dir, results, summary, published_meta, redact)
     _publish_reports_and_ledger(
         run_dir, summary, published_meta, redact, reeval=reeval, redaction_sources=redaction_sources,
