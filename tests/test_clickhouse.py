@@ -187,3 +187,22 @@ def test_executor_reports_overflow_instead_of_returning_extra_rows(
     assert result.error_type == "pred_error"
     assert result.error and "max_result_rows" in result.error
     assert not result.rows
+
+
+def test_timing_extracts_server_clock_and_falls_back_when_cache_setting_is_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, int] | None] = []
+
+    class ClientWithoutQueryCache:
+        def query(self, sql: str, settings: dict[str, int] | None = None) -> QueryResult:
+            calls.append(settings)
+            if settings:
+                raise DatabaseError("unknown setting", code=115)
+            return QueryResult(result_set=[(1,)], column_names=("n",), summary={"elapsed_ns": "2500000"})
+
+    monkeypatch.setattr("clickhouse_connect.get_client", lambda **kwargs: ClientWithoutQueryCache())
+    executor = ClickHouseExecutor(ClickHouseConfig())
+    assert executor.execute_timed("a", "SELECT 1").server_ms == 2.5
+    assert executor.execute_timed("a", "SELECT 1").server_ms == 2.5
+    assert calls == [{"use_query_cache": 0}, None, None]

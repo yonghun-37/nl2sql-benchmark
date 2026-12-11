@@ -1,7 +1,8 @@
 import json
+import logging
 import subprocess
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import closing
 from dataclasses import asdict
@@ -20,10 +21,13 @@ from nl2sql_bench.dataset import dataset_hash, filter_items, load_dataset
 from nl2sql_bench.executor.clickhouse import Executor
 from nl2sql_bench.gold.snapshot import DEFAULT_SNAPSHOTS_DIR, load_current
 from nl2sql_bench.pipeline.locking import acquire_prediction_lock
+from nl2sql_bench.report.ledger import LEDGER_NAME, append_ledger, ledger_entry
+from nl2sql_bench.report.single import build_run_reports
 from nl2sql_bench.scoring.compare import compare_with_alignment, row_order_matters
-from nl2sql_bench.scoring.metrics import UNGRADED_REASONS, compute_metrics
+from nl2sql_bench.scoring.metrics import STOP_REASONS, UNGRADED_REASONS, compute_metrics
 from nl2sql_bench.scoring.preview import result_previews
 from nl2sql_bench.scoring.sql_norm import em_norm
+from nl2sql_bench.scoring.ves import measure_ves
 from nl2sql_bench.types import ExecResult, GoldenItem
 
 
@@ -31,6 +35,7 @@ type _Record = dict[str, Any]
 _STATUSES = {"ok", "no_sql", "error", "timeout"}
 _COUNTS = ("input_tokens", "output_tokens", "llm_calls", "tool_calls")
 _META_FIELDS = ("run_id", "system", "model", "prompt_hash", "prompt_path")
+_LOG = logging.getLogger(__name__)
 
 
 class EvaluationError(ValueError):
@@ -69,6 +74,9 @@ def _read_predictions(source: BinaryIO) -> tuple[dict[str, _Record], dict[str, s
         status = row.get("status")
         if status is not None and (not isinstance(status, str) or status not in _STATUSES):
             raise EvaluationError(f"{location}: unknown prediction status")
+        stop_reason = row.get("stop_reason")
+        if stop_reason is not None and (not isinstance(stop_reason, str) or stop_reason not in STOP_REASONS):
+            raise EvaluationError(f"{location}: unknown stop_reason")
         for field in _COUNTS:
             value = row.get(field)
             if value is not None and (type(value) is not int or value < 0):
@@ -76,6 +84,8 @@ def _read_predictions(source: BinaryIO) -> tuple[dict[str, _Record], dict[str, s
         latency = row.get("latency_ms")
         if latency is not None and (type(latency) not in (int, float) or latency < 0 or not isfinite(latency)):
             raise EvaluationError(f"{location}: latency_ms must be finite and non-negative")
+        row.pop("ves", None)
+        row.pop("ves_clock", None)
 
         meta = row.pop("meta", None)
         if meta is None:
@@ -103,6 +113,7 @@ def _exec_summary(result: ExecResult) -> _Record:
 def _score(
     item: GoldenItem, prediction: _Record, gold: ExecResult, executor: Executor,
     scoring: ScoringConfig, run_id: str, system: str | None, gold_from: str, redact: Pattern[str] | None,
+    should_cancel: Callable[[], bool] | None,
 ) -> _Record:
     pred_sql = prediction.get("pred_sql")
     if pred_sql is not None and not pred_sql.strip():
@@ -123,6 +134,13 @@ def _score(
     )
     if gold.ok and status == "no_sql":
         reason = "no_sql"
+    efficiency = {}
+    if scoring.ves.enabled:
+        timed = getattr(executor, "execute_timed", executor.execute)
+        ves = measure_ves(
+            timed, item.db_host, item.gold_sql, pred_sql if ex else None, scoring.ves.repeats, should_cancel,
+        )
+        efficiency = {"ves": ves, "ves_clock": ves["clock"]}
     return {
         **prediction,
         "id": item.id, "run_id": run_id, "system": system,
@@ -131,6 +149,7 @@ def _score(
         "gold_exec": _exec_summary(gold), "pred_exec": _exec_summary(pred), "gold_from": gold_from,
         "gold_preview": gold_preview, "pred_preview": pred_preview,
         "ex": ex, "valid_sql": pred.ok, "em_norm": exact_match, "mismatch_reason": reason,
+        **efficiency,
     }
 
 
@@ -222,7 +241,7 @@ def _write_outputs(
         with (stage / "results.jsonl").open("w", encoding="utf-8") as output:
             for row in results:
                 safe = mask_secrets(row, label_maps={"tool_calls_by_name"})
-                for key in ("gold_sql", "pred_sql", "question", "error", "gold_exec", "pred_exec"):
+                for key in ("gold_sql", "pred_sql", "question", "error", "gold_exec", "pred_exec", "ves"):
                     if key in safe:
                         safe[key] = mask_secrets(safe[key], redact=redact)
                 output.write(json.dumps(safe, ensure_ascii=False, allow_nan=False) + "\n")
@@ -251,6 +270,32 @@ def _write_outputs(
                 else:
                     (run_dir / name).unlink()
             raise
+
+
+def _publish_reports_and_ledger(
+    run_dir: Path, summary: _Record, run_meta: _Record, redact: Pattern[str] | None, *, reeval: bool,
+    redaction_sources: Sequence[object],
+) -> None:
+    try:
+        build_run_reports(run_dir, redaction_sources=redaction_sources)
+    except Exception as exc:
+        _LOG.warning("Could not write the run report (%s)", type(exc).__name__)
+        summary["report_warning"] = "평가 보고서를 저장하지 못했습니다."
+    try:
+        entry = ledger_entry(summary, run_meta, run_dir.resolve().name, reeval=reeval)
+        append_ledger(run_dir.resolve().parent / LEDGER_NAME, mask_secrets(entry, redact=redact))
+    except Exception as exc:
+        _LOG.warning("Could not append to the run ledger (%s)", type(exc).__name__)
+        summary["ledger_warning"] = "평가 기록을 원장에 저장하지 못했습니다."
+    if "report_warning" in summary or "ledger_warning" in summary:
+        try:
+            with TemporaryDirectory(dir=run_dir) as staging:
+                path = Path(staging) / "summary.json"
+                path.write_text(json.dumps(summary, ensure_ascii=False, allow_nan=False, indent=2) + "\n",
+                                encoding="utf-8")
+                path.replace(run_dir / path.name)
+        except OSError:
+            _LOG.warning("Could not save the report warning")
 
 
 def evaluate(
@@ -292,11 +337,18 @@ def _evaluate(
 
     predictions, metadata = _read_predictions(prediction_file)
     run_meta = _read_run_meta(run_dir)
-    redact = secret_pattern([asdict(config), run_meta])
+    reeval = (run_dir / "summary.json").exists()
+    redaction_sources = [asdict(config), run_meta]
+    redact = secret_pattern(redaction_sources)
     metadata.update({field: run_meta[field] for field in _META_FIELDS if run_meta.get(field) is not None})
     run_id = metadata.get("run_id") or run_dir.resolve().name
     system = metadata.get("system")
-    model = metadata.get("model") or next((entry.llm.model for entry in config.systems if entry.name == system), None)
+    configured_system = next((entry for entry in config.systems if entry.name == system), None)
+    model = metadata.get("model") or (configured_system.llm.model if configured_system is not None else None)
+    system_config = run_meta.get("system_config")
+    system_type = system_config.get("type") if isinstance(system_config, dict) else None
+    if system_type is None and configured_system is not None:
+        system_type = configured_system.type
     prompt_hash = _prompt_hash(run_dir, metadata, in_run_only=prompt_in_run_only)
     items, errors = load_dataset(config.dataset.path, config.dataset.field_map)
     if errors:
@@ -347,7 +399,7 @@ def _evaluate(
     def score_item(item: GoldenItem, gold: ExecResult | None, source: str) -> _Record:
         return _score(
             item, predictions.get(item.id, {}), live_gold(item) if gold is None else gold,
-            executor, config.scoring, run_id, system, source, redact,
+            executor, config.scoring, run_id, system, source, redact, should_cancel,
         )
 
     def report(row: _Record, done: int) -> None:
@@ -390,7 +442,9 @@ def _evaluate(
     summary = {
         "meta": {
             **gold_metadata,
-            "run_id": run_id, "system": system, "model": model, "config": config.masked_dump(),
+            **mask_secrets({"run_id": run_id, "system": system, "model": model}, redact=redact),
+            "system_type": system_type,
+            "config": config.masked_dump(),
             "difficulty_order": list(weights),
             "dataset_hash": golden_hash, "prompt_hash": prompt_hash, "git_commit": _git_commit(),
             "package_versions": _package_versions(), "started_at": started_at.isoformat(),
@@ -401,9 +455,13 @@ def _evaluate(
                 if field in run_meta
             },
         },
-        "metrics": compute_metrics(results, weights),
+        "metrics": compute_metrics(results, weights, system_type=system_type, ves_enabled=config.scoring.ves.enabled),
     }
     if should_cancel is not None and should_cancel():
         raise EvaluationCancelled
-    _write_outputs(run_dir, results, summary, {**run_meta, **gold_metadata}, redact)
+    published_meta = {**run_meta, **gold_metadata, "ves_enabled": config.scoring.ves.enabled}
+    _write_outputs(run_dir, results, summary, published_meta, redact)
+    _publish_reports_and_ledger(
+        run_dir, summary, published_meta, redact, reeval=reeval, redaction_sources=redaction_sources,
+    )
     return summary

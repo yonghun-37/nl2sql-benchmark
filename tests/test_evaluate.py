@@ -29,7 +29,7 @@ def test_evaluate_writes_results_and_exact_metrics(
     Path("config.yaml").write_text(
         "dataset: {path: golden.jsonl}\n"
         "clickhouse: {default: {password: synthetic-password}}\n"
-        "scoring: {difficulty_weights: {medium: 1, hard: 4, easy: 2, unseen: 5}}\n"
+        "scoring: {difficulty_weights: {medium: 1, hard: 4, easy: 2, unseen: 5}, ves: {enabled: false}}\n"
         "systems:\n"
         "  - name: baseline\n"
         "    type: llm_only\n"
@@ -116,15 +116,16 @@ def test_evaluate_writes_results_and_exact_metrics(
     metrics = summary["metrics"]
     overall = metrics["overall"]
     assert overall["ex_ci_95"] == pytest.approx([0.11762077423264783, 0.769275718723987])
-    assert overall | {"ex_ci_95": None} == {
-        "items": 6, "scored": 5, "gold_errors": 1, "gold_missing": 0, "ex": 0.4, "ex_ci_95": None,
+    expected = {
+        "items": 6, "scored": 5, "gold_errors": 1, "gold_missing": 0, "ex": 0.4,
         "valid_sql_rate": 4 / 6, "em_norm": 1 / 6,
         "latency_ms": {"p50": 30, "p90": 46, "mean": 30},
         "input_tokens": {"sum": 150, "mean": 25}, "output_tokens": {"sum": 15, "mean": 2.5},
-        "total_tokens": {"sum": 165, "mean": 27.5}, "llm_calls_mean": 1, "tool_calls_mean": 0.5,
+        "total_tokens": {"sum": 165, "mean": 27.5}, "llm_calls_mean": 1.2, "tool_calls_mean": None,
         "mismatch_reasons": {"gold_error": 1, "no_sql": 1, "timeout": 1, "values": 1},
         "benchmark_index": 62.5,
     }
+    assert {key: overall[key] for key in expected} == expected
     assert {key: group["ex"] for key, group in metrics["by_difficulty"].items()} == {
         "easy": 0.5, "expert": 0, "hard": 1, "medium": 0,
     }

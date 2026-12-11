@@ -1,7 +1,7 @@
 import asyncio
 import re
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
@@ -35,6 +35,7 @@ class GenerationOptions:
     ids: list[str] | None = None
     resume: bool = False
     prepared: PreparedRun | None = None
+    ves_enabled: bool | None = None
 
 
 @dataclass
@@ -47,6 +48,9 @@ class Job:
     started_at: str | None = None
     finished_at: str | None = None
     error: str | None = None
+    report_warning: str | None = None
+    ledger_warning: str | None = None
+    ves_enabled: bool | None = None
     progress: list[Record] = field(default_factory=list)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     cancel_requested: Event = field(default_factory=Event)
@@ -60,6 +64,9 @@ class Job:
             "job_status": self.status,
             "queued_at": self.queued_at, "started_at": self.started_at, "finished_at": self.finished_at,
             "error": self.error,
+            **({"report_warning": self.report_warning} if self.report_warning else {}),
+            **({"ledger_warning": self.ledger_warning} if self.ledger_warning else {}),
+            **({"ves_enabled": self.ves_enabled} if self.ves_enabled is not None else {}),
         }
 
     def notify(self) -> None:
@@ -120,7 +127,14 @@ class JobManager:
             await self._worker
 
     def enqueue(self, directory: Path, system: str | None, generation: GenerationOptions | None) -> Job:
-        job = Job(directory, system, generation)
+        ves_enabled = generation.ves_enabled if generation is not None else None
+        if ves_enabled is None and (generation is None or generation.resume):
+            for filename in ("run_meta.json", "job.json"):
+                previous = read_object(artifact(directory, filename)) or {}
+                if type(previous.get("ves_enabled")) is bool:
+                    ves_enabled = previous["ves_enabled"]
+                    break
+        job = Job(directory, system, generation, ves_enabled=ves_enabled)
         write_job(directory, mask_secrets(job.record(), redact=self.redact))
         self.jobs[directory.name] = job
         self._queue.put_nowait(job)
@@ -227,13 +241,19 @@ class JobManager:
             raise EvaluationCancelled
         for name in ("run_meta.json", "predictions.jsonl", "summary.json", "results.jsonl"):
             artifact(job.directory, name)
+        config = self.config
+        if job.ves_enabled is not None:
+            ves = replace(config.scoring.ves, enabled=job.ves_enabled)
+            config = replace(config, scoring=replace(config.scoring, ves=ves))
 
         def score() -> Record:
             return evaluate(
-                self.config, job.directory, executor(),
+                config, job.directory, executor(),
                 on_progress=progress, should_cancel=job.cancel_requested.is_set,
                 prompt_in_run_only=True, snapshots_dir=self.snapshots_dir,
             )
 
         summary = await asyncio.to_thread(score)
         job.system = summary["meta"]["system"] or job.system
+        job.report_warning = summary.get("report_warning")
+        job.ledger_warning = summary.get("ledger_warning")

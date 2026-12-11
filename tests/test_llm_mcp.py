@@ -209,6 +209,7 @@ def test_cli_lists_filtered_tools_and_generation_records_one_session(
     for line in (run / "predictions.jsonl").read_text().splitlines():
         record = json.loads(line)
         assert record["tool_calls_by_name"] == {"search_metadata": 1, "submit_sql": 1}
+        assert record["stop_reason"] == "submitted"
         trace = json.loads((run / record["trace_path"]).read_text())
         assert trace["messages"][3]["content"] == "orders(id UInt64) ***"
     for artifact in run.rglob("*.json*"):
@@ -259,3 +260,11 @@ def test_multi_mcp_detects_ambiguous_namespaces() -> None:
     router.add("one__two", FakeMCP(), [ToolSpec("lookup", "", {})])
     with pytest.raises(ValueError, match="collision"):
         router.add("one", FakeMCP(), [ToolSpec("two__lookup", "", {})])
+
+
+def test_mcp_records_step_limit_and_early_no_sql_separately() -> None:
+    for max_steps, expected in [(2, "max_steps"), (5, "no_sql")]:
+        llm = FakeLLM(*[Message("assistant", "No query.")] * 5)
+        result, trace = _solve(llm, FakeMCP(), max_steps=max_steps)
+        assert result.status == "no_sql"
+        assert trace.stop_reason == expected

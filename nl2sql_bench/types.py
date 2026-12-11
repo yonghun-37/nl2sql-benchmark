@@ -37,6 +37,7 @@ class GenerationTrace:
     tool_calls: int = 0
     raw_finish_reason: str | None = None
     tool_calls_by_name: dict[str, int] = field(default_factory=dict)
+    stop_reason: Literal["submitted", "max_steps", "no_sql", "error"] | None = None
 
 
 @dataclass
@@ -48,3 +49,4 @@ class ExecResult:
     error: str | None = None
     error_type: str | None = None
     column_types: Sequence[str] = ()
+    server_ms: float | None = None

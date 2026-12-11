@@ -345,7 +345,7 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
   const [setup, connections, servers, defaults, prompts, presets, saved, initialGold] = await Promise.all([
     get("/api/setup", signal), get(settingsURL("connections"), signal), get(settingsURL("mcp"), signal),
     get("/api/settings/defaults", signal), get("/api/prompts", signal), get("/api/questions/presets", signal),
-    rerun ? get(`/api/runs/${encodeURIComponent(rerun)}/spec`, signal) : null,
+    rerun ? get(`/api/runs/${encodeURIComponent(rerun)}/spec?include_scoring=true`, signal) : null,
     get("/api/gold", signal).catch(() => null),
   ]);
   if (signal.aborted) return;
@@ -357,6 +357,9 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
   const seed = $("seed");
   const maxSteps = $("max-steps");
   const timeout = $("item-timeout");
+  const ves = $("ves-enabled");
+  ves.checked = saved?.ves_enabled ?? setup.ves.enabled;
+  $("ves-hint").textContent = `정답 문항마다 정답·예측 SQL을 ${count(setup.ves.repeats)}번씩 더 실행합니다`;
   temperature.value = (saved ? saved.model.params.temperature : defaults.temperature) ?? "";
   maxTokens.value = (saved ? saved.model.params.max_tokens : defaults.max_tokens) ?? "";
   seed.value = saved?.model.params.seed ?? "";
@@ -480,7 +483,7 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
       mcp, prompt: $("prompt").value, max_steps: maxSteps.valueAsNumber,
       item_timeout_s: timeout.valueAsNumber, questions,
     };
-    const body = {spec};
+    const body = {spec, ves_enabled: ves.checked};
     if (runName.value.trim()) body.run_name = runName.value.trim();
     fields.disabled = submitting = true;
     start.textContent = "평가 요청 중";

@@ -46,6 +46,7 @@ class LLMMCPSystem:
         self._mcp = mcp
         self._prompt = prompt
         self._mcp_names = {tool.name for tool in tools}
+        self.allowed_tools = sorted(self._mcp_names)
         self._tools = (*tools, _SUBMIT_SQL)
         self._max_steps = max_steps
 
@@ -71,9 +72,13 @@ class LLMMCPSystem:
             if not message.tool_calls:
                 sql = extract_sql(message.content, fenced_only=True)
                 if sql:
+                    trace.stop_reason = "submitted"
                     return Prediction(sql, "ok")
-                if reminders == _MAX_REMINDERS or step + 1 == self._max_steps:
+                if step + 1 == self._max_steps:
                     break
+                if reminders == _MAX_REMINDERS:
+                    trace.stop_reason = "no_sql"
+                    return Prediction(None, "no_sql")
                 reminders += 1
                 reminder = Message("user", "Call submit_sql with your final ClickHouse query.")
                 messages.append(reminder)
@@ -94,8 +99,10 @@ class LLMMCPSystem:
                 messages.append(tool_message)
                 trace.messages.append(tool_message)
                 if sql:
+                    trace.stop_reason = "submitted"
                     return Prediction(sql, "ok")
 
+        trace.stop_reason = "max_steps"
         return Prediction(None, "no_sql")
 
     async def _call_mcp_tool(self, call: ToolCall) -> str:

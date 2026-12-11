@@ -77,7 +77,7 @@ dataset:
    nlb mcp-tools --config configs/local.yaml --system gpt-x+om
    ```
 
-4. **5문항 시험 실행.** `runs/smoke-om/`의 `predictions.jsonl`, `results.jsonl`, `summary.json`에서 예측과 채점 결과를 확인한다.
+4. **5문항 시험 실행.** `runs/smoke-om/`의 `predictions.jsonl`, `results.jsonl`, `summary.json`에서 예측과 채점 결과를 확인한다. `report.html`은 브라우저에서 열 수 있고 `report.md`는 집계 요약을 담는다.
 
    ```bash
    nlb run --config configs/local.yaml --system gpt-x+om --run-id smoke-om --limit 5
@@ -89,11 +89,13 @@ dataset:
    nlb run --config configs/local.yaml --system gpt-x+om --run-id full-om
    ```
 
-6. **리포트 생성.** HTML 파일은 브라우저에서 바로 열 수 있다. 비교할 실행이 더 있으면 `--runs` 뒤에 채점이 끝난 실행 디렉터리를 추가한다.
+6. **실행 비교 및 기록 확인.** `--runs` 뒤에 비교할 실행 디렉터리를 나열한다. `nlb ledger`는 실행별 최신 채점 기록을 완료 시각 내림차순으로 표시한다.
 
    ```bash
    nlb report --runs runs/full-om --out reports/dashboard.html
    nlb export --runs runs/full-om --format xlsx --out reports/raw.xlsx
+   nlb ledger
+   nlb ledger --csv reports/ledger.csv
    ```
 
 ## 4. 모델 비교
@@ -113,6 +115,8 @@ nlb report --runs runs/compare-a runs/compare-b --out reports/comparison.html
 `nlb serve --config configs/local.yaml`을 실행하고 브라우저에서 `127.0.0.1:8765`를 연다. **설정**에서 모델 연결과 MCP 서버를 추가하고 **연결 확인**으로 모델과 도구를 조회한다. **새 평가**에서 모델, 프롬프트, 허가 도구와 문항을 선택한 뒤 **평가 시작**을 누르면 답안지에 진행 상태가 표시된다.
 
 실행 기록의 **이 설정으로 다시 실행**은 저장된 실행 사양을 새 평가에 채운다. 비교 화면에서는 채점 결과를 살펴보고 매트릭스에서 고른 문항으로 새 평가를 시작할 수 있다. XLSX 통합 문서나 CSV 결과와 요약을 담은 ZIP도 내려받을 수 있다.
+
+채점한 실행의 **보고서**는 오프라인 HTML을 연다. **요약 복사**는 Markdown 집계를 클립보드로 복사한다. 상단 **기록**은 최신 채점순으로 실행을 표시하며, 가장 최근 기록과 골든셋 해시 또는 정답 스냅샷이 다르면 ‘골든셋 다름’을 표시한다.
 
 상단 테마 버튼을 누르면 **시스템 → 라이트 → 다크** 순서로 바뀐다. 선택은 브라우저에 저장되며, 기본값인 **시스템**과 `nlb report`의 오프라인 HTML은 운영체제 테마를 따른다.
 
@@ -138,6 +142,8 @@ nlb run --config configs/local.yaml --model gpt-x-om/gpt-x --ids q0001,q0002
 - 컬럼 순서와 별칭은 무시한다. 기본값 `scoring.strict_order: auto`에서는 정답 SQL의 최상위 `ORDER BY`가 있을 때 행 순서를 비교하고, 그 외에는 행의 중복 횟수를 포함해 비교한다. `always`와 `never`로 행 순서 비교를 고정할 수 있다.
 - 부동소수점과 소수 값의 비교에는 `scoring.float_tol`을 상대·절대 허용 오차로 적용한다. 기본값은 `1e-6`이다.
 - **Benchmark Index**는 채점 대상이 있는 난이도 `d`의 EX를 가중 평균한 점수다. 공식은 `100 × Σ(w_d × EX_d) / Σ(w_d)`다. 기본 가중치는 `easy=1`, `medium=2`, `hard=3`이며 설정에 없는 난이도는 `1`을 사용한다.
+- **R-VES**는 결과가 일치한 SQL의 실행 효율을 0–125점으로 집계한다. 정답 문항의 정답·예측 SQL을 각각 기본 3회 추가로 실행한다. 횟수는 `scoring.ves.repeats`로 1–10회 사이에서 설정한다. 측정을 끄려면 `scoring.ves.enabled: false`를 지정하거나 웹 새 평가의 확인 단계에서 **효율(R-VES) 측정**을 해제한다.
+- **도구 사용 효율**은 도구와 LLM 호출 분포, 도구별 사용률, 최대 단계 도달률, 호출 횟수별 EX를 보여준다. LLM 단독 실행의 도구 지표와 이전 실행에서 기록하지 않은 지표는 ‘–’로 표시한다.
 - 요약과 XLSX는 실행별 `scoring.difficulty_weights`의 키 순서를 따른다. 대시보드는 `--runs`에 지정한 순서대로 설정을 읽고 각 난이도가 처음 등장한 위치를 사용한다. 설정에 없는 난이도는 뒤에 이름순으로 표시한다.
 
 ### 고정 데이터에서 스냅샷 사용
@@ -184,10 +190,12 @@ OpenCode에서 이미 원격 MCP 서버를 설정했다면 `nlb mcp-import-openc
 | `nlb mcp-tools` | `--config PATH --system NAME` 또는 `--url URL [--token-env VAR]`, `[--transport MODE] [--no-proxy]` | MCP 연결을 점검하고 도구 목록을 표시한다. |
 | `nlb mcp-import-opencode` | `[PATH] [--settings PATH] [--config PATH]` | OpenCode에 등록된 원격 MCP 서버를 가져온다. |
 | `nlb generate` | `--config PATH --system NAME` `[--run-id ID]` `[--resume]` `[--limit N]` `[--difficulty LEVEL]` `[--ids ID1,ID2]` | SQL을 생성해 `runs/<id>/predictions.jsonl`에 저장한다. |
-| `nlb evaluate` | `--config PATH --run runs/<id>` | 기존 또는 외부에서 만든 예측 파일을 채점해 `results.jsonl`과 `summary.json`을 작성한다. |
+| `nlb evaluate` | `--config PATH --run runs/<id>` | 예측 파일을 채점해 결과, 요약, 단일 실행 보고서와 원장 항목을 작성한다. |
 | `nlb run` | `--config PATH`, `--system NAME` 또는 `--model CONN/MODEL [--mcp IDS] [--settings PATH] [--preset NAME]`, 공통 문항 선택 옵션 | 생성과 채점을 순서대로 실행한다. |
 | `nlb presets` | `--config PATH` `[--settings PATH]` | 프리셋과 현재 골든셋에서 선택되는 문항 수를 표시한다. |
 | `nlb report` | `--runs DIR [DIR ...] --out PATH` | 채점된 실행을 비교하는 단일 HTML 대시보드를 만든다. |
+| `nlb report-run` | `RUN_DIR` | 기존 채점 결과로 `report.html`과 `report.md`를 재생성한다. |
+| `nlb ledger` | `[--runs-dir DIR] [--csv PATH]` | 완료된 평가의 실행별 최신 기록을 표나 CSV로 출력한다. |
 | `nlb export` | `--runs DIR [DIR ...] --format FORMAT --out PATH` `[--include-previews]` | `xlsx`, `csv`, `jsonl` 중 지정한 형식으로 내보낸다. CSV는 `_results.csv`와 `_summary.csv`를 생성한다. |
 | `nlb gold snapshot` | `--config PATH` `[--ids ID1,ID2 또는 --preset NAME]` `[--settings PATH]` | 정답을 두 번씩 실행해 스냅샷을 만들고 활성화한다. |
 | `nlb gold status` | `[--config PATH]` | 활성 스냅샷의 문항 수와 실패·경고 문항을 표시한다. |

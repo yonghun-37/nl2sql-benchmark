@@ -251,6 +251,10 @@ main {
 .run-heading { display: block; }
 .run-heading p { overflow-wrap: anywhere; }
 .run-heading p + p { margin-top: 3px; }
+.run-metrics { display: flex; flex-wrap: wrap; margin: 15px 0 0; gap: 10px 26px; }
+.run-metrics dt { font-size: 13px; color: var(--muted); }
+.run-metrics dd { margin: 2px 0 0; font-size: 18px; }
+.run-metrics .score { color: var(--grader); }
 .state { font-weight: 500; }
 .state[data-state="running"], .state[data-state="failed"] { color: var(--grader); }
 
@@ -409,6 +413,14 @@ thead th { font-size: 13px; color: var(--muted); font-weight: 500; }
 .leaderboard .score { font-size: 36px; line-height: 1.05; font-weight: 500; }
 .leaderboard .num { white-space: nowrap; }
 .leaderboard .prompt-hash { font-size: 13px; }
+.ledger-table :is(th, td) { padding: 8px 14px 8px 0; }
+.ledger-table th:first-child { min-width: 170px; }
+.ledger-table .muted { display: block; font-size: 13px; font-weight: 400; overflow-wrap: anywhere; }
+.ledger-table .num, .ledger-difference { white-space: nowrap; }
+.ledger-table tbody tr { cursor: pointer; }
+.ledger-table tbody tr:is(:hover, :focus-within) { background: var(--rule-soft); }
+.ledger-link { color: inherit; text-underline-offset: 3px; }
+.ledger-difference { color: var(--grader); }
 .mismatch-table th:not(:first-child), .mismatch-table td { min-width: 92px; }
 .mismatch-table th:first-child { min-width: 110px; }
 .mismatch-table th[scope="row"] { font-weight: 500; }

@@ -15,6 +15,7 @@ from nl2sql_bench.web.storage import InvalidRunPath, artifact, mask_run_data, re
 
 METRIC_FIELDS = (
     "benchmark_index", "ex", "ex_ci_95", "valid_sql_rate", "latency_ms", "total_tokens", "mismatch_reasons",
+    "r_ves", "tool_calls_mean", "max_steps_hit_rate",
 )
 
 ITEM_FIELDS = (

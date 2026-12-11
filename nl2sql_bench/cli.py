@@ -5,6 +5,7 @@ import re
 import sys
 from collections import Counter
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,10 +21,13 @@ from nl2sql_bench.gold.snapshot import create_snapshot, load_current, verify_sna
 from nl2sql_bench.mcp_client import filter_tools, open_mcp
 from nl2sql_bench.pipeline.evaluate import evaluate
 from nl2sql_bench.pipeline.generate import generate
+from nl2sql_bench.pipeline.locking import acquire_prediction_lock
 from nl2sql_bench.questions import preset_list, question_presets, resolve_questions
 from nl2sql_bench.report.dashboard import build_dashboard
 from nl2sql_bench.report.export import export_runs
+from nl2sql_bench.report.ledger import LEDGER_NAME, read_ledger, write_ledger_csv
 from nl2sql_bench.report.load import Record, load_runs
+from nl2sql_bench.report.single import build_run_reports
 from nl2sql_bench.run_spec import benchmark_items, prepare_run
 from nl2sql_bench.scoring.metrics import order_difficulties
 from nl2sql_bench.settings import DEFAULT_SETTINGS_PATH, SettingsStore, normalize_secret, token_summary
@@ -77,6 +81,12 @@ def _build_parser() -> argparse.ArgumentParser:
     report = commands.add_parser("report", help="Build an offline HTML dashboard")
     report.add_argument("--runs", nargs="+", required=True)
     report.add_argument("--out", required=True)
+
+    report_run = commands.add_parser("report-run", help="Regenerate the reports for a completed run")
+    report_run.add_argument("run_dir", type=Path)
+    ledger = commands.add_parser("ledger", help="List the latest evaluation for every run")
+    ledger.add_argument("--runs-dir", type=Path, default=Path("runs"))
+    ledger.add_argument("--csv", type=Path)
 
     export = commands.add_parser("export", help="Export scored predictions")
     export.add_argument("--runs", nargs="+", required=True)
@@ -370,6 +380,55 @@ def _report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _report_run(directory: Path) -> int:
+    try:
+        with ExitStack() as stack:
+            try:
+                predictions = stack.enter_context((directory / "predictions.jsonl").open("rb"))
+            except FileNotFoundError:
+                pass  # Older archived runs can contain only evaluation outputs.
+            else:
+                acquire_prediction_lock(predictions)
+            for path in build_run_reports(directory):
+                print(f"Wrote {path}")
+    except (OSError, ValueError) as exc:
+        print(f"Report regeneration failed. {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _ledger(args: argparse.Namespace) -> int:
+    try:
+        path = args.runs_dir / LEDGER_NAME
+        rows = read_ledger(path)
+        if args.csv is not None:
+            if args.csv.resolve() == path.resolve():
+                raise ValueError("Choose a CSV output path other than the ledger")
+            write_ledger_csv(rows, args.csv)
+            print(f"Wrote {args.csv}")
+            return 0
+    except (OSError, ValueError) as exc:
+        print(f"Ledger failed. {exc}", file=sys.stderr)
+        return 1
+    if not rows:
+        print("No completed evaluations in the ledger.")
+        return 0
+
+    def score(value: float | None, *, rate: bool = False) -> str:
+        return "–" if value is None else f"{value:.1%}" if rate else f"{value:.1f}"
+
+    table = [("Run", "Finished (UTC)", "System", "Items", "Index", "EX", "R-VES", "Valid SQL", "p50 ms", "Tools")]
+    table.extend((
+        row["run_id"], row["finished_at"], row.get("system") or "–", str(row.get("items", "–")),
+        score(row.get("benchmark_index")), score(row.get("ex"), rate=True), score(row.get("r_ves")),
+        score(row.get("valid_sql_rate"), rate=True), score(row.get("latency_p50_ms")), score(row.get("tool_calls_mean")),
+    ) for row in rows)
+    widths = [max(map(len, column)) for column in zip(*table, strict=True)]
+    for row in table:
+        print("  ".join(value.ljust(width) for value, width in zip(row, widths, strict=True)).rstrip())
+    return 0
+
+
 def _serve(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -408,6 +467,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _presets(args)
     if args.command == "gold":
         return _gold(args)
+    if args.command == "report-run":
+        return _report_run(args.run_dir)
+    if args.command == "ledger":
+        return _ledger(args)
 
     return _report(args)
 

@@ -1,11 +1,12 @@
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from re import Pattern
 from typing import Any, NoReturn
 
 from nl2sql_bench.config import mask_secrets, secret_pattern
-from nl2sql_bench.scoring.metrics import UNGRADED_REASONS, order_difficulties
+from nl2sql_bench.scoring.metrics import UNGRADED_REASONS, compute_efficiency, order_difficulties
 
 type Record = dict[str, Any]
 type QuestionKey = tuple[str, str | None, str | None]
@@ -19,6 +20,9 @@ class Run:
     by_difficulty: dict[str, Record]
     results: dict[str, Record]
     difficulty_order: tuple[str, ...] = ()
+    by_db_host: dict[str, Record] = field(default_factory=dict)
+    report_meta: Record = field(default_factory=dict)
+    report_redact: Pattern[str] | None = field(default=None, repr=False)
 
     @property
     def run_id(self) -> str:
@@ -81,6 +85,38 @@ def _system_config(summary_meta: Record, run_meta: Record, name: str | None) -> 
     return None
 
 
+def mcp_metadata(summary_meta: Record, run_meta: Record) -> Record:
+    system = _system_config(summary_meta, run_meta, summary_meta.get("system")) or {}
+    if system.get("type") == "llm_only":
+        return {}
+    def record(value: Any) -> Record:
+        return value if isinstance(value, dict) else {}
+
+    configured = record(system.get("mcp_servers")).copy()
+    if isinstance(system.get("mcp"), dict):
+        configured.setdefault(summary_meta.get("system") or "MCP", system["mcp"])
+    connections = record(run_meta.get("mcp_servers"))
+    selections = record(run_meta.get("spec")).get("mcp")
+    selected = {
+        entry["server_id"]: entry.get("tools") for entry in (selections if isinstance(selections, list) else [])
+        if isinstance(entry, dict) and isinstance(entry.get("server_id"), str)
+    }
+    allowed = run_meta.get("mcp_allowed_tools")
+    if not isinstance(allowed, list) or any(not isinstance(tool, str) for tool in allowed):
+        allowed = None
+    servers = {}
+    for name in sorted(configured.keys() | connections.keys() | selected.keys()):
+        options = record(configured.get(name))
+        connection = record(connections.get(name))
+        tools = selected.get(name, options.get("tool_allowlist"))
+        servers[name] = {
+            "transport": connection.get("transport", options.get("transport", "auto")),
+            "tools": tools if isinstance(tools, list) and all(isinstance(tool, str) for tool in tools) else None,
+            "url": connection.get("url", options.get("url")),
+        }
+    return {"servers": servers, "allowed_tools": allowed} if servers or allowed is not None else {}
+
+
 def _difficulty_order(summary_meta: Record) -> tuple[str, ...]:
     order = summary_meta.get("difficulty_order")
     if isinstance(order, list):
@@ -92,7 +128,7 @@ def _difficulty_order(summary_meta: Record) -> tuple[str, ...]:
     return tuple(weights) if isinstance(weights, dict) else ()
 
 
-def _load_run(directory: Path) -> Run:
+def _load_run(directory: Path, redaction_sources: Sequence[object]) -> Run:
     summary_path = directory / "summary.json"
     summary = _parse(summary_path.read_bytes(), str(summary_path))
     summary_meta = _object(summary.get("meta", {}), f"{summary_path}: meta")
@@ -104,6 +140,8 @@ def _load_run(directory: Path) -> Run:
         name: _object(difficulties[name], f"{summary_path}: metrics.by_difficulty")
         for name in order_difficulties(difficulties, difficulty_order)
     }
+    hosts = _object(metrics.get("by_db_host", {}), f"{summary_path}: metrics.by_db_host")
+    by_db_host = {name: _object(group, f"{summary_path}: metrics.by_db_host") for name, group in hosts.items()}
 
     meta_path = directory / "run_meta.json"
     try:
@@ -131,15 +169,37 @@ def _load_run(directory: Path) -> Run:
 
     first_row = next(iter(results.values()), {})
     meta = _metadata(summary_meta, run_meta, first_row, default_id=directory.resolve().name)
-    return Run(meta, _system_config(summary_meta, run_meta, meta["system"]), overall, by_difficulty, results,
-               difficulty_order)
+    system_config = _system_config(summary_meta, run_meta, meta["system"])
+    system_type = (system_config or {}).get("type", summary_meta.get("system_type"))
+    if "llm_calls" not in overall:
+        efficiency = compute_efficiency(list(results.values()), system_type)
+        overall = {**overall, **{key: value for key, value in efficiency.items() if value is not None}}
+    if system_type == "llm_only":
+        overall = {**overall, **dict.fromkeys(
+            ("tool_calls", "tool_calls_mean", "tool_calls_by_name", "max_steps_hit_rate", "ex_by_tool_calls"),
+        )}
+    config = summary_meta.get("config")
+    dataset = config.get("dataset") if isinstance(config, dict) else None
+    report_meta = {
+        "dataset_path": summary_meta.get("dataset_path") or (dataset.get("path") if isinstance(dataset, dict) else None),
+        "dataset_hash": summary_meta.get("dataset_hash") or run_meta.get("dataset_hash"),
+        "git_commit": summary_meta.get("git_commit") or run_meta.get("git_commit"),
+        "mcp": mcp_metadata({**summary_meta, **meta}, run_meta),
+    }
+    redact = secret_pattern([summary_meta, run_meta, results, *redaction_sources])
+    return Run(
+        mask_secrets(meta, redact=redact), system_config, overall, by_difficulty, results,
+        difficulty_order, by_db_host, mask_secrets(report_meta, redact=redact, label_maps={"servers"}), redact,
+    )
 
 
-def load_runs(directories: Sequence[str | Path]) -> list[Run]:
+def load_runs(
+    directories: Sequence[str | Path], *, redaction_sources: Sequence[object] = (),
+) -> list[Run]:
     """Load scored runs in the order supplied by the caller."""
     if not directories:
         raise ValueError("Specify at least one evaluated run directory")
-    return [_load_run(Path(directory)) for directory in directories]
+    return [_load_run(Path(directory), redaction_sources) for directory in directories]
 
 
 def run_labels(runs: Sequence[Run], *, reserved: Sequence[str] = ()) -> list[str]:

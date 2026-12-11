@@ -4,7 +4,7 @@ import re
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,6 +25,7 @@ from nl2sql_bench.mcp_client import MCPError
 from nl2sql_bench.pipeline.evaluate import evaluation_items
 from nl2sql_bench.pipeline.generate import SystemFactory
 from nl2sql_bench.report.export import export_runs
+from nl2sql_bench.report.ledger import LEDGER_NAME, read_ledger
 from nl2sql_bench.report.load import Record
 from nl2sql_bench.run_spec import benchmark_items, prepare_run
 from nl2sql_bench.scoring.metrics import order_difficulties
@@ -101,6 +102,19 @@ def create_app(
             raise HTTPException(404, "Run not found")
         return path
 
+    def current_report(path: Path, filename: str) -> Path | None:
+        report = artifact(path, filename)
+        results = artifact(path, "results.jsonl")
+        if report.is_file() and results.is_file() and report.stat().st_mtime_ns >= results.stat().st_mtime_ns:
+            return report
+        return None
+
+    def has_report(path: Path, filename: str) -> bool:
+        try:
+            return current_report(path, filename) is not None
+        except InvalidRunPath:
+            return False
+
     def job_record(path: Path, summary: Record | None, run_meta: Record | None) -> Record:
         if (job := manager.jobs.get(path.name)) is not None:
             return job.record()
@@ -173,6 +187,7 @@ def create_app(
                  "prompt_hash": dataset_hash(system_prompt_path(system))}
                 for system in config.systems
             ],
+            "ves": asdict(config.scoring.ves),
             "dataset": {
                 "total": len(items), "difficulty_order": order,
                 "by_difficulty": {name: difficulties[name] for name in order},
@@ -208,8 +223,11 @@ def create_app(
 
     @app.post("/api/runs")
     async def start_run(body: dict[str, Any]) -> JSONResponse:
+        ves_enabled = body.get("ves_enabled")
+        if "ves_enabled" in body and type(ves_enabled) is not bool:
+            raise HTTPException(422, "ves_enabled must be a boolean")
         if "spec" in body:
-            if body.keys() - {"spec", "run_name", "run_id"}:
+            if body.keys() - {"spec", "run_name", "run_id", "ves_enabled"}:
                 raise HTTPException(422, "Submit either a run spec or a configured system")
             try:
                 prepared = await prepare_run(config, store, body["spec"], body.get("run_name"))
@@ -222,6 +240,7 @@ def create_app(
             if not isinstance(system, str) or sum(entry.name == system for entry in config.systems) != 1:
                 raise HTTPException(422, "Select a configured system")
             options = _generation_options(body)
+        options = replace(options, ves_enabled=ves_enabled)
         if options.prepared is not None and public(system, asdict(options.prepared.system)) != system:
             raise HTTPException(422, "Choose a run name that does not contain credentials")
         run_id = body.get("run_id")
@@ -296,7 +315,10 @@ def create_app(
                 model = job.generation.prepared.spec.model.model_id
             else:
                 model = next((system.llm.model for system in config.systems if system.name == job.system), None)
-        payload = {"summary": summary, "run_meta": run_meta, "job": record, "model": model}
+        payload = {
+            "summary": summary, "run_meta": run_meta, "job": record, "model": model,
+            "reports": {"html": has_report(path, "report.html"), "markdown": has_report(path, "report.md")},
+        }
         if sheet:
             configured_order = config.scoring.difficulty_weights
             if summary is not None and record["job_status"] not in ACTIVE:
@@ -316,13 +338,28 @@ def create_app(
         return reply(payload)
 
     @app.get("/api/runs/{run_id}/spec")
-    async def run_spec(run_id: str) -> JSONResponse:
+    async def run_spec(run_id: str, include_scoring: bool = False) -> JSONResponse:
         path = directory(run_id)
         metadata = read_object(artifact(path, "run_meta.json")) or {}
         spec = metadata.get("spec")
         if not isinstance(spec, dict):
             raise HTTPException(404, "This run has no saved spec")
+        if include_scoring and type(metadata.get("ves_enabled")) is bool:
+            spec = {**spec, "ves_enabled": metadata["ves_enabled"]}
         return reply(spec, metadata)
+
+    @app.get("/api/runs/{run_id}/report.{format}")
+    def run_report(run_id: str, format: Literal["html", "md"]) -> FileResponse:
+        path = current_report(directory(run_id), f"report.{format}")
+        if path is None:
+            raise HTTPException(404, "Run report not found")
+        return FileResponse(
+            path, media_type="text/html" if format == "html" else "text/plain",
+            headers={
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+                "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
+            },
+        )
 
     def job_stream(
         job: Job | None, record: Record, *, extras: Record | None = None, sources: tuple[object, ...] = (),
@@ -444,6 +481,15 @@ def create_app(
         loaded = read_report_runs(paths, config_values, *store.redaction_sources())
         ids = [mask_secrets(path.name, redact=redact) for path in paths]
         return reply(compare_runs(loaded, ids))
+
+    @app.get("/api/ledger")
+    def ledger() -> JSONResponse:
+        rows = read_ledger(artifact(root, LEDGER_NAME))
+        newest = rows[0] if rows else {}
+        return reply([
+            {**row, "different_gold": any(row.get(key) != newest.get(key) for key in ("dataset_hash", "snapshot_id"))}
+            for row in rows
+        ])
 
     @app.get("/api/export")
     def export(

@@ -127,6 +127,14 @@
     .sql-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .7rem; }
     .sql { margin: .3rem 0 0; padding: .75rem; border: 1px solid var(--line); border-radius: .35rem;
       background: var(--muted-surface); max-height: 24rem; overflow: auto; font: .85rem/1.55 var(--mono); }
+    .single-meta { display: grid; gap: .6rem 1.2rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); margin-bottom: 0; }
+    .single-meta dt { color: var(--muted); font-size: .85rem; }
+    .single-meta dd { margin: 0; }
+    .single-errors { padding: 1rem 1.15rem; }
+    .single-errors details { border-top: 1px solid var(--line); margin-top: .65rem; padding-top: .65rem; }
+    .single-errors summary { cursor: pointer; }
+    .single-errors .sql-pair { margin-top: .6rem; }
+    .sql-pair > div { min-width: 0; }
     .changed { display: inline-block; min-width: 100%; }
     .sql-gold .changed { background: var(--rule-soft); }
     .sql-pred .changed { background: var(--neutral-fill); }

@@ -77,11 +77,11 @@ function svgElement(tag, attributes) {
 }
 
 function indexScore(value) {
-  return Number.isFinite(value) ? score.format(value) : "—";
+  return Number.isFinite(value) ? score.format(value) : "–";
 }
 
 function percentage(value) {
-  return Number.isFinite(value) ? `${score.format(value * 100)}%` : "—";
+  return Number.isFinite(value) ? `${score.format(value * 100)}%` : "–";
 }
 
 function runURL(id) {
@@ -316,6 +316,54 @@ async function runView(id, signal) {
     $("rerun").href = `#/new?${new URLSearchParams({rerun: id})}`;
     $("rerun-actions").hidden = false;
   }
+  $("run-report").href = `${endpoint}/report.html`;
+  $("copy-summary").addEventListener("click", async () => {
+    const control = $("copy-summary");
+    const message = $("copy-status");
+    control.disabled = true;
+    try {
+      const markdown = await (await request(`${endpoint}/report.md`, {signal})).text();
+      if (signal.aborted) return;
+      await navigator.clipboard.writeText(markdown);
+      showMessage(message, "요약을 복사했습니다.");
+    } catch {
+      if (!signal.aborted) showMessage(message, "요약을 복사할 수 없습니다. 브라우저의 클립보드 권한을 확인하세요.");
+    } finally {
+      control.disabled = false;
+    }
+  });
+
+  function showEvaluation({summary, reports, job, run_meta: runMeta}) {
+    const metrics = summary?.metrics?.overall;
+    const node = $("run-metrics");
+    node.hidden = !metrics;
+    if (metrics) {
+      const meta = summary.meta;
+      const systemType = meta?.system_type ?? meta?.system_config?.type ?? runMeta?.system_config?.type ??
+        meta?.config?.systems?.find((system) => system.name === meta.system)?.type;
+      const toolMean = systemType === "llm_only" ? null : metrics.tool_calls_mean;
+      const stepsMean = metrics.llm_calls?.mean ?? metrics.llm_calls_mean;
+      node.replaceChildren(...[
+        ["Benchmark Index", indexScore(metrics.benchmark_index), "score"],
+        ["R-VES", indexScore(metrics.r_ves)],
+        ["LLM 단계 평균", indexScore(stepsMean)],
+        ["도구 호출 평균", indexScore(toolMean)],
+        ["최대 단계 도달률", percentage(systemType === "llm_only" ? null : metrics.max_steps_hit_rate)],
+      ].map(([label, value, className]) => {
+        const stat = element("div");
+        stat.append(element("dt", "", label), element("dd", className ? `num ${className}` : "num", value));
+        return stat;
+      }));
+    }
+    $("run-report").hidden = !reports?.html;
+    $("copy-summary").hidden = !reports?.markdown;
+    $("report-actions").hidden = !reports?.html && !reports?.markdown;
+    const reportWarning = reports?.html && reports?.markdown ? null : summary?.report_warning ?? job.report_warning;
+    const ledgerWarning = summary?.ledger_warning ?? job.ledger_warning;
+    showMessage($("report-warning"), [reportWarning, ledgerWarning].filter(Boolean).join(" "));
+  }
+
+  showEvaluation(payload);
   renderLegend($("run-legend"), ["correct", "wrong", "error", "missing", "generated", "pending"]);
 
   const groups = new Map(payload.sheet.difficulty_order.map((name) => [name, []]));
@@ -411,6 +459,7 @@ async function runView(id, signal) {
       const fresh = await get(`${endpoint}?sheet=true`, signal);
       if (signal.aborted) return;
       hasPredictions = fresh.sheet.has_predictions;
+      showEvaluation(fresh);
       if (fresh.summary) {
         const scopeChanged = fresh.sheet.items.length !== entries.size || fresh.sheet.items.some(
           (item) => entries.get(item.id)?.difficulty !== (item.difficulty || "기타"),
@@ -525,7 +574,8 @@ function rowTitle(row, title) {
 
 function renderLeaderboard(leaders) {
   const body = tableAt($("leaderboard"), "leaderboard",
-    ["시스템", "Benchmark Index", "EX · 95% CI", "유효 SQL", "p50 지연", "평균 토큰", "프롬프트 해시"], "리더보드");
+    ["시스템", "Benchmark Index", "EX · 95% CI", "R-VES", "도구 호출 평균", "최대 단계 도달률",
+      "유효 SQL", "p50 지연", "평균 토큰", "프롬프트 해시"], "리더보드");
   for (const run of leaders) {
     const row = body.insertRow();
     const name = run.system || run.run_id;
@@ -536,6 +586,9 @@ function renderLeaderboard(leaders) {
     const ex = row.insertCell();
     ex.append(element("span", "num", percentage(metrics.ex)));
     if (metrics.ex_ci_95) ex.append(element("span", "num muted", metrics.ex_ci_95.map(percentage).join("–")));
+    row.insertCell().append(element("span", "num", indexScore(metrics.r_ves)));
+    row.insertCell().append(element("span", "num", indexScore(metrics.tool_calls_mean)));
+    row.insertCell().append(element("span", "num", percentage(metrics.max_steps_hit_rate)));
     row.insertCell().append(element("span", "num", percentage(metrics.valid_sql_rate)));
     const latency = metrics.latency_ms?.p50;
     row.insertCell().append(element("span", "num", Number.isFinite(latency) ? `${count(latency)} ms` : "—"));
@@ -767,6 +820,40 @@ async function compareView(ids, signal) {
   renderMismatches(data, leaders);
 }
 
+async function ledgerView(signal) {
+  showPageMessage("기록", "평가 기록을 불러오는 중입니다.");
+  const runs = await get("/api/ledger", signal);
+  if (signal.aborted) return;
+  useTemplate("ledger-view");
+  if (!runs.length) {
+    $("ledger-empty").hidden = false;
+    return;
+  }
+  const body = tableAt($("ledger"), "ledger-table",
+    ["실행", "평가 완료", "문항", "Benchmark Index", "EX", "R-VES", "도구 호출 평균", "정답 기준"], "평가 기록");
+  for (const run of runs) {
+    const row = body.insertRow();
+    const link = element("a", "ledger-link", run.system || run.run_id);
+    link.href = runHash(run.run_dir || run.run_id);
+    const title = rowTitle(row, "");
+    title.append(link);
+    if (run.system && run.system !== run.run_id) title.append(element("span", "muted", run.run_id));
+    const finish = new Date(run.finished_at);
+    const date = element("time", "num", Number.isFinite(finish.getTime()) ? runTime.format(finish) : "–");
+    if (run.finished_at) date.dateTime = run.finished_at;
+    row.insertCell().append(date);
+    for (const value of [
+      count(run.items), indexScore(run.benchmark_index), percentage(run.ex),
+      indexScore(run.r_ves), indexScore(run.tool_calls_mean),
+    ]) row.insertCell().append(element("span", "num", value));
+    row.insertCell().append(element("span", run.different_gold ? "ledger-difference" : "", run.different_gold ? "골든셋 다름" : "–"));
+    row.addEventListener("click", (event) => {
+      if (!event.target.closest("a") && !window.getSelection().toString()) link.click();
+    });
+  }
+  $("ledger").hidden = false;
+}
+
 function changedTokens(left, right) {
   const tokens = (sql) => sql.match(/'(?:''|[^'])*'|"(?:""|[^"])*"|\s+|[\p{L}\p{N}_]+|[^\s]/gu) || [];
   const a = tokens(left);
@@ -970,7 +1057,7 @@ async function showRoute() {
   const [path, search] = (location.hash || "#/new").split("?", 2);
   const query = new URLSearchParams(search);
   const tabs = {"#/new": ["new-tab", "새 평가"], "#/compare": ["compare-tab", "결과 비교"],
-    "#/settings": ["settings-tab", "설정"]};
+    "#/ledger": ["ledger-tab", "기록"], "#/settings": ["settings-tab", "설정"]};
   const tab = tabs[path];
   const title = tab?.[1] ?? "실행 기록";
   document.title = `${title} · NL2SQL 채점`;
@@ -997,6 +1084,8 @@ async function showRoute() {
     } else if (path === "#/compare") {
       const ids = query.get("runs")?.split(",").filter(Boolean) || [];
       await compareView([...new Set(ids)], signal);
+    } else if (path === "#/ledger") {
+      await ledgerView(signal);
     } else {
       showPageMessage("페이지를 찾을 수 없습니다", "위 작업 메뉴에서 화면을 선택하세요.", true);
     }

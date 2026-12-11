@@ -1,3 +1,4 @@
+from math import isfinite
 from threading import Lock
 from time import perf_counter
 from typing import Protocol
@@ -14,6 +15,7 @@ from nl2sql_bench.types import ExecResult
 _TIMEOUT_CODES = {159, 209}
 _TIMEOUT_NAMES = {"TIMEOUT_EXCEEDED", "SOCKET_TIMEOUT"}
 _HTTP_TIMEOUT_MESSAGES = ("HTTP driver received HTTP status 408", "HTTP driver received HTTP status 504")
+_QUERY_CACHE_SETTING_ERRORS = {"UNKNOWN_SETTING", "READONLY", "SETTING_CONSTRAINT_VIOLATION"}
 
 
 class Executor(Protocol):
@@ -38,6 +40,27 @@ def _is_timeout(error: BaseException) -> bool:
     return False
 
 
+def _server_ms(summary: dict[str, object]) -> float | None:
+    elapsed = summary.get("elapsed_ns")
+    if type(elapsed) not in (int, float, str):
+        return None
+    try:
+        ms = float(elapsed) / 1_000_000
+    except (ValueError, OverflowError):
+        return None
+    return ms if isfinite(ms) and ms >= 0 else None
+
+
+def _cache_setting_rejected(exc: BaseException) -> bool:
+    if isinstance(exc, ProgrammingError) and str(exc) == "Setting use_query_cache is readonly":
+        return True
+    if not isinstance(exc, Error):
+        return False
+    if exc.code == 115 or exc.name == "UNKNOWN_SETTING":
+        return True
+    return "use_query_cache" in str(exc) and (exc.code in {164, 452} or exc.name in _QUERY_CACHE_SETTING_ERRORS)
+
+
 class ClickHouseExecutor:
     def __init__(self, config: ClickHouseConfig) -> None:
         require_resolved(config.max_execution_time)
@@ -56,6 +79,7 @@ class ClickHouseExecutor:
         }
         self._config = config
         self._clients: dict[str, Client] = {}
+        self._cache_setting_rejected_hosts: set[str] = set()
         self._lock = Lock()
 
     def _client(self, host: str) -> Client:
@@ -88,6 +112,12 @@ class ClickHouseExecutor:
             return client
 
     def execute(self, host: str, sql: str) -> ExecResult:
+        return self._execute(host, sql, timed=False)
+
+    def execute_timed(self, host: str, sql: str) -> ExecResult:
+        return self._execute(host, sql, timed=True)
+
+    def _execute(self, host: str, sql: str, *, timed: bool) -> ExecResult:
         started = perf_counter()
 
         def elapsed_ms() -> float:
@@ -99,7 +129,24 @@ class ClickHouseExecutor:
             return ExecResult(False, ms=elapsed_ms(), error=str(exc), error_type="pred_error")
 
         try:
-            result = self._client(host).query(query)
+            client = self._client(host)
+            disable_cache = False
+            if timed:
+                with self._lock:
+                    disable_cache = host not in self._cache_setting_rejected_hosts
+                started = perf_counter()
+            if disable_cache:
+                try:
+                    result = client.query(query, settings={"use_query_cache": 0})
+                except Error as exc:
+                    if not _cache_setting_rejected(exc):
+                        raise
+                    with self._lock:
+                        self._cache_setting_rejected_hosts.add(host)
+                    started = perf_counter()
+                    result = client.query(query)
+            else:
+                result = client.query(query)
             rows = result.result_rows
         except ConfigError:
             raise
@@ -120,4 +167,5 @@ class ClickHouseExecutor:
         return ExecResult(
             True, columns=result.column_names, rows=rows, ms=elapsed_ms(),
             column_types=tuple(column.name for column in result.column_types),
+            server_ms=_server_ms(result.summary) if timed else None,
         )

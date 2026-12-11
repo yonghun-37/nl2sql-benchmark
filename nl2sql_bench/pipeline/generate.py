@@ -85,7 +85,7 @@ def _save_run_meta(path: Path, metadata: dict[str, Any], resume: bool) -> None:
         current = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(current, dict) or any(
             current.get(key) != metadata[key]
-            for key in metadata.keys() - {"filters", "hidden_tools", "mcp_tools_hash", "mcp_servers"}
+            for key in metadata.keys() - {"filters", "hidden_tools", "mcp_tools_hash", "mcp_servers", "mcp_allowed_tools"}
         ):
             raise GenerationError("Run metadata differs from the current system, prompt, schema, or dataset")
         if current.get("mcp_tools_hash") != metadata.get("mcp_tools_hash"):
@@ -97,8 +97,9 @@ def _save_run_meta(path: Path, metadata: dict[str, Any], resume: bool) -> None:
             updated["resume_filters"] = [*previous, filters]
         if "hidden_tools" in metadata:
             updated["hidden_tools"] = sorted(set(current.get("hidden_tools", [])) | set(metadata["hidden_tools"]))
-        if "mcp_servers" in metadata:
-            updated["mcp_servers"] = metadata["mcp_servers"]
+        for key in ("mcp_servers", "mcp_allowed_tools"):
+            if key in metadata:
+                updated[key] = metadata[key]
         if updated == current:
             return
         metadata = updated
@@ -203,6 +204,7 @@ async def generate(
         if isinstance(system, LLMMCPSystem):
             metadata["hidden_tools"] = mask_secrets(system.hidden_tools, redact=redact)
             metadata["mcp_tools_hash"] = system.mcp_tools_hash
+            metadata["mcp_allowed_tools"] = mask_secrets(system.allowed_tools, redact=redact)
         if prepared is not None:
             hashes = system.catalog_hashes if isinstance(system, LLMMCPSystem) else None
             metadata.update(prepared.metadata(redact, catalog_hashes=hashes))
@@ -241,6 +243,8 @@ async def _generate_pending(
             if len(filename) > 240:
                 filename = "!" + hashlib.sha256(filename.encode("ascii")).hexdigest()
             trace_path = Path("traces") / f"{filename}.json"
+            if trace.stop_reason is None:
+                trace.stop_reason = {"ok": "submitted", "no_sql": "no_sql"}.get(prediction.status, "error")
             trace_record = mask_secrets(asdict(trace), redact=redact)
             counts: Counter[str] = Counter()
             for name, count in trace.tool_calls_by_name.items():
@@ -252,6 +256,7 @@ async def _generate_pending(
                     message["content"] = message["content"][:trace_limit]
             result = {
                 "status": prediction.status,
+                "stop_reason": trace.stop_reason,
                 "pred_sql": mask_secrets(prediction.pred_sql, redact=redact),
                 "error": mask_secrets(prediction.error, redact=redact),
             }

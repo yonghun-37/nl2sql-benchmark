@@ -18,6 +18,7 @@ ClickHouse (readonly) ◄── [evaluate] ┘──► runs/<run_id>/results.js
 
 - `generate`와 `evaluate`는 분리한다. 외부에서 만든 predictions.jsonl도 evaluate 가능해야 한다.
 - 하나의 run = (system 설정 1개) × (골든셋 전체 또는 필터된 부분집합).
+- 채점을 완료하면 실행 폴더에 `report.html`과 `report.md`를 생성하고, 실행 폴더들의 상위 디렉터리에 `ledger.jsonl`을 추가 기록한다 (§6.3).
 
 ## 3. 데이터 스키마
 
@@ -40,7 +41,8 @@ DB 접속정보(포트, 계정, 비밀번호, database)는 골든셋이 아니�
 {"id": "q0001", "run_id": "...", "system": "gpt-x+openmetadata",
  "pred_sql": "SELECT ...", "status": "ok|no_sql|error|timeout",
  "error": null, "latency_ms": 5321, "llm_calls": 4, "tool_calls": 3,
- "input_tokens": 12000, "output_tokens": 800, "trace_path": "traces/q0001.json"}
+ "input_tokens": 12000, "output_tokens": 800, "trace_path": "traces/q0001.json",
+ "stop_reason": "submitted|max_steps|no_sql|error", "tool_calls_by_name": {"search_metadata": 3}}
 ```
 
 ### 3.3 results.jsonl (predictions + 채점 결과)
@@ -53,6 +55,8 @@ DB 접속정보(포트, 계정, 비밀번호, database)는 골든셋이 아니�
  "mismatch_reason": null, "latency_ms": 5321, "...": "..."}
 ```
 `mismatch_reason`: `pred_error | gold_error | row_count | values | column_count | order | timeout | no_sql`
+
+R-VES 측정 시 `ves`에 `{gold_ms, pred_ms, ratio, reward, clock}`를 저장한다. 측정에 사용한 시계는 `ves_clock`에도 기록한다. 실행 실패에는 `ves.reason`을 추가한다.
 
 ### 3.4 summary.json
 run 메타(시스템 설정, 모델, 시작/종료 시각, git commit, 골든셋 해시) + 지표(전체/난이도별).
@@ -81,8 +85,14 @@ run 메타(시스템 설정, 모델, 시작/종료 시각, git commit, 골든셋
 | Latency | p50 / p90 / mean (ms) |
 | Cost | 입력·출력 토큰 합, 문항당 평균 / LLM·tool 호출 수 |
 | **Benchmark Index** | 난이도 가중 EX × 100. `Σ w_d·EX_d / Σ w_d` (가중치는 config, 기본 easy=1, medium=2, hard=3; 미정의 난이도는 1) |
+| **R-VES** | 채점 대상 전체의 문항별 효율 보상 평균 × 100 (0–125점) |
+| 도구 사용 효율 | 도구 및 LLM 호출 수의 평균·p50·p90, 도구별 총 호출 및 사용 문항 비율, 최대 단계 도달률, 호출 횟수별 EX |
 
-모든 지표는 전체 + 난이도별 + (`db_host`별)로 산출. EX에는 Wilson 95% 신뢰구간을 같이 표기.
+지표는 전체·난이도별·`db_host`별로 산출한다. EX에는 Wilson 95% 신뢰구간을 표시한다. Benchmark Index의 근사 95% 신뢰구간에는 난이도 가중치에 따른 Kish 유효 표본 크기를 적용한다.
+
+- **R-VES**는 EX 정답 문항에서만 정답 SQL과 예측 SQL을 교대로 실행한다. 기본값은 각각 3회이며 `scoring.ves.repeats`로 1–10회 범위에서 설정한다. 두 SQL의 중앙값 모두에 서버 응답의 `elapsed_ns`를 사용할 수 있으면 서버 시간을 쓰고, 하나라도 없으면 모든 표본의 클라이언트 시간을 사용한다. 같은 평가 워커 안에서 순서대로 실행하며 읽기 전용 가드, 실행 시간·행수 제한을 적용한다. 서버가 `use_query_cache=0`을 거부하면 해당 설정 없이 재시도한다. 스냅샷으로 정답 여부를 채점한 경우에도 시간은 ClickHouse에서 측정한다.
+- 정답/예측 중앙값 비율이 2, 1, 0.5, 0.25 이상이면 각각 1.25, 1.0, 0.75, 0.5를 부여하며 0.25 미만은 0.25를 부여한다. 예측 중앙값이 0 이하면 비율 2로 기록한다. 오답, 미제출, 오류, 시간 측정 실패는 보상 0이며 정답 오류·스냅샷 정답 누락은 분모에서도 제외한다. Benchmark Index는 난이도 가중 EX로 산출한다.
+- **도구 사용 효율**은 기록된 호출을 집계한다. 최대 단계 도달률은 종료 사유가 있는 예측을 분모로 삼는다. 호출 구간별 EX는 0, 1–2, 3–5, 6+ 호출로 나눈다. LLM 단독 실행은 도구 지표에 ‘–’를 표시하고 LLM 호출은 집계한다. 종료 사유가 없는 이전 실행은 최대 단계 도달률에 ‘–’를 표시한다.
 
 ## 5. 평가 대상 시스템 (generate)
 
@@ -130,6 +140,11 @@ class NL2SQLSystem(Protocol):
   5. 오류 유형 분포 (mismatch_reason)
 - 필터: 난이도, db_host, 시스템, 정답/오답.
 
+### 6.3 단일 실행 보고서와 원장
+- CLI와 웹은 평가 완료 후 `runs/<id>/report.html`과 `report.md`를 생성한다. HTML은 오프라인 대시보드의 스타일과 운영체제 테마를 사용한다. 두 보고서에 시스템과 재현성 정보, 정확도와 효율 지표, 난이도·호스트별 집계, 오류 유형, 도구별 사용량과 호출 구간별 EX를 표시한다. HTML에는 오답·오류 문항의 질문, 정답 SQL, 예측 SQL과 사유를 추가한다. Markdown은 집계만 담는다.
+- 같은 상위 경로의 `ledger.jsonl`에 파일 잠금을 사용해 완료 시각, 실행·데이터 식별 정보, 주요 지표를 추가한다. 재채점 항목은 `reeval: true`를 기록한다. 조회는 실행 ID마다 마지막 항목을 선택하고 완료 시각 내림차순으로 정렬한다.
+- 보고서 및 원장 저장 실패는 평가 결과를 보존하고 로그와 웹에 경고를 남긴다. `nlb report-run <run_dir>`로 이전 실행의 보고서를 다시 생성할 수 있다. 원장은 평가 완료 때 기록한다.
+
 ## 7. CLI
 ```
 nlb validate   --config cfg.yaml                    # 골든셋 스키마 검사 + gold SQL 실행 가능 여부 점검
@@ -137,6 +152,8 @@ nlb generate   --config cfg.yaml --system NAME [--run-id ID] [--resume] [--limit
 nlb evaluate   --config cfg.yaml --run runs/<id>
 nlb run        --config cfg.yaml --system NAME      # generate + evaluate
 nlb report     --runs runs/* --out reports/dashboard.html
+nlb report-run runs/<id>
+nlb ledger     [--runs-dir runs] [--csv reports/ledger.csv]
 nlb export     --runs runs/* --format xlsx --out reports/raw.xlsx
 ```
 
@@ -155,6 +172,7 @@ scoring:
   float_tol: 1.0e-6
   strict_order: auto           # auto | always | never
   difficulty_weights: {easy: 1, medium: 2, hard: 3}
+  ves: {enabled: true, repeats: 3}
 systems:
   - name: gpt-x+om
     type: llm_mcp
@@ -226,9 +244,11 @@ API (모두 JSON, POST는 `X-NLB: 1` 헤더 필수 + Host 헤더가 localhost인
 | POST | `/api/runs/{id}/cancel` | 취소 |
 | POST | `/api/runs/{id}/evaluate` | 재채점만 다시 실행 |
 | GET | `/api/runs/{id}` | summary + run_meta(마스킹) + job 상태 + 모델 별칭. `?sheet=true`이면 답안지 문항, 난이도 순서, 예측 파일 유무 포함 |
+| GET | `/api/runs/{id}/report.html`, `/api/runs/{id}/report.md` | 실행 폴더의 보고서 읽기 전용 제공 |
 | GET | `/api/runs/{id}/events` | SSE: 진행 이벤트 (접속 시 현재까지의 상태 스냅샷 먼저 전송) |
 | GET | `/api/runs/{id}/items?qid=…` 또는 `/api/runs/{id}/items/{qid}` | 문항 상세: 질문, gold/pred SQL, gold/pred 실행 요약, 판정 사유, trace 요약(툴 호출 순서·인자·결과 앞부분). `live=true`이면 진행 중인 실행의 현재 예측을 조회 |
 | GET | `/api/compare?runs=a,b,c` | 비교용 데이터 (report/load.py 재사용): 리더보드, 난이도별, 오류 유형, 문항×run 매트릭스 |
+| GET | `/api/ledger` | 실행별 최신 원장 기록. 최신 항목과 골든셋 해시 또는 스냅샷이 다른 항목 표시 |
 | GET | `/api/export?runs=...&format=xlsx\|csv` | 파일 다운로드 (report/export.py 재사용) |
 
 ### 12.3 디자인 방향: "채점 답안지"
@@ -270,6 +290,8 @@ API (모두 JSON, POST는 `X-NLB: 1` 헤더 필수 + Host 헤더가 localhost인
 └──────────────┴──────────────────────────────────────────────────────┘
 ```
 결과 비교 화면: 상단 리더보드 표(Benchmark Index 크게, EX±CI, 유효 SQL, p50, 평균 토큰, 프롬프트 해시) → 난이도별 정확도 막대 → **답안지 매트릭스**(행 = 문항, 열 = run, 셀 = ○/╱/회색 점선, 필터: 난이도·호스트·모두 오답·한 run만 정답) → 셀 클릭 시 오른쪽 상세 패널(gold/pred SQL 나란히, 결과 행 수, 사유, 툴 호출 타임라인).
+
+실행 화면에는 Benchmark Index와 R-VES, 호출 효율, **보고서** 링크와 **요약 복사**를 표시한다. 비교 리더보드에는 R-VES, 평균 도구 호출, 최대 단계 도달률을 표시한다. 상단 **기록** 탭의 표에서 실행을 열 수 있다. 최신 기록과 데이터 해시 또는 스냅샷이 다른 행에는 ‘골든셋 다름’을 표시한다.
 
 움직임: 진행 중 답안지에서 문항이 채점될 때 빨간 펜 마크가 그려지는 한 가지 (SVG stroke-dashoffset 250ms). 그 외 등장 애니메이션 없음. `prefers-reduced-motion`이면 즉시 표시.
 
@@ -324,7 +346,7 @@ MCP 서버:
 1. **모델**: 켜진 연결들의 모델을 연결별 그룹으로 검색 가능한 선택창. 파라미터: temperature, max_tokens, (고급) seed, max_steps, 문항별 timeout. 프롬프트 템플릿 선택(`prompts/*.md`) + 미리보기.
 2. **MCP 허가**: 켜진 MCP 서버 체크박스. 서버를 펼치면 도구 체크박스(기본값 = `default_tools`, 차단 도구는 비활성). "MCP 없이 (LLM 단독)" 상태를 명확히 표시.
 3. **문항** (§13.5).
-4. **확인**: 실행 이름(자동 `모델+MCP서버들`, 수정 가능), 요약(모델, 허가 도구 수, 문항 수·난이도 분포, 프롬프트) → **평가 시작**. 시작 직전 서버가 MCP 도구 목록을 다시 확인해 허가 도구가 사라졌으면 오류로 알림.
+4. **확인**: 실행 이름(자동 `모델+MCP서버들`, 수정 가능), 요약(모델, 허가 도구 수, 문항 수·난이도 분포, 프롬프트), **효율(R-VES) 측정**(기본 켜짐, 정답 문항당 양쪽 SQL의 추가 실행 횟수 안내) → **평가 시작**. 시작 직전 서버가 MCP 도구 목록을 다시 확인해 허가 도구가 사라졌으면 오류로 알림.
 - 지난 실행 화면에 **이 설정으로 다시 실행** → 사양을 폼에 채워 넣음 (연결·도구가 없어졌으면 해당 항목에 경고).
 
 ### 13.5 문항 선택: 프리셋 + 빠른 선택

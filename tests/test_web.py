@@ -136,6 +136,7 @@ def test_serves_setup(client: TestClient, solver: Solver) -> None:
     assert response.json() == {
         "systems": [{"name": "sample", "type": "llm_only", "model": "fixture-alias",
                      "prompt_hash": solver.prompt_hash}],
+        "ves": {"enabled": True, "repeats": 3},
         "dataset": {"total": 2, "difficulty_order": ["easy", "hard"],
                     "by_difficulty": {"easy": 1, "hard": 1}, "by_db_host": {"fixture.test": 2}},
     }
@@ -575,3 +576,52 @@ def test_gold_snapshot_queues_with_runs_and_streams_progress(
             assert response.status_code == 200
             with ZipFile(BytesIO(response.content)) as archive:
                 assert (b"gold_preview.rows" in archive.read("benchmark_results.csv")) == (include == "true")
+
+
+def test_reports_and_ledger_are_available_after_web_evaluation(
+    client: TestClient, paths: tuple[Path, Path],
+) -> None:
+    post(client, "/api/runs", {**_DATA, "ves_enabled": False})
+    result = await_state(client, "run+one", "done")
+    assert "r_ves" not in result["summary"]["metrics"]["overall"]
+    assert result["reports"] == {"html": True, "markdown": True}
+    assert "Benchmark Index" in client.get("/api/runs/run+one/report.html").text
+    markdown = client.get("/api/runs/run+one/report.md")
+    assert markdown.headers["content-type"].startswith("text/plain")
+    assert "| R-VES | – |" in markdown.text
+    post(client, "/api/runs/run+one/evaluate")
+    result = await_state(client, "run+one", "done")
+    assert "r_ves" not in result["summary"]["metrics"]["overall"]
+    rows = client.get("/api/ledger").json()
+    assert len(rows) == 1 and rows[0]["run_id"] == "run+one" and rows[0]["reeval"]
+
+    runs = paths[1]
+    outside = runs.parent / "outside.html"
+    outside.write_text("sensitive fixture")
+    (runs / "run+one" / "report.html").unlink()
+    (runs / "run+one" / "report.html").symlink_to(outside)
+    assert client.get("/api/runs/run+one/report.html").status_code == 400
+    assert client.get("/api/runs/%2e%2e/report.html").status_code in {400, 404}
+    assert client.get("/api/runs/run+one/%2e%2e%2foutside.html").status_code in {400, 404}
+
+
+def test_report_failure_on_reevaluation_hides_stale_report_links(
+    client: TestClient, paths: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    post(client, "/api/runs", _DATA)
+    await_state(client, "run+one", "done")
+    assert client.get("/api/runs/run+one/report.md").status_code == 200
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise OSError("synthetic failure")
+
+    monkeypatch.setattr("nl2sql_bench.pipeline.evaluate.build_run_reports", fail)
+    post(client, "/api/runs/run+one/evaluate")
+    payload = await_state(client, "run+one", "done")
+    assert payload["summary"]["report_warning"]
+    assert payload["reports"] == {"html": False, "markdown": False}
+    assert client.get("/api/runs/run+one/report.md").status_code == 404
+
+    from nl2sql_bench.cli import main
+    assert main(["report-run", str(paths[1] / "run+one")]) == 0
+    assert client.get("/api/runs/run+one/report.md").status_code == 200

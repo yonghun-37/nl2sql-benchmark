@@ -18,4 +18,5 @@ NL2SQL 시스템을 ClickHouse 골든셋으로 평가하고 결과를 파일로 
 - 고정된 ClickHouse 데이터의 정답 결과를 스냅샷으로 저장하고 채점에 재사용할 수 있다. CLI와 웹 설정에서 생성·검증 상태를 확인하며, 두 작업 모두 채점과 같은 행 순서 및 부동소수점 허용 오차를 적용한다. 웹 문항 상세는 정답·예측 결과의 미리보기를 표시하며, 내보내기에는 명시적으로 선택한 경우에만 미리보기가 포함된다. [티켓 13·14 구현 기록](specs/gold-snapshot/result.md)
 - MCP 연결 확인은 Streamable HTTP와 SSE, 연결별 프록시 설정, 한국어 오류 진단을 지원한다. `nlb mcp-tools --url`로 설정 파일 없이 점검할 수 있고, 실행 메타데이터는 서버별로 연결된 전송 방식과 URL을 기록한다. 웹의 시스템·라이트·다크 선택은 브라우저에 저장되고 오프라인 대시보드는 운영체제 테마를 따른다. [연결 구현 기록](specs/mcp-system/result.md), [테마 검증 및 화면](specs/web-dark/result.md)
 - API 키와 MCP 토큰은 저장·로드·전송 단계에서 복사 과정의 공백과 따옴표를 정리한다. MCP 연결 확인은 원문을 숨긴 채 JWT 형식과 만료를 표시한다. `nlb mcp-import-opencode`로 원격 서버를 추가할 수 있다. [인증 정보 정리 기록](specs/mcp-system/result.md#티켓-16-인증-정보-정리)
+- 평가는 R-VES와 도구 사용 효율을 집계하고 실행별 HTML·Markdown 보고서와 원장을 생성한다. `nlb report-run`은 보고서를 재생성하고 `nlb ledger`와 웹 기록 탭은 최신 실행별 점수를 표시한다. [티켓 17 구현 기록 및 화면](specs/rves-report/result.md)
 - 로컬 검증 명령과 구현 세부 사항은 [티켓 01 구현 기록](specs/project-skeleton/result.md)에 있다.

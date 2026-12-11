@@ -92,6 +92,18 @@ class ClickHouseConfig:
 
 
 @dataclass
+class VESConfig:
+    enabled: bool = True
+    repeats: int = 3
+
+    def __post_init__(self) -> None:
+        if type(self.enabled) is not bool:
+            raise ConfigError("scoring.ves.enabled must be a boolean")
+        if type(self.repeats) is not int or not 1 <= self.repeats <= 10:
+            raise ConfigError("scoring.ves.repeats must be an integer between 1 and 10")
+
+
+@dataclass
 class ScoringConfig:
     float_tol: float = 1e-6
     strict_order: str = "auto"
@@ -100,6 +112,7 @@ class ScoringConfig:
     )
 
     gold_source: str = "auto"
+    ves: VESConfig = field(default_factory=VESConfig)
 
     def __post_init__(self) -> None:
         if not isinstance(self.difficulty_weights, Mapping):
@@ -366,7 +379,8 @@ def load_config(
     try:
         dataset = DatasetConfig(**sections.pop("dataset"))
         clickhouse = _load_clickhouse(**sections.pop("clickhouse", {}))
-        scoring = ScoringConfig(**sections.pop("scoring", {}))
+        scoring_options = sections.pop("scoring", {})
+        scoring = ScoringConfig(**{**scoring_options, "ves": VESConfig(**scoring_options.get("ves", {}))})
         trace = TraceConfig(**sections.pop("trace", {}))
         system_sections = sections.pop("systems", [])
         if not isinstance(system_sections, list):

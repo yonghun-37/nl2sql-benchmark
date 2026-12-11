@@ -8,6 +8,7 @@ from nl2sql_bench.report.load import QuestionKey, Record, Run, is_scored, questi
 from nl2sql_bench.scoring.metrics import order_difficulties
 
 _DATA_MARKER = "__NLB_REPORT_DATA__"
+_TITLE = "NL2SQL 벤치마크 대시보드"
 _RESULT_FIELDS = (
     "id", "question", "difficulty", "db_host", "gold_sql", "pred_sql", "mismatch_reason", "error",
     "llm_calls", "tool_calls", "tool_calls_by_name", "trace_path",
@@ -41,6 +42,15 @@ def _run_data(run: Run, label: str, question_indices: dict[QuestionKey, int]) ->
     }
 
 
+def _template() -> str:
+    return files("nl2sql_bench.report").joinpath("template.html").read_text(encoding="utf-8")
+
+
+def single_run_page(body: str) -> str:
+    head = _template().partition("<body>")[0].replace(_TITLE, "NL2SQL 평가 보고서")
+    return f"{head}<body>\n{body}\n</body>\n</html>\n"
+
+
 def build_dashboard(runs: Sequence[Run], out: str | Path) -> Path:
     """Publish a self-contained dashboard with inert, inline run data."""
     indices: dict[QuestionKey, int] = {}
@@ -56,7 +66,7 @@ def build_dashboard(runs: Sequence[Run], out: str | Path) -> Path:
     data = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     # Prevent the HTML parser from leaving or changing state inside the JSON script.
     data = data.replace("</", "<\\/").replace("<!--", "\\u003c!--")
-    template = files("nl2sql_bench.report").joinpath("template.html").read_text(encoding="utf-8")
+    template = _template()
     output = Path(out)
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as temp_dir:
