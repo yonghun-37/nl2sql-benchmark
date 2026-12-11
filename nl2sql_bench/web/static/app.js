@@ -1,11 +1,13 @@
-const $ = (id) => document.getElementById(id);
+import {$, count, element, errorText, get, option, post, request, showMessage} from "./ui.js";
+import {settingsView} from "./settings-view.js";
+import {newView} from "./new-view.js";
+
 const main = $("main");
 const history = $("history");
 const detail = $("detail");
 const narrow = matchMedia("(max-width: 1024px)");
 const active = (status) => status === "queued" || status === "running";
 const canCompare = (run) => run.metrics !== null && run.metrics !== undefined;
-const number = new Intl.NumberFormat("ko-KR", {maximumFractionDigits: 0});
 const score = new Intl.NumberFormat("ko-KR", {minimumFractionDigits: 1, maximumFractionDigits: 1});
 const runTime = new Intl.DateTimeFormat("ko-KR", {
   month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
@@ -40,34 +42,13 @@ let runs = [];
 let runSignature;
 let selected = new Set();
 let routeController;
-let updateResume = () => {};
 let currentDetail;
 let liveRun;
-
-function element(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined && text !== null) node.textContent = text;
-  return node;
-}
 
 function svgElement(tag, attributes) {
   const node = document.createElementNS(svgNS, tag);
   for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
   return node;
-}
-
-function option(value, label) {
-  return new Option(label, value);
-}
-
-function showMessage(node, message) {
-  if (node.textContent !== (message || "")) node.textContent = message || "";
-  node.hidden = !message;
-}
-
-function count(value) {
-  return Number.isFinite(value) ? number.format(value) : "—";
 }
 
 function indexScore(value) {
@@ -92,36 +73,6 @@ function compareHash(ids) {
 
 function resultsURL(path, ids, params = {}) {
   return `/api/${path}?${new URLSearchParams({runs: ids.join(","), ...params})}`;
-}
-
-async function request(url, {signal, post, json} = {}) {
-  const headers = post ? {"X-NLB": "1"} : {};
-  if (json !== undefined) headers["Content-Type"] = "application/json";
-  const response = await fetch(url, {
-    method: post ? "POST" : "GET", headers, signal, body: JSON.stringify(json),
-  });
-  if (!response.ok) {
-    const payload = await response.json().catch(() => null);
-    const message = typeof payload?.detail === "string" ? payload.detail : `요청 실패 (${response.status})`;
-    throw new Error(message);
-  }
-  return response;
-}
-
-async function get(url, signal) {
-  return (await request(url, {signal})).json();
-}
-
-async function post(url, signal, json) {
-  return (await request(url, {signal, post: true, json})).json();
-}
-
-function errorText(error, recovery) {
-  const message = error instanceof Error ? error.message : error;
-  const missing = /^Missing environment variables? ([A-Za-z_][A-Za-z0-9_]*(?:, [A-Za-z_][A-Za-z0-9_]*)*)/.exec(message);
-  if (missing) return `${missing[1]} 값이 비어 있습니다. .env에 값을 넣고 서버를 다시 시작하세요.`;
-  if (message === "Failed to fetch") return "서버에 연결할 수 없습니다. nlb serve를 실행한 뒤 페이지를 새로고침하세요.";
-  return `${message} · ${recovery}`;
 }
 
 function useTemplate(id) {
@@ -202,122 +153,11 @@ async function refreshRuns() {
       const comparable = new Set(runs.filter(canCompare).map((run) => run.run_id));
       selected = new Set([...selected].filter((id) => comparable.has(id)));
       renderHistory();
-      updateResume();
     }
     showMessage($("history-message"), runs.length ? "" : "아직 실행 기록이 없습니다. 왼쪽 위에서 첫 평가를 시작하세요.");
   } catch (error) {
     showMessage($("history-message"), errorText(error, "서버가 실행 중인지 확인하세요."));
   }
-}
-
-function fieldError(id, message) {
-  const field = $(id);
-  if (message) field.setAttribute("aria-invalid", "true");
-  else field.removeAttribute("aria-invalid");
-  showMessage($(`${id}-error`), message);
-}
-
-function fillCounts(dest, entries) {
-  dest.replaceChildren(...entries.map(([label, value]) => {
-    const row = element("div");
-    row.append(element("dt", "", label), element("dd", "num", count(value)));
-    return row;
-  }));
-}
-
-async function newView(signal) {
-  useTemplate("new-view");
-  $("setup-summary").textContent = "골든셋을 불러오는 중입니다.";
-  const form = $("run-form");
-  const fields = $("run-fields");
-  let setup;
-  try {
-    setup = await get("/api/setup", signal);
-  } catch (error) {
-    if (!signal.aborted) {
-      $("setup-summary").textContent = "";
-      showMessage($("form-error"), errorText(error, "설정 파일과 골든셋 경로를 확인한 뒤 새로고침하세요."));
-    }
-    return;
-  }
-  if (signal.aborted) return;
-  const {systems, dataset} = setup;
-  const system = $("system");
-  const resume = $("resume");
-  const previous = $("resume-run");
-  const limit = $("limit");
-  const difficulty = $("difficulty");
-  const ids = $("ids");
-  $("setup-summary").replaceChildren("골든셋 문항 ", element("span", "num", count(dataset.total)), "개");
-  fillCounts($("dataset-difficulties"), dataset.difficulty_order.map((name) => [name, dataset.by_difficulty[name]]));
-  fillCounts($("dataset-hosts"), Object.entries(dataset.by_db_host));
-  main.querySelector(".dataset-section").hidden = false;
-  system.replaceChildren(...systems.map(({name}) => option(name, name)));
-  difficulty.replaceChildren(option("", "전체"),
-    ...dataset.difficulty_order.map((name) => option(name, `${name} (${count(dataset.by_difficulty[name])})`)));
-  if (!systems.length) {
-    showMessage($("form-error"), "평가할 시스템이 없습니다. 설정 파일의 systems에 시스템을 추가하고 서버를 다시 시작하세요.");
-    return;
-  }
-  fields.disabled = false;
-
-  updateResume = () => {
-    const before = previous.value;
-    const choices = runs.filter((run) => run.system === system.value && !active(run.job_status));
-    const values = ["", ...choices.map((run) => run.run_id)];
-    if (values.join("\0") !== [...previous.options].map(({value}) => value).join("\0")) {
-      previous.replaceChildren(option("", "실행 기록 선택"), ...choices.map((run) => option(run.run_id, run.run_id)));
-      if (values.includes(before)) previous.value = before;
-    }
-    if (!choices.length) resume.checked = false;
-    resume.disabled = !choices.length;
-    $("resume-choice").hidden = !resume.checked;
-  };
-
-  function updateSystem() {
-    const configured = systems.find(({name}) => name === system.value);
-    $("system-info").textContent = configured ? `${configured.model} · ${configured.type}` : "";
-    updateResume();
-  }
-  updateSystem();
-  system.addEventListener("change", () => { fieldError("system"); updateSystem(); });
-  resume.addEventListener("change", () => { updateResume(); fieldError("resume-run"); });
-  previous.addEventListener("change", () => fieldError("resume-run"));
-  limit.addEventListener("input", () => fieldError("limit"));
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    showMessage($("form-error"));
-    const hasLimitError = limit.validity.badInput ||
-      (limit.value !== "" && (!Number.isSafeInteger(limit.valueAsNumber) || limit.valueAsNumber < 0));
-    const invalid = [
-      ["system", system.value ? "" : "평가할 시스템을 선택하세요."],
-      ["limit", hasLimitError ? "문항 수를 0 이상의 정수로 입력하세요." : ""],
-      ["resume-run", resume.checked && !previous.value ? "이어서 실행할 기록을 선택하세요." : ""],
-    ];
-    invalid.forEach(([id, message]) => fieldError(id, message));
-    const firstError = invalid.find(([, message]) => message);
-    if (firstError) {
-      $(firstError[0]).focus();
-      return;
-    }
-    const body = {system: system.value};
-    if (difficulty.value) body.difficulty = difficulty.value;
-    if (limit.value !== "") body.limit = limit.valueAsNumber;
-    const questionIDs = ids.value.split(",").map((id) => id.trim()).filter(Boolean);
-    if (questionIDs.length) body.ids = [...new Set(questionIDs)];
-    if (resume.checked) Object.assign(body, {resume: true, run_id: previous.value});
-    fields.disabled = true;
-    try {
-      const result = await post("/api/runs", signal, body);
-      if (signal.aborted) return;
-      location.hash = runHash(result.run_id);
-      void refreshRuns();
-    } catch (error) {
-      if (!signal.aborted) showMessage($("form-error"), errorText(error, "시스템과 실행 조건을 확인하세요."));
-    } finally {
-      fields.disabled = false;
-    }
-  });
 }
 
 function reasonFor(cell) {
@@ -447,6 +287,10 @@ async function runView(id, signal) {
   title.textContent = label;
   $("run-model").textContent = payload.model ? ` · ${payload.model}` : "";
   showMessage($("run-id"), label === id ? "" : id);
+  if (payload.run_meta?.spec) {
+    $("rerun").href = `#/new?${new URLSearchParams({rerun: id})}`;
+    $("rerun-actions").hidden = false;
+  }
   renderLegend($("run-legend"), ["correct", "wrong", "error", "missing", "generated", "pending"]);
 
   const groups = new Map(payload.sheet.difficulty_order.map((name) => [name, []]));
@@ -731,7 +575,9 @@ function renderMatrix(data, leaders) {
   const previous = $("previous-page");
   const next = $("next-page");
   const position = $("page-position");
-  const headers = ["문항", ...leaders.map((run) => run.label)];
+  const headers = ["선택", "문항", ...leaders.map((run) => run.label)];
+  const questions = new Set();
+  const evaluate = $("evaluate-questions");
   const cellFor = (row, run) => Object.hasOwn(row.cells, run.run_id) ? row.cells[run.run_id] : undefined;
   let page = 0;
   let filtered = data.matrix;
@@ -741,6 +587,24 @@ function renderMatrix(data, leaders) {
   host.replaceChildren(option("", "전체"), ...hosts.map((name) => option(name, name)));
   winner.replaceChildren(option("", "어느 실행이든"), ...leaders.map((run) => option(run.run_id, run.label)));
   renderLegend($("matrix-legend"), ["correct", "wrong", "error", "missing"]);
+
+  function selectQuestion(id, checked) {
+    if (checked) questions.add(id);
+    else questions.delete(id);
+    for (const control of grid.querySelectorAll("input[data-question]")) {
+      if (control.dataset.question !== id) continue;
+      control.checked = checked;
+      control.closest("tr").classList.toggle("question-checked", checked);
+    }
+    evaluate.disabled = !questions.size;
+    $("matrix-selected-count").textContent = `선택 ${count(questions.size)}문항`;
+  }
+
+  evaluate.addEventListener("click", () => {
+    if (!questions.size) return;
+    window.history.pushState({matrixIDs: [...questions]}, "", "#/new");
+    openRoute();
+  });
 
   function renderPage() {
     removeKeys();
@@ -752,15 +616,29 @@ function renderMatrix(data, leaders) {
     } else {
       const body = tableAt(grid, "matrix-table", headers, "채점 답안지 매트릭스");
       const columns = grid.querySelectorAll("thead th");
-      columns[0].className = "question-column";
+      columns[0].className = "selection-column";
+      columns[1].className = "question-column";
       columns.forEach((column, i) => {
-        if (i > 0) {
+        if (i > 1) {
           column.className = "run-column";
-          column.title = leaders[i - 1].run_id;
+          column.title = leaders[i - 2].run_id;
         }
       });
       const keys = visible.map((item) => {
         const row = body.insertRow();
+        const checked = questions.has(item.id);
+        const checkCell = row.insertCell();
+        const label = element("label");
+        const check = element("input");
+        check.type = "checkbox";
+        check.dataset.question = item.id;
+        check.checked = checked;
+        check.setAttribute("aria-label", `${item.id} ${item.question} 문항 선택`);
+        check.addEventListener("change", () => selectQuestion(item.id, check.checked));
+        row.classList.toggle("question-checked", checked);
+        label.append(check);
+        checkCell.className = "selection-column";
+        checkCell.append(label);
         const title = rowTitle(row, item.id);
         title.firstChild.replaceWith(element("span", "question-id", item.id));
         title.append(element("span", "muted", ` · ${item.difficulty ?? "난이도 미지정"}`),
@@ -847,6 +725,9 @@ async function compareView(ids, signal) {
     .map((run) => ({...run, label: systemCounts.get(run.system) > 1 ? run.label : run.system || run.run_id}))
     .sort((a, b) => (b.overall.benchmark_index ?? -1) - (a.overall.benchmark_index ?? -1));
   $("compare-count").append("실행 ", element("span", "num", count(leaders.length)), "개 비교");
+  if (data.question_set_mismatch?.mismatch) {
+    showMessage($("compare-warning"), `실행마다 문항 세트가 다릅니다. 공통 문항은 ${count(data.question_set_mismatch.common_count)}개입니다.`);
+  }
   for (const format of ["xlsx", "csv"]) {
     const button = $(`export-${format}`);
     button.addEventListener("click", () => void download(ids, format, signal, button));
@@ -1013,33 +894,45 @@ async function showRoute() {
   routeController?.abort();
   routeController = new AbortController();
   const {signal} = routeController;
-  const [path, query] = (location.hash || "#/new").split("?", 2);
-  const title = path === "#/compare" ? "결과 비교" : path.startsWith("#/run/") ? "실행 기록" : "새 평가";
+  const [path, search] = (location.hash || "#/new").split("?", 2);
+  const query = new URLSearchParams(search);
+  const tabs = {"#/new": ["new-tab", "새 평가"], "#/compare": ["compare-tab", "결과 비교"],
+    "#/settings": ["settings-tab", "설정"]};
+  const tab = tabs[path];
+  const title = tab?.[1] ?? "실행 기록";
   document.title = `${title} · NL2SQL 채점`;
-  $("new-tab").removeAttribute("aria-current");
-  $("compare-tab").removeAttribute("aria-current");
-  updateResume = () => {};
+  for (const [id] of Object.values(tabs)) $(id).removeAttribute("aria-current");
+  if (tab) $(tab[0]).setAttribute("aria-current", "page");
   liveRun = null;
-  if (path === "#/new") $("new-tab").setAttribute("aria-current", "page");
-  if (path === "#/compare") {
-    $("compare-tab").setAttribute("aria-current", "page");
-    $("compare-tab").href = location.hash;
-  }
+  if (path === "#/compare") $("compare-tab").href = location.hash;
   renderHistory();
 
   try {
     if (path === "#/new") {
-      await newView(signal);
+      await newView({
+        signal, rerun: query.get("rerun"), matrixIDs: window.history.state?.matrixIDs, getRuns: () => runs,
+        onStarted(id) {
+          location.hash = runHash(id);
+          void refreshRuns();
+        },
+      });
+    } else if (path === "#/settings") {
+      showPageMessage(title, "설정을 불러오는 중입니다.");
+      await settingsView(signal, query);
     } else if (path.startsWith("#/run/")) {
       await runView(decodeURIComponent(path.slice("#/run/".length)), signal);
     } else if (path === "#/compare") {
-      const ids = new URLSearchParams(query).get("runs")?.split(",").filter(Boolean) || [];
+      const ids = query.get("runs")?.split(",").filter(Boolean) || [];
       await compareView([...new Set(ids)], signal);
     } else {
-      showPageMessage("페이지를 찾을 수 없습니다", "위 메뉴에서 ‘새 평가’ 또는 ‘결과 비교’를 선택하세요.", true);
+      showPageMessage("페이지를 찾을 수 없습니다", "위 작업 메뉴에서 화면을 선택하세요.", true);
     }
   } catch (error) {
-    if (!signal.aborted) showPageMessage(title, errorText(error, "실행 기록과 주소를 확인하세요."), true);
+    const recovery = {
+      "#/new": "연결 설정과 골든셋 경로를 확인하세요.",
+      "#/settings": "설정 파일에 접근할 수 있는지 확인하세요.",
+    };
+    if (!signal.aborted) showPageMessage(title, errorText(error, recovery[path] ?? "실행 기록과 주소를 확인하세요."), true);
   }
 }
 
@@ -1061,11 +954,12 @@ document.querySelector(".skip-link").addEventListener("click", (event) => {
   event.preventDefault();
   main.focus();
 });
-window.addEventListener("hashchange", () => {
+function openRoute() {
   window.scrollTo(0, 0);
   main.focus({preventScroll: true});
   void showRoute();
-});
+}
+window.addEventListener("hashchange", openRoute);
 void showRoute();
 void refreshRuns();
 setInterval(() => void refreshRuns(), 3000);

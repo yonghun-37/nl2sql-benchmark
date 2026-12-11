@@ -27,59 +27,145 @@
       <nav class="tabs" aria-label="작업 메뉴">
         <a href="#/new" id="new-tab">새 평가</a>
         <a href="#/compare" id="compare-tab">결과 비교</a>
+        <a href="#/settings" id="settings-tab">설정</a>
       </nav>
       <main id="main" tabindex="-1"></main>
     </div>
   </div>
 
+  <template id="settings-view">
+    <header class="page-heading"><h1>설정</h1></header>
+    <section class="section" aria-labelledby="connections-heading">
+      <div class="section-heading">
+        <h2 id="connections-heading">OpenAI 호환 연결</h2>
+        <button class="button" id="add-connections" type="button">연결 추가</button>
+      </div>
+      <div id="settings-connections"></div>
+    </section>
+    <section class="section" aria-labelledby="mcp-heading">
+      <div class="section-heading">
+        <h2 id="mcp-heading">MCP 서버</h2>
+        <button class="button" id="add-mcp" type="button">서버 추가</button>
+      </div>
+      <div id="settings-mcp"></div>
+    </section>
+  </template>
+
   <template id="new-view">
     <header class="page-heading">
       <h1>새 평가</h1>
-      <p id="setup-summary" class="muted"></p>
+      <p id="setup-summary" class="muted" role="status">평가 설정을 불러오는 중입니다.</p>
     </header>
-    <form id="run-form" novalidate>
-      <p id="form-error" class="message error" role="alert" hidden></p>
-      <fieldset id="run-fields" disabled>
-        <div class="form-grid">
-          <div class="field">
-            <label for="system">시스템</label>
-            <select id="system" name="system" aria-describedby="system-info system-error" required></select>
-            <p id="system-info" class="hint"></p>
-            <p id="system-error" class="error" hidden></p>
+    <p id="rerun-context" class="notice" hidden></p>
+    <form id="run-form">
+      <fieldset id="run-fields" disabled aria-label="새 평가 설정">
+        <section class="step" aria-labelledby="model-heading">
+          <h2 id="model-heading"><span class="step-number">1.</span> 모델</h2>
+          <div class="step-body form-stack">
+            <div id="no-connections" class="notice" hidden>
+              <p>모델 연결이 없습니다. 설정에서 OpenAI 호환 연결을 추가하세요.</p>
+              <a class="button" href="#/settings?add=connections">연결 추가</a>
+            </div>
+            <div class="field model-picker">
+              <label for="model-search">모델 선택</label>
+              <div class="model-input">
+                <input id="model-search" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="model-options" aria-describedby="model-warning" autocomplete="off" spellcheck="false" placeholder="모델 또는 연결 이름으로 검색">
+                <button id="refresh-models" class="button" type="button">새로고침</button>
+              </div>
+              <ul id="model-options" class="model-options" role="listbox" aria-label="연결별 모델" hidden></ul>
+              <p id="model-results" class="muted" role="status" hidden></p>
+              <p id="model-warning" class="notice error" role="status" hidden></p>
+            </div>
+            <ul id="model-errors" class="plain-list error" aria-label="모델 연결 오류" hidden></ul>
+            <div class="split-fields">
+              <div class="field">
+                <label for="temperature">Temperature</label>
+                <input id="temperature" type="number" min="0" max="2" step="any">
+              </div>
+              <div class="field">
+                <label for="max-tokens">최대 토큰 수</label>
+                <input id="max-tokens" type="number" min="1" step="1" placeholder="제한 없음">
+              </div>
+            </div>
+            <details class="disclosure" id="advanced-params">
+              <summary>고급 파라미터</summary>
+              <div class="split-fields advanced-fields">
+                <div class="field"><label for="seed">시드</label><input id="seed" type="number" step="1"></div>
+                <div class="field"><label for="max-steps">최대 도구 호출 단계</label><input id="max-steps" type="number" min="1" step="1" required></div>
+                <div class="field"><label for="item-timeout">문항별 제한 시간 (초)</label><input id="item-timeout" type="number" min="0" step="any" required></div>
+              </div>
+            </details>
+            <div class="field">
+              <label for="prompt">프롬프트 템플릿</label>
+              <select id="prompt" required aria-describedby="prompt-warning"></select>
+              <p id="prompt-warning" class="notice error" role="status" hidden></p>
+            </div>
+            <details class="disclosure" id="prompt-preview">
+              <summary>프롬프트 미리보기</summary>
+              <pre id="prompt-content"></pre>
+            </details>
           </div>
-          <div class="field">
-            <label for="difficulty">난이도</label>
-            <select id="difficulty" name="difficulty"></select>
+        </section>
+        <section class="step" aria-labelledby="permissions-heading">
+          <h2 id="permissions-heading" tabindex="-1"><span class="step-number">2.</span> MCP 허가</h2>
+          <div class="step-body">
+            <p id="mcp-mode" class="muted" role="status"></p>
+            <div id="evaluation-mcp"></div>
           </div>
-          <div class="field">
-            <label for="limit">문항 수</label>
-            <input id="limit" name="limit" type="number" min="0" step="1" placeholder="제한 없음" aria-describedby="limit-error">
-            <p id="limit-error" class="error" hidden></p>
-          </div>
-          <div class="field id-field">
-            <label for="ids">문항 ID</label>
-            <input id="ids" name="ids" type="text" placeholder="q0001, q0007" spellcheck="false">
-            <p class="hint">여러 문항 ID는 쉼표로 구분하세요.</p>
-          </div>
-          <div class="field resume-field">
-            <label class="check-label"><input id="resume" type="checkbox"> 이어서 실행</label>
-            <div id="resume-choice" hidden>
-              <label for="resume-run">이어서 실행할 기록</label>
-              <select id="resume-run" aria-describedby="resume-run-error"></select>
-              <p id="resume-run-error" class="error" hidden></p>
+        </section>
+        <section class="step" aria-labelledby="questions-heading">
+          <h2 id="questions-heading"><span class="step-number">3.</span> 문항</h2>
+          <div class="step-body form-stack">
+            <fieldset id="preset-fields">
+              <legend>문항 프리셋</legend>
+              <div id="preset-options"></div>
+            </fieldset>
+            <div id="sample-fields" class="split-fields" hidden>
+              <div class="field"><label for="sample-count">표본 문항 수</label><input id="sample-count" type="number" min="1" step="1" value="10"></div>
+              <div class="field"><label for="sample-seed">표본 시드</label><input id="sample-seed" type="number" step="1" value="0"></div>
+            </div>
+            <div>
+              <h3 class="field-heading">빠른 선택</h3>
+              <div id="quick-choices" class="actions" aria-label="문항 빠른 선택"></div>
+              <div id="quick-fields" class="quick-fields" hidden></div>
+            </div>
+            <div id="question-filters" class="filter-groups"></div>
+            <div class="question-result">
+              <p id="question-summary" role="status"></p>
+              <p id="question-warning" class="notice error" role="status" hidden></p>
+              <details class="disclosure" id="question-preview" hidden>
+                <summary>문항 미리보기 <span id="preview-count" class="muted"></span></summary>
+                <ol id="preview-list" class="plain-list"></ol>
+              </details>
+            </div>
+            <div>
+              <button type="button" class="button" id="save-preset" aria-expanded="false" aria-controls="preset-editor" disabled>프리셋으로 저장</button>
+              <div id="preset-editor" class="quick-fields form-stack" hidden>
+                <div class="split-fields">
+                  <div class="field"><label for="preset-name">프리셋 이름</label><input id="preset-name"></div>
+                  <div class="field"><label for="preset-description">설명</label><input id="preset-description"></div>
+                </div>
+                <p class="hint">현재 선택한 문항 ID를 저장합니다.</p>
+                <div class="actions"><button type="button" class="button" id="confirm-preset">저장</button><button type="button" class="button" id="cancel-preset">취소</button></div>
+              </div>
+              <p id="preset-message" class="inline-result" role="status" hidden></p>
             </div>
           </div>
-        </div>
-        <div class="form-actions"><button class="button primary" type="submit">평가 시작</button></div>
+        </section>
+        <section class="step" aria-labelledby="confirm-heading">
+          <h2 id="confirm-heading"><span class="step-number">4.</span> 확인</h2>
+          <div class="step-body form-stack">
+            <div class="field">
+              <label for="run-name">실행 이름</label>
+              <input id="run-name" type="text" autocomplete="off" placeholder="선택한 모델과 MCP 서버 이름으로 자동 생성">
+            </div>
+            <dl id="run-spec-summary" class="count-list"></dl>
+            <p id="form-error" class="notice error" role="alert" tabindex="-1" hidden></p>
+            <div class="form-actions"><button class="button primary" id="start-run" type="submit" disabled>평가 시작</button></div>
+          </div>
+        </section>
       </fieldset>
     </form>
-    <section class="section dataset-section" aria-labelledby="dataset-heading" hidden>
-      <h2 id="dataset-heading">골든셋 구성</h2>
-      <div class="dataset-columns">
-        <section><h3>난이도</h3><dl id="dataset-difficulties" class="count-list"></dl></section>
-        <section><h3>DB 호스트</h3><dl id="dataset-hosts" class="count-list"></dl></section>
-      </div>
-    </section>
   </template>
 
   <template id="run-view">
@@ -87,6 +173,7 @@
       <h1 id="run-title"></h1>
       <p id="run-meta" class="muted"><span id="run-status" class="state" role="status"></span><span id="run-model"></span><span id="run-start" hidden> · <time></time> 시작</span></p>
       <p id="run-id" class="muted" hidden></p>
+      <div class="actions run-spec-actions" id="rerun-actions" hidden><a class="button" id="rerun">이 설정으로 다시 실행</a></div>
     </header>
     <p id="run-error" class="message error" role="alert" hidden></p>
     <p id="connection" class="message" role="status" hidden></p>
@@ -115,6 +202,7 @@
       </div>
     </header>
     <p id="export-error" class="message error" role="alert" hidden></p>
+    <p id="compare-warning" class="notice" role="status" hidden></p>
     <section class="section" aria-labelledby="leaderboard-heading">
       <h2 id="leaderboard-heading">리더보드</h2>
       <div id="leaderboard" class="table-scroll"></div>
@@ -142,6 +230,10 @@
         <div class="field" id="matrix-run-field" hidden>
           <label for="matrix-run">정답을 맞힌 실행</label><select id="matrix-run"></select>
         </div>
+      </div>
+      <div class="matrix-selection actions">
+        <button id="evaluate-questions" class="button" type="button" disabled>이 문항으로 새 평가</button>
+        <p id="matrix-selected-count" class="muted" role="status">선택 0문항</p>
       </div>
       <div id="matrix" class="table-scroll"></div>
       <div class="pagination">

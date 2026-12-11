@@ -145,10 +145,13 @@ def test_serves_frontend_assets_locally(client: TestClient) -> None:
     assert index.status_code == 200
     assert index.headers["content-type"].startswith("text/html")
     styles = client.get("/static/app.css")
-    script = client.get("/static/app.js")
     assert styles.status_code == 200
-    assert script.status_code == 200
-    for asset in (index, styles, script):
+    scripts = [
+        client.get(f"/static/{name}.js")
+        for name in ("app", "ui", "settings-view", "new-view", "question-picker")
+    ]
+    for asset in (index, styles, *scripts):
+        assert asset.status_code == 200
         source = asset.text.replace("http://www.w3.org/2000/svg", "")
         assert not re.search(r"https?://|(?<=['\"])//[\w.-]+", source, re.IGNORECASE)
     fonts = re.findall(r"url\(['\"]?(fonts/[^'\")]+\.woff2)", styles.text)

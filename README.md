@@ -110,7 +110,9 @@ nlb report --runs runs/compare-a runs/compare-b --out reports/comparison.html
 
 ### 웹에서 평가 및 비교
 
-`nlb serve --config configs/local.yaml`을 실행하고 브라우저에서 `127.0.0.1:8765`를 연다. **새 평가**에서 시스템과 문항 범위를 지정하면 답안지에 진행 상태가 표시된다. 실행 기록에서 채점이 끝난 실행을 선택해 리더보드와 문항별 판정을 비교할 수 있다. 비교 화면에서 XLSX 통합 문서나 CSV 결과와 요약을 담은 ZIP을 내려받을 수 있다.
+`nlb serve --config configs/local.yaml`을 실행하고 브라우저에서 `127.0.0.1:8765`를 연다. **설정**에서 모델 연결과 MCP 서버를 추가하고 **연결 확인**으로 모델과 도구를 조회한다. **새 평가**에서 모델, 프롬프트, 허가 도구와 문항을 선택한 뒤 **평가 시작**을 누르면 답안지에 진행 상태가 표시된다.
+
+실행 기록의 **이 설정으로 다시 실행**은 저장된 실행 사양을 새 평가에 채운다. 비교 화면에서는 채점 결과를 살펴보고 매트릭스에서 고른 문항으로 새 평가를 시작할 수 있다. XLSX 통합 문서나 CSV 결과와 요약을 담은 ZIP도 내려받을 수 있다.
 
 ### 연결, MCP 서버, 문항 프리셋
 
@@ -126,7 +128,7 @@ nlb run --config configs/local.yaml --model gpt-x-om/gpt-x --mcp gpt-x-om --pres
 nlb run --config configs/local.yaml --model gpt-x-om/gpt-x --ids q0001,q0002
 ```
 
-사용자 프리셋은 YAML의 `question_presets` 또는 설정 API로 저장한다. 실행의 `run_meta.json`에는 모델 파라미터, 프롬프트, 허가 도구와 서버별 카탈로그 해시, 해석된 문항 ID, 프리셋 정보가 기록된다. 현재 웹 화면에서는 YAML 시스템을 사용하며 새 설정 화면은 티켓 12에서 연결한다.
+사용자 프리셋은 YAML의 `question_presets`에 정의하거나 웹 새 평가 화면에서 **프리셋으로 저장**으로 현재 문항 ID를 저장한다. 실행의 `run_meta.json`에는 모델 파라미터, 프롬프트, 허가 도구와 서버별 카탈로그 해시, 해석된 문항 ID, 프리셋 정보가 기록된다.
 
 ## 5. 채점 기준
 

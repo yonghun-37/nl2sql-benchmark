@@ -1,0 +1,373 @@
+import {
+  $, button, checkLabel, count, element, errorText, field, get, option, request,
+  settingsURL, showMessage, toolChoices, verify, verifyError,
+} from "./ui.js";
+
+const catalogs = {connections: new Map(), mcp: new Map()};
+const envHint = "${ENV_NAME}으로 환경변수를 참조할 수 있습니다";
+
+function textInput(value = "", type = "text") {
+  const input = element("input");
+  input.type = type;
+  input.value = value;
+  input.spellcheck = false;
+  return input;
+}
+
+function secretInput(status) {
+  const input = textInput("", "password");
+  input.autocomplete = "new-password";
+  if (status?.set) input.placeholder = "저장됨";
+  return input;
+}
+
+function secretField(label, input, status) {
+  const wrapper = field(label, input);
+  wrapper.append(element("span", "hint", status?.env ? `환경변수 ${status.env} · ${envHint}` : envHint));
+  return wrapper;
+}
+
+function headerEditor(headers = {}) {
+  const details = element("details", "disclosure");
+  const list = element("div", "header-fields");
+  const add = button("헤더 추가");
+  function addRow(key = "", status) {
+    const row = element("div", "header-row");
+    const name = textInput(key);
+    const value = secretInput(status);
+    const remove = button("헤더 삭제");
+    row.append(field("헤더 이름", name), secretField("헤더 값", value, status), remove);
+    remove.addEventListener("click", () => { row.remove(); add.focus(); });
+    list.append(row);
+    return name;
+  }
+  add.addEventListener("click", () => addRow().focus());
+  for (const [name, status] of Object.entries(headers)) addRow(name, status);
+  details.append(element("summary", "", "추가 헤더"), list, add);
+  return {
+    details,
+    values() {
+      const pairs = new Map();
+      for (const row of list.children) {
+        const [name, value] = row.querySelectorAll("input");
+        const key = name.value.trim();
+        if (!key && !value.value) continue;
+        if (!key || pairs.has(key.toLowerCase())) {
+          details.open = true;
+          name.focus();
+          throw new Error("헤더 이름을 입력하고 중복된 이름을 확인하세요.");
+        }
+        pairs.set(key.toLowerCase(), [key, value.value]);
+      }
+      return Object.fromEntries(pairs.values());
+    },
+  };
+}
+
+function editor(kind, entry, signal, begin, end, saved, closed) {
+  const isConnection = kind === "connections";
+  const noun = isConnection ? "연결" : "서버";
+  const form = element("form", "settings-editor form-stack");
+  const name = textInput(entry?.name);
+  const url = textInput(isConnection ? entry?.base_url : entry?.url);
+  const enabled = checkLabel("사용", entry?.enabled ?? true);
+  const fields = element("div", "split-fields");
+  name.required = url.required = true;
+  fields.append(field("이름", name), field(isConnection ? "Base URL" : "URL", url));
+  form.append(element("h3", "", `${noun} ${entry ? "수정" : "추가"}`), fields);
+  let readFields;
+  if (isConnection) {
+    const secret = secretInput(entry?.api_key);
+    const prefix = textInput(entry?.prefix_id);
+    const models = textInput(entry?.model_ids.join(", "));
+    const modelsField = field("모델 ID 필터", models);
+    modelsField.append(element("span", "hint", "쉼표로 구분하세요. 비우면 모든 모델을 표시합니다."));
+    const headers = headerEditor(entry?.headers);
+    const extra = element("div", "split-fields");
+    extra.append(field("Prefix ID", prefix), modelsField);
+    form.append(secretField("API Key", secret, entry?.api_key), extra, headers.details);
+    readFields = () => ({
+      base_url: url.value.trim(), api_key: secret.value, prefix_id: prefix.value.trim(),
+      model_ids: models.value.split(",").map((id) => id.trim()).filter(Boolean), headers: headers.values(),
+    });
+  } else {
+    const auth = element("select");
+    auth.append(option("none", "없음"), option("bearer", "Bearer"));
+    auth.value = entry?.auth ?? "none";
+    const token = secretInput(entry?.token);
+    const tokenField = secretField("토큰", token, entry?.token);
+    const syncAuth = () => { tokenField.hidden = auth.value !== "bearer"; };
+    auth.addEventListener("change", syncAuth);
+    syncAuth();
+    const extra = element("div", "split-fields");
+    extra.append(field("인증", auth), tokenField);
+    form.append(extra);
+    readFields = () => ({url: url.value.trim(), auth: auth.value, token: auth.value === "bearer" ? token.value : ""});
+  }
+  const message = element("p", "error");
+  message.setAttribute("role", "alert");
+  message.hidden = true;
+  const actions = element("div", "actions");
+  const save = button("저장", "button primary");
+  save.type = "submit";
+  const cancel = button("취소");
+  cancel.addEventListener("click", closed);
+  actions.append(save, cancel);
+  form.append(enabled.label, message, actions);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (save.disabled) return;
+    let json;
+    try {
+      json = {name: name.value.trim(), enabled: enabled.input.checked, ...readFields()};
+      if (!json.name) throw new Error("이름을 입력하세요.");
+    } catch (error) {
+      showMessage(message, error.message);
+      return;
+    }
+    if (!begin()) {
+      showMessage(message, "다른 설정을 저장하는 중입니다. 잠시 후 다시 저장하세요.");
+      return;
+    }
+    showMessage(message);
+    save.disabled = cancel.disabled = true;
+    try {
+      const response = await request(settingsURL(kind, entry?.id), {
+        method: entry ? "PUT" : "POST", json, signal,
+      });
+      const updated = await response.json();
+      if (signal.aborted) return;
+      catalogs[kind].delete(updated.id);
+      saved(updated);
+    } catch (error) {
+      if (!signal.aborted) showMessage(message, errorText(error, "입력한 값을 확인하세요."));
+    } finally {
+      save.disabled = cancel.disabled = false;
+      end();
+    }
+  });
+  return {form, name};
+}
+
+function registry(kind, entries, signal, addOnOpen) {
+  const container = $(`settings-${kind}`);
+  const add = $(`add-${kind}`);
+  const isConnection = kind === "connections";
+  let closeEditor;
+  let mutating = false;
+
+  function beginMutation() {
+    if (mutating) return false;
+    mutating = true;
+    return true;
+  }
+
+  function endMutation() {
+    mutating = false;
+  }
+
+  function showEditor(entry, target, trigger) {
+    if (mutating) return;
+    closeEditor?.(false);
+    const finish = (focus = true) => {
+      draft.form.remove();
+      closeEditor = null;
+      trigger.disabled = false;
+      if (focus) trigger.focus();
+    };
+    const draft = editor(kind, entry, signal, beginMutation, endMutation, (updated) => {
+      finish(false);
+      if (entry) entries[entries.indexOf(entry)] = updated;
+      else entries.push(updated);
+      render(updated.id);
+    }, finish);
+    closeEditor = finish;
+    trigger.disabled = true;
+    target.append(draft.form);
+    draft.name.focus();
+  }
+
+  function render(focusId) {
+    container.replaceChildren();
+    if (!entries.length) {
+      container.append(element("p", "empty", isConnection ?
+        "등록된 모델 연결이 없습니다." : "등록된 MCP 서버가 없습니다."));
+    }
+    for (const entry of entries) {
+      const path = settingsURL(kind, entry.id);
+      const row = element("article", "registry-row");
+      const main = element("div", "registry-main");
+      const identity = element("div", "registry-identity");
+      identity.append(element("h3", "", entry.name), element("p", "muted registry-url",
+        isConnection ? entry.base_url : entry.url));
+      const enabled = checkLabel("사용", entry.enabled);
+      enabled.input.setAttribute("role", "switch");
+      enabled.input.setAttribute("aria-label", `${entry.name} 사용`);
+      const result = element("p", "inline-result", "");
+      result.setAttribute("role", "status");
+      const controls = element("div", "actions");
+      const check = button("연결 확인");
+      const edit = button("수정");
+      const del = button("삭제");
+      const expansion = element("details", "disclosure registry-expansion");
+      const expansionTitle = element("summary");
+      const content = element("div", "registry-catalog");
+      const errorLine = element("p", "error inline-result");
+      errorLine.hidden = true;
+      errorLine.setAttribute("role", "alert");
+      const formSlot = element("div");
+      expansion.append(expansionTitle, content);
+      controls.append(enabled.label, check, edit, del);
+      main.append(identity, result, controls);
+      row.append(main, expansion, errorLine, formSlot);
+      container.append(row);
+
+      async function patch(json, changed, completed, locked = enabled.input) {
+        if (!beginMutation()) {
+          showMessage(errorLine, "다른 설정을 저장하는 중입니다. 잠시 후 다시 변경하세요.");
+          completed(false);
+          return;
+        }
+        const focused = document.activeElement;
+        const restoreFocus = locked.contains(focused);
+        const wasDisabled = locked.disabled;
+        locked.disabled = true;
+        showMessage(errorLine);
+        try {
+          const response = await request(path, {method: "PUT", json, signal});
+          const updated = await response.json();
+          if (signal.aborted) return;
+          Object.assign(entry, updated);
+          changed?.();
+          completed(true);
+        } catch (error) {
+          if (!signal.aborted) {
+            showMessage(errorLine, errorText(error, "설정을 다시 확인하세요."));
+            completed(false);
+          }
+        } finally {
+          locked.disabled = wasDisabled;
+          endMutation();
+          if (restoreFocus && document.activeElement === document.body && row.isConnected) {
+            (focused.isConnected ? focused : expansionTitle).focus();
+          }
+        }
+      }
+
+      function renderCatalog() {
+        const catalog = catalogs[kind].get(entry.id);
+        check.textContent = catalog ? "새로고침" : "연결 확인";
+        if (catalog?.error) {
+          result.classList.add("error");
+          result.textContent = verifyError(catalog.error);
+        } else {
+          result.classList.remove("error");
+          result.textContent = catalog ? `✓ ${isConnection ? "모델" : "도구"} ${count(isConnection ?
+            catalog.count : catalog.tools.length)}개` : "확인 전";
+        }
+        expansion.hidden = isConnection && (!catalog || !!catalog.error);
+        expansionTitle.textContent = isConnection ? "모델 목록" : "기본 도구";
+        content.replaceChildren();
+        if (catalog?.error || !catalog) {
+          if (!isConnection) content.append(element("p", "hint", "연결 확인 후 도구를 선택할 수 있습니다."));
+        } else if (isConnection) {
+          const list = element("ul", "plain-list catalog-models");
+          for (const model of catalog.models) list.append(element("li", "", model.name));
+          content.append(catalog.models.length ? list : element("p", "hint", "표시할 모델이 없습니다. 모델 ID 필터를 확인하세요."));
+        } else {
+          let list;
+          const defaults = new Set(entry.default_tools);
+          function saveTool(name, checked, input) {
+            const updated = new Set(defaults);
+            if (checked) updated.add(name);
+            else updated.delete(name);
+            void patch({default_tools: [...updated]}, () => {
+              if (checked) defaults.add(name);
+              else defaults.delete(name);
+              showMessage(errorLine);
+              if (!input) renderCatalog();
+            }, (ok) => { if (!ok && input) input.checked = defaults.has(name); }, list);
+          }
+          list = toolChoices(catalog.tools, defaults, saveTool, (name) => saveTool(name, false));
+          content.append(list);
+        }
+      }
+
+      async function checkConnection() {
+        if (check.disabled) return;
+        const restoreFocus = document.activeElement === check;
+        check.disabled = true;
+        result.classList.remove("error");
+        result.textContent = "연결 확인 중입니다.";
+        try {
+          const catalog = await verify(kind, entry.id, signal);
+          if (!signal.aborted && row.isConnected) catalogs[kind].set(entry.id, catalog);
+        } catch (error) {
+          if (!signal.aborted && row.isConnected) catalogs[kind].set(entry.id, {error: verifyError(error)});
+        } finally {
+          check.disabled = false;
+          if (!signal.aborted && row.isConnected) {
+            renderCatalog();
+            if (restoreFocus && document.activeElement === document.body) check.focus();
+          }
+        }
+      }
+
+      check.addEventListener("click", () => {
+        expansion.open = true;
+        void checkConnection();
+      });
+      expansion.addEventListener("toggle", () => {
+        if (!isConnection && expansion.open && !catalogs[kind].has(entry.id)) void checkConnection();
+      });
+      enabled.input.addEventListener("change", () => {
+        void patch({enabled: enabled.input.checked}, null, () => { enabled.input.checked = entry.enabled; });
+      });
+      edit.addEventListener("click", () => showEditor(entry, formSlot, edit));
+      del.addEventListener("click", () => {
+        const prompt = element("div", "notice delete-confirm");
+        const actions = element("div", "actions");
+        const confirm = button("삭제 확인");
+        const cancel = button("취소");
+        prompt.append(element("p", "", `${entry.name} 설정을 삭제하시겠습니까?`), actions);
+        actions.append(confirm, cancel);
+        del.disabled = true;
+        row.append(prompt);
+        cancel.addEventListener("click", () => { prompt.remove(); del.disabled = false; del.focus(); });
+        confirm.addEventListener("click", async () => {
+          if (!beginMutation()) return;
+          confirm.disabled = cancel.disabled = true;
+          try {
+            await request(path, {method: "DELETE", signal});
+            if (signal.aborted) return;
+            closeEditor?.(false);
+            entries.splice(entries.indexOf(entry), 1);
+            catalogs[kind].delete(entry.id);
+            render();
+            add.focus();
+          } catch (error) {
+            if (!signal.aborted) showMessage(errorLine, errorText(error, "잠시 후 다시 삭제하세요."));
+          } finally {
+            confirm.disabled = cancel.disabled = false;
+            endMutation();
+          }
+        });
+        cancel.focus();
+      });
+      renderCatalog();
+      if (entry.id === focusId) check.focus();
+    }
+  }
+
+  add.addEventListener("click", () => showEditor(null, container, add));
+  render();
+  if (addOnOpen) showEditor(null, container, add);
+}
+
+export async function settingsView(signal, query) {
+  const kinds = ["connections", "mcp"];
+  const lists = await Promise.all(kinds.map((kind) => get(settingsURL(kind), signal)));
+  if (signal.aborted) return;
+  $("main").replaceChildren($("settings-view").content.cloneNode(true));
+  kinds.forEach((kind, index) => registry(kind, lists[index], signal, query.get("add") === kind));
+}
