@@ -7,12 +7,13 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Response
 from fastapi.responses import JSONResponse
 
-from nl2sql_bench.ch_settings import account_warnings, merge_clickhouse, public_clickhouse
-from nl2sql_bench.config import Config, ConfigError, secret_pattern
+from nl2sql_bench.ch_settings import SolverProfile, account_warnings, merge_clickhouse, public_clickhouse, solver_account_ready
+from nl2sql_bench.config import ClickHouseConfig, Config, ConfigError, secret_pattern
 from nl2sql_bench.dataset import DatasetUnavailable, dataset_fields, dataset_revision, load_dataset, read_dataset
 from nl2sql_bench.dataset_settings import dataset_overrides, dataset_summary, effective_dataset, public_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
 from nl2sql_bench.executor.diagnostics import check_clickhouse
+from nl2sql_bench.executor.solver_sql import ExecLimits, SolverClickHouseExecutor
 from nl2sql_bench.gold.editor import GoldenEditor, required_text
 from nl2sql_bench.mcp_client import MCPError
 from nl2sql_bench.mcp_registry import discover, server_config
@@ -69,23 +70,63 @@ def settings_routes(
             return Counter()
         return Counter(item.db_host for item in items)
 
-    @router.get("/settings/clickhouse")
-    def get_clickhouse() -> JSONResponse:
-        raw = store.clickhouse()
-        counts = host_counts()
-        return reply(public_clickhouse(config.clickhouse, raw, counts), *store.redaction_sources(raw))
+    solver_defaults = ClickHouseConfig(default=SolverProfile())
 
-    @router.put("/settings/clickhouse")
-    def save_clickhouse(body: Record) -> JSONResponse:
-        raw = store.clickhouse()
-        counts = host_counts()
+    def profile_routes(path: str, reference: ClickHouseConfig, *, solver: bool = False) -> None:
+        def response(raw: Record, counts: Counter[str]) -> JSONResponse:
+            data = public_clickhouse(reference, raw, counts)
+            if solver:
+                data["limits"] = asdict(ExecLimits())
+            return reply(data, *store.redaction_sources(raw))
+
+        @router.get(path)
+        def get_profiles() -> JSONResponse:
+            return response(store.clickhouse(solver=solver), host_counts())
+
+        @router.put(path)
+        def save_profiles(body: Record) -> JSONResponse:
+            raw = store.clickhouse(solver=solver)
+            counts = host_counts()
+            host = body.get("host")
+            if host is not None and (
+                not isinstance(host, str) or host not in counts.keys() | reference.hosts.keys() | raw.get("hosts", {}).keys()
+            ):
+                raise HTTPException(404, "골든셋 또는 프로필에서 ClickHouse 호스트를 찾을 수 없습니다")
+            return response(store.edit_clickhouse(host, body.get("values"), solver=solver), counts)
+
+    profile_routes("/settings/clickhouse", config.clickhouse)
+    profile_routes("/settings/solver-clickhouse", solver_defaults, solver=True)
+
+    @router.post("/settings/solver-clickhouse/check")
+    def diagnose_solver_clickhouse(body: Record) -> JSONResponse:
+        solver = merge_clickhouse(solver_defaults, store.clickhouse(solver=True))
+        grader = merge_clickhouse(config.clickhouse, store.clickhouse())
+        hosts = host_counts().keys() | solver.hosts.keys()
         host = body.get("host")
-        if host is not None and (
-            not isinstance(host, str) or host not in counts.keys() | config.clickhouse.hosts.keys() | raw.get("hosts", {}).keys()
-        ):
-            raise HTTPException(404, "골든셋 또는 프로필에서 ClickHouse 호스트를 찾을 수 없습니다")
-        saved = store.edit_clickhouse(host, body.get("values"))
-        return reply(public_clickhouse(config.clickhouse, saved, counts), *store.redaction_sources(saved))
+        if host is not None:
+            if not isinstance(host, str) or host not in hosts:
+                raise HTTPException(404, "골든셋 또는 프로필에서 ClickHouse 호스트를 찾을 수 없습니다")
+            hosts = {host}
+        elif not hosts and isinstance(solver.default, SolverProfile) and solver.default.host:
+            hosts = {solver.default.host}
+        executor = SolverClickHouseExecutor(solver, ExecLimits(), secret_sources=store.redaction_sources())
+        checks = []
+        output = []
+        warnings = []
+        for name in sorted(hosts):
+            if solver_account_ready(solver, name):
+                result = executor.check_account(name, grader.profile_for(name).username)
+            else:
+                result = {"ok": False, "error": "문제 풀이용 계정의 설정을 확인하세요."}
+            checks.append({"host": name, **result})
+            if result["ok"]:
+                grants = "확인함" if result["grants_checked"] else "확인할 수 없음"
+                output.append(f"{name} · SELECT 1 성공 · readonly={result['readonly']} · SHOW GRANTS {grants}")
+            else:
+                output.append(f"{name} · {result['error']}")
+            warnings.extend(f"{name} · {warning}" for warning in result.get("warnings", []))
+        return reply({"ok": bool(checks) and all(check["ok"] for check in checks),
+                      "checks": checks, "output": "\n".join(output), "warnings": warnings})
 
     @router.post("/settings/clickhouse/check")
     def diagnose_clickhouse(body: Record) -> JSONResponse:
@@ -221,8 +262,9 @@ def settings_routes(
         )
         selected = set(resolved.ids)
         clickhouse = merge_clickhouse(config.clickhouse, store.clickhouse())
-        warnings = account_warnings(clickhouse, (item.db_host for item in items if item.id in selected))
-        return reply({**resolved.preview(), "clickhouse_warnings": warnings})
+        hosts = {item.db_host for item in items if item.id in selected}
+        warnings = account_warnings(clickhouse, hosts)
+        return reply({**resolved.preview(), "clickhouse_warnings": warnings, "selected_hosts": sorted(hosts)})
 
     @router.post("/questions/presets", status_code=201)
     def save_preset(body: Record) -> JSONResponse:

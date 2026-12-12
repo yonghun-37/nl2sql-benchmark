@@ -763,7 +763,7 @@ mark { background: var(--rule-soft); color: var(--ink); text-decoration: underli
 }
 .prompt-entry:is(:hover, [aria-pressed="true"]) { background: var(--rule-soft); border-inline-start-color: var(--grader); }
 .prompt-entry .muted { display: block; font-size: 12px; }
-.prompt-badge {
+.prompt-badge, .track-badge {
   display: inline-block;
   justify-self: start;
   color: var(--ink);
@@ -775,6 +775,10 @@ mark { background: var(--rule-soft); color: var(--ink); text-decoration: underli
   white-space: nowrap;
 }
 .prompt-entry .prompt-badge, .prompt-hash .prompt-badge { display: table; margin-top: 3px; }
+.solver-account { border-top: 1px solid var(--rule); margin-top: 24px; padding-top: 20px; }
+.solver-account > .actions { margin-top: 12px; }
+.solver-account .notice { white-space: pre-line; }
+.exec-limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: 12px; }
 .prompt-workspace { min-width: 0; }
 .prompt-workspace header { margin-bottom: 14px; }
 .prompt-workspace header p { margin: 0; }

@@ -29,6 +29,15 @@ class Prediction:
     error: str | None = None
 
 
+@dataclass(frozen=True)
+class SQLToolTrace:
+    call_id: str
+    status: Literal["ok", "error", "policy_block", "budget"]
+    row_count: int | None = None
+    elapsed_ms: float | None = None
+    preview_truncated: bool = False
+
+
 @dataclass
 class GenerationTrace:
     messages: list[Message] = field(default_factory=list)
@@ -38,6 +47,7 @@ class GenerationTrace:
     raw_finish_reason: str | None = None
     tool_calls_by_name: dict[str, int] = field(default_factory=dict)
     stop_reason: Literal["submitted", "max_steps", "no_sql", "error"] | None = None
+    run_sql: list[SQLToolTrace] = field(default_factory=list)
 
 
 @dataclass
@@ -53,3 +63,4 @@ class ExecResult:
     error_code: int | None = None
     error_name: str | None = None
     error_category: str | None = None
+    row_count: int | None = None

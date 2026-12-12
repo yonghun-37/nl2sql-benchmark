@@ -1,11 +1,13 @@
 import re
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from math import isfinite
 from typing import Any
 
-from nl2sql_bench.config import Config, ConfigError, DatasetConfig, LLMConfig, SystemConfig, mask_secrets
+from nl2sql_bench.ch_settings import SolverProfile, merge_clickhouse, require_solver_accounts
+from nl2sql_bench.config import ClickHouseConfig, Config, ConfigError, DatasetConfig, LLMConfig, SystemConfig, mask_secrets
 from nl2sql_bench.dataset import load_dataset
+from nl2sql_bench.executor.solver_sql import ExecLimits
 from nl2sql_bench.mcp_registry import MCPConnection, server_config, verify_servers
 from nl2sql_bench.model_registry import resolve_connection
 from nl2sql_bench.prompts import PromptStore
@@ -35,12 +37,21 @@ class RunSpec:
     max_steps: int
     item_timeout_s: float
     questions: QuestionSelection
+    exec_limits: ExecLimits | None = None
+
+    @property
+    def track(self) -> str:
+        return "exec" if self.exec_limits is not None else "no_exec"
+
+    def track_metadata(self) -> Record:
+        return {"track": self.track, **({"exec_limits": asdict(self.exec_limits)} if self.exec_limits else {})}
 
     def snapshot(self) -> Record:
         return {
             "model": asdict(self.model), "mcp": [asdict(server) for server in self.mcp],
             "prompt": self.prompt, "max_steps": self.max_steps, "item_timeout_s": self.item_timeout_s,
             "questions": self.questions.snapshot(),
+            **self.track_metadata(),
         }
 
 
@@ -51,18 +62,21 @@ class PreparedRun:
     catalog_hashes: dict[str, str]
     mcp_servers: dict[str, MCPConnection]
     dataset: DatasetConfig
+    solver_clickhouse: ClickHouseConfig | None = field(default=None, repr=False)
 
     def metadata(self, redact: re.Pattern[str] | None, *,
                  catalog_hashes: Mapping[str, str] | None = None) -> Record:
         metadata: Record = {
-            "spec": self.spec.snapshot(),
             "mcp_catalog_hashes": self.catalog_hashes if catalog_hashes is None else dict(catalog_hashes),
         }
         if self.mcp_servers:
             metadata["mcp_servers"] = {name: asdict(connection) for name, connection in self.mcp_servers.items()}
-        return mask_secrets(
+        safe = mask_secrets(
             metadata, redact=redact, redact_keys=True, label_maps={"mcp_catalog_hashes", "mcp_servers"},
         )
+        spec = mask_secrets(self.spec.snapshot(), redact=redact, redact_keys=True)
+        track = self.spec.track_metadata()
+        return {**safe, "spec": {**spec, **track}, **track}
 
 
 def benchmark_items(config: Config) -> list[GoldenItem]:
@@ -100,8 +114,12 @@ async def prepare_run(
     question_limit: int | None = None,
 ) -> PreparedRun:
     """Validate a run spec, resolve its exact scope and check its live MCP catalogs."""
-    _record(body, {"model", "mcp", "prompt", "max_steps", "item_timeout_s", "questions"}, "run spec")
+    _record(body, {"model", "mcp", "prompt", "max_steps", "item_timeout_s", "questions", "track", "exec_limits"}, "run spec")
     settings = store.load()
+    track = body.get("track", "no_exec")
+    if track not in ("no_exec", "exec") or (track == "no_exec" and "exec_limits" in body):
+        raise ConfigError("실행 트랙 또는 제한 설정을 확인하세요.")
+    exec_limits = ExecLimits.parse(body.get("exec_limits", {})) if track == "exec" else None
     defaults = settings["defaults"]
     model = _record(body.get("model"), {"connection_id", "model_id", "params"}, "model")
     connection_id = _name(model.get("connection_id"), "connection_id")
@@ -165,7 +183,13 @@ async def prepare_run(
     if not selected.ids:
         raise ConfigError("Select at least one question")
 
-    spec = RunSpec(ModelSelection(connection_id, model_id, params), selections, prompt, max_steps, timeout, selected)
+    solver_clickhouse = None
+    if exec_limits is not None:
+        solver_clickhouse = merge_clickhouse(ClickHouseConfig(default=SolverProfile()), settings.get("solver_clickhouse", {}))
+        selected_ids = set(selected.ids)
+        require_solver_accounts(solver_clickhouse, (item.db_host for item in items if item.id in selected_ids))
+    spec = RunSpec(ModelSelection(connection_id, model_id, params), selections, prompt, max_steps, timeout,
+                   selected, exec_limits)
     system = SystemConfig(
         name=name, type=system_type, prompt=prompt, max_steps=max_steps, item_timeout_s=timeout,
         llm=LLMConfig(
@@ -176,4 +200,4 @@ async def prepare_run(
         mcp_servers=servers,
     )
     hashes, connections = await verify_servers(servers)
-    return PreparedRun(spec, system, hashes, connections, config.dataset)
+    return PreparedRun(spec, system, hashes, connections, config.dataset, solver_clickhouse)

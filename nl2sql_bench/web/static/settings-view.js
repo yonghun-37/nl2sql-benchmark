@@ -590,10 +590,12 @@ export async function settingsView(signal, query, refreshSetup) {
   referenceDateSettings(defaults, signal);
   const gold = goldSettings(signal);
   const clickhouse = clickhouseSettings(signal, query.get("check") === "clickhouse", refreshSetup);
+  const solverClickhouse = clickhouseSettings(signal, false, refreshSetup, {solver: true});
   void datasetSettings(signal, () => {
     refreshSetup();
     void gold.then((refresh) => refresh());
     void clickhouse.then((refresh) => refresh());
+    void solverClickhouse.then((refresh) => refresh());
   });
   const section = query.get("section");
   if (section === "dataset" || section === "clickhouse") {

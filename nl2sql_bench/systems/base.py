@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Protocol
 
 from nl2sql_bench.config import ConfigError, SystemConfig, require_resolved
+from nl2sql_bench.executor.solver_sql import SolverSQL
 from nl2sql_bench.llm.base import ToolSpec
 from nl2sql_bench.llm.openai_compat import OpenAICompatClient
 from nl2sql_bench.mcp_client import MCPClient, filter_tools, open_mcp
@@ -33,7 +34,7 @@ async def open_system_mcp(config: SystemConfig) -> AsyncIterator[tuple[MCPClient
 
 
 @asynccontextmanager
-async def build_system(config: SystemConfig) -> AsyncIterator[NL2SQLSystem]:
+async def build_system(config: SystemConfig, *, solver: SolverSQL | None = None) -> AsyncIterator[NL2SQLSystem]:
     """Open a configured generation system for one run."""
     require_resolved((config.type, config.llm.provider, config.prompt))
     if config.type not in ("llm_only", "llm_mcp"):
@@ -52,6 +53,7 @@ async def build_system(config: SystemConfig) -> AsyncIterator[NL2SQLSystem]:
             yield LLMOnlySystem(
                 config.name, llm, prompt, schema, reference_date=config._reference_date,
                 custom=(config.prompt or "").startswith("user:"),
+                solver=solver, max_steps=config.max_steps,
             )
         return
 
@@ -69,10 +71,12 @@ async def build_system(config: SystemConfig) -> AsyncIterator[NL2SQLSystem]:
                     config.name, llm, mcp, prompt, mcp.tools, max_steps=max_steps,
                     hidden_tools=mcp.hidden, catalog_hashes=mcp.catalog_hashes,
                     mcp_servers=mcp.connections, reference_date=config._reference_date,
+                    solver=solver,
                 )
         else:
             async with open_system_mcp(config) as (mcp, tools, hidden):
                 yield LLMMCPSystem(
                     config.name, llm, mcp, prompt, tools, max_steps=max_steps, hidden_tools=hidden,
                     mcp_servers={config.name: MCPConnection(mcp.transport, mcp.url)}, reference_date=config._reference_date,
+                    solver=solver,
                 )

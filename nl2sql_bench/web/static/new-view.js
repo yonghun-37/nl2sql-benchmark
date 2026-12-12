@@ -432,12 +432,13 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
     get("/api/settings/defaults", signal), get("/api/prompts?include_archived=true", signal), get("/api/questions/presets", signal),
     rerun ? get(`/api/runs/${encodeURIComponent(rerun)}/spec?include_scoring=true`, signal) : null,
     get("/api/gold", signal).catch(() => null),
+    get("/api/settings/solver-clickhouse", signal).catch(() => null),
   ]).catch((error) => {
     if (signal.aborted || blockForDataset(error)) return null;
     throw error;
   });
   if (!data || signal.aborted) return;
-  const [connections, servers, defaults, prompts, presets, saved, initialGold] = data;
+  const [connections, servers, defaults, prompts, presets, saved, initialGold, solverConfig] = data;
   $("setup-summary").textContent = `골든셋 ${count(setup.dataset.total)}문항`;
   if (rerun) showMessage($("rerun-context"), `실행 ‘${rerun}’의 저장된 평가 설정을 불러왔습니다.`);
 
@@ -447,6 +448,20 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
   const maxSteps = $("max-steps");
   const timeout = $("item-timeout");
   const ves = $("ves-enabled");
+  const exec = $("exec-enabled");
+  const limits = $("exec-limits");
+  const solverHosts = new Set(Object.entries(solverConfig?.hosts ?? {})
+    .filter(([, profile]) => profile.configured).map(([host]) => host));
+  const allowsExec = Object.keys(setup.dataset.by_db_host).some((host) => solverHosts.has(host));
+  const execInputs = {
+    max_sql_calls: $("exec-max-calls"), preview_rows: $("exec-preview-rows"), max_execution_time: $("exec-max-time"),
+  };
+  exec.disabled = !allowsExec;
+  exec.checked = allowsExec && saved?.track === "exec";
+  for (const [key, input] of Object.entries(execInputs)) {
+    input.value = saved?.exec_limits?.[key] ?? solverConfig?.limits?.[key] ?? "";
+  }
+  exec.addEventListener("change", updateSummary);
   ves.checked = saved?.ves_enabled ?? setup.ves.enabled;
   $("ves-hint").textContent = `정답 문항마다 정답·예측 SQL을 ${count(setup.ves.repeats)}번씩 더 실행합니다`;
   temperature.value = (saved ? saved.model.params.temperature : defaults.temperature) ?? "";
@@ -466,6 +481,7 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
   let questions;
   let questionText = "문항을 선택하세요.";
   let clickhouseWarnings = {};
+  let selectedHosts = [];
   let unknownQuestions = false;
   let customName = false;
   let submitting = false;
@@ -506,7 +522,20 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
     $("gold-basis").textContent = goldBasis();
     showMessage($("clickhouse-account-warning"), Object.entries(clickhouseWarnings)
       .map(([host, warning]) => `${host} · ${warning}`).join("\n"));
-    start.disabled = submitting || !model || mcpInvalid || !questions?.ids.length || unknownQuestions || !promptPickerState.value();
+    limits.hidden = limits.disabled = !exec.checked;
+    const missingHosts = selectedHosts.filter((host) => !solverHosts.has(host));
+    const blockedTrack = exec.checked && missingHosts.length > 0;
+    const hint = $("exec-hint");
+    hint.replaceChildren();
+    if (!allowsExec || blockedTrack) {
+      if (!allowsExec && saved?.track === "exec") hint.append("저장된 실행은 실행 허용 트랙입니다. ");
+      const link = element("a", "", "풀이용 계정 설정");
+      link.href = "#/settings?section=clickhouse";
+      hint.append(link, blockedTrack ? `에서 ${missingHosts.join(", ")}의 계정을 등록하세요.` : "에서 계정을 등록하면 실행을 허용할 수 있습니다.");
+    }
+    hint.hidden = !hint.hasChildNodes();
+    start.disabled = submitting || !model || mcpInvalid || !questions?.ids.length || unknownQuestions ||
+      !promptPickerState.value() || blockedTrack;
   }
 
   const goldBasisLine = $("gold-basis");
@@ -544,11 +573,12 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
   questionPicker({
     dataset: setup.dataset, presets, saved: saved?.questions, matrixIDs, getRuns, signal,
     onDatasetError: blockForDataset,
-    onChange(selection, summary, unknown, warnings = {}) {
+    onChange(selection, summary, unknown, warnings = {}, hosts = []) {
       questions = selection;
       questionText = summary;
       unknownQuestions = unknown;
       clickhouseWarnings = warnings;
+      selectedHosts = hosts;
       updateSummary();
     },
   });
@@ -579,6 +609,12 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
       item_timeout_s: timeout.valueAsNumber, questions,
     };
     const body = {spec, ves_enabled: ves.checked};
+    if (exec.checked) {
+      spec.track = "exec";
+      spec.exec_limits = {...saved?.exec_limits, ...Object.fromEntries(
+        Object.entries(execInputs).map(([key, input]) => [key, input.valueAsNumber]),
+      )};
+    }
     if (runName.value.trim()) body.run_name = runName.value.trim();
     fields.disabled = submitting = true;
     start.textContent = "평가 요청 중";

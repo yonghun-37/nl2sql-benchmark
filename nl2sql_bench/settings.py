@@ -317,15 +317,15 @@ class SettingsStore:
             _write_settings(self.path, data)
             return result
 
-    def clickhouse(self) -> Record:
+    def clickhouse(self, *, solver: bool = False) -> Record:
         """Read connection overrides without initializing settings for CLI-only users."""
         from nl2sql_bench.ch_settings import read_profiles
 
         try:
-            value = self.read().get("clickhouse", {})
+            value = self.read().get("solver_clickhouse" if solver else "clickhouse", {})
         except FileNotFoundError:
             return {}
-        read_profiles(value)
+        read_profiles(value, solver=solver)
         return value
 
     def dataset(self) -> DatasetOverrides:
@@ -343,23 +343,24 @@ class SettingsStore:
 
         return self.update(edit)
 
-    def edit_clickhouse(self, host: str | None, values: object) -> Record:
+    def edit_clickhouse(self, host: str | None, values: object, *, solver: bool = False) -> Record:
         from nl2sql_bench.ch_settings import profile_patch, read_profiles
 
-        patch = profile_patch(values, partial=True)
+        patch = profile_patch(values, partial=True, solver=solver)
+        key = "solver_clickhouse" if solver else "clickhouse"
 
         def edit(data: Record) -> Record:
-            default, hosts = read_profiles(data.get("clickhouse", {}))
+            default, hosts = read_profiles(data.get(key, {}), solver=solver)
             profile = default if host is None else hosts.setdefault(host, {})
-            for key, value in patch.items():
+            for field, value in patch.items():
                 if value is None:
-                    profile.pop(key, None)
+                    profile.pop(field, None)
                 else:
-                    profile[key] = value
+                    profile[field] = value
             if host is not None and not profile:
                 hosts.pop(host)
-            data["clickhouse"] = {"default": default, "hosts": hosts}
-            return data["clickhouse"]
+            data[key] = {"default": default, "hosts": hosts}
+            return data[key]
 
         return self.update(edit)
 

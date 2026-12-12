@@ -56,6 +56,8 @@
     h2 { font-size: 1.23rem; letter-spacing: -.025em; }
     h3 { font-size: .95rem; }
     .meta, .hint { color: var(--muted); font-size: .87rem; }
+    .track-badge { display: inline-block; border: 1px solid var(--line); border-radius: 4px; padding: .1em .45em; color: var(--ink); font-size: .8rem; font-weight: 500; }
+    #track-warning { color: var(--grader); }
     .meta { margin-top: .65rem; }
     main { display: grid; gap: 1.2rem; padding-block: 1.25rem 3rem; }
     .panel { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: .65rem; }
@@ -153,6 +155,7 @@
     <div class="wrap">
       <h1>NL2SQL 벤치마크 대시보드</h1>
       <p class="meta" id="overview"></p>
+      <p id="track-warning" hidden></p>
     </div>
   </header>
   <main class="wrap">
@@ -247,7 +250,11 @@
   <script id="report-data" type="application/json">__NLB_REPORT_DATA__</script>
   <script>
     const byId = id => document.getElementById(id);
-    const {runs, difficulties: difficultyOrder} = JSON.parse(byId("report-data").textContent);
+    const {runs, difficulties: difficultyOrder, track_warning: trackWarning} = JSON.parse(byId("report-data").textContent);
+    if (trackWarning) {
+      byId("track-warning").textContent = trackWarning;
+      byId("track-warning").hidden = false;
+    }
     const number = new Intl.NumberFormat("ko-KR", {maximumFractionDigits: 1});
     const date = new Intl.DateTimeFormat("ko-KR", {dateStyle: "medium", timeZone: "UTC"});
     const reasons = new Map([
@@ -283,6 +290,7 @@
         const metrics = run.overall;
         const row = element("tr");
         const name = heading(run.system ?? run.run_id, "row", "run");
+        if (run.track === "exec") name.append(" ", element("span", "실행 허용", "track-badge"));
         if (run.system && run.system !== run.run_id) name.append(element("span", run.run_id, "secondary"));
         if (run.model && run.model !== run.system) name.append(element("span", run.model, "secondary"));
         if (run.system_config) {
@@ -298,8 +306,8 @@
         }
         const latency = [metrics.latency_ms?.p50, metrics.latency_ms?.p90].map(showNumber).join(" / ");
         const prompt = run.prompt;
-        const name = prompt?.name && (prompt.resolved_version == null ? prompt.name : `${prompt.name} v${prompt.resolved_version}`);
-        const hash = element("span", name || run.prompt_hash || "—", "hash");
+        const promptName = prompt?.name && (prompt.resolved_version == null ? prompt.name : `${prompt.name} v${prompt.resolved_version}`);
+        const hash = element("span", promptName || run.prompt_hash || "—", "hash");
         if (run.prompt_leakage_suspected) hash.append(" · 유출 의심");
         if (run.prompt_hash) hash.title = run.prompt_hash;
         const hashCell = element("td");

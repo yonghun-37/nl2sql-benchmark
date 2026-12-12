@@ -55,12 +55,15 @@ def _distribution(values: Sequence[float]) -> dict[str, float | None]:
     }
 
 
-def _tool_metrics(results: Sequence[_Result], system_type: str | None) -> dict[str, Any]:
+def _tool_metrics(results: Sequence[_Result], system_type: str | None, track: str) -> dict[str, Any]:
     metrics: dict[str, Any] = dict.fromkeys(
         ("tool_calls", "tool_calls_mean", "tool_calls_by_name", "max_steps_hit_rate", "ex_by_tool_calls"),
     )
-    if system_type == "llm_only":
+    if system_type == "llm_only" and track != "exec":
         return metrics
+    if track == "exec":
+        metrics.update(run_sql_calls_mean=0.0 if results else None,
+                       run_sql_policy_blocks=sum(row.get("run_sql_policy_blocks") or 0 for row in results))
     stops = [
         reason for row in results if isinstance(reason := row.get("stop_reason"), str) and reason in STOP_REASONS
     ]
@@ -87,6 +90,8 @@ def _tool_metrics(results: Sequence[_Result], system_type: str | None) -> dict[s
             bucket = bucket_names[bisect_left((0, 2, 5), count)]
             counts[bucket] += 1
             matches[bucket] += row["ex"]
+    if track == "exec":
+        metrics["run_sql_calls_mean"] = totals["run_sql"] / len(results)
     return {
         **metrics,
         "tool_calls": calls, "tool_calls_mean": calls["mean"],
@@ -100,13 +105,13 @@ def _tool_metrics(results: Sequence[_Result], system_type: str | None) -> dict[s
     }
 
 
-def compute_efficiency(results: Sequence[_Result], system_type: str | None) -> dict[str, Any]:
+def compute_efficiency(results: Sequence[_Result], system_type: str | None, *, track: str = "no_exec") -> dict[str, Any]:
     llm_calls = _distribution([row["llm_calls"] for row in results if type(row.get("llm_calls")) is int])
-    return {"llm_calls": llm_calls, "llm_calls_mean": llm_calls["mean"], **_tool_metrics(results, system_type)}
+    return {"llm_calls": llm_calls, "llm_calls_mean": llm_calls["mean"], **_tool_metrics(results, system_type, track)}
 
 
 def _summarize(
-    results: Sequence[_Result], weights: Mapping[str, float], system_type: str | None, ves_enabled: bool,
+    results: Sequence[_Result], weights: Mapping[str, float], system_type: str | None, ves_enabled: bool, track: str,
 ) -> dict[str, Any]:
     count = len(results)
     mismatches = Counter(row["mismatch_reason"] for row in results if row["mismatch_reason"])
@@ -149,7 +154,7 @@ def _summarize(
         "input_tokens": {"sum": input_tokens, "mean": per_item(input_tokens)},
         "output_tokens": {"sum": output_tokens, "mean": per_item(output_tokens)},
         "total_tokens": {"sum": input_tokens + output_tokens, "mean": per_item(input_tokens + output_tokens)},
-        **compute_efficiency(results, system_type),
+        **compute_efficiency(results, system_type, track=track),
         "mismatch_reasons": dict(sorted(mismatches.items())),
         "benchmark_index": 100 * index_rate if index_rate is not None else None,
         "benchmark_index_ci_95": [100 * bound for bound in index_ci] if index_ci else None,
@@ -162,18 +167,18 @@ def _summarize(
 
 def compute_metrics(
     results: Sequence[_Result], difficulty_weights: Mapping[str, float], *,
-    system_type: str | None = None, ves_enabled: bool = False,
+    system_type: str | None = None, ves_enabled: bool = False, track: str = "no_exec",
 ) -> dict[str, Any]:
     """Summarize question results overall and within each difficulty and database host."""
     difficulties = _group(results, "difficulty")
     return {
-        "overall": _summarize(results, difficulty_weights, system_type, ves_enabled),
+        "overall": _summarize(results, difficulty_weights, system_type, ves_enabled, track),
         "by_difficulty": {
-            name: _summarize(difficulties[name], difficulty_weights, system_type, ves_enabled)
+            name: _summarize(difficulties[name], difficulty_weights, system_type, ves_enabled, track)
             for name in order_difficulties(difficulties, difficulty_weights)
         },
         "by_db_host": {
-            key: _summarize(rows, difficulty_weights, system_type, ves_enabled)
+            key: _summarize(rows, difficulty_weights, system_type, ves_enabled, track)
             for key, rows in _group(results, "db_host").items()
         },
     }

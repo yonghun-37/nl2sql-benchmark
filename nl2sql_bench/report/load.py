@@ -10,6 +10,7 @@ from nl2sql_bench.scoring.metrics import UNGRADED_REASONS, compute_efficiency, o
 
 type Record = dict[str, Any]
 type QuestionKey = tuple[str, str | None, str | None]
+TRACK_MISMATCH_WARNING = "실행 허용 트랙과 미허용 트랙이 섞여 있습니다. 순위 비교로 쓰지 마세요."
 
 
 @dataclass(frozen=True)
@@ -63,12 +64,14 @@ def _metadata(*sources: Record, default_id: str) -> Record:
     for key, kind in {
         "prompt": dict, "prompt_leakage_suspected": bool, "reference_date": str,
         "gold_source": str, "snapshot_id": str, "snapshot_items": int, "live_items": int, "missing_items": int,
+        "track": str, "exec_limits": dict, "solver_limits_notice": str,
     }.items():
         for source in sources:
             if key in source and (source[key] is None or type(source[key]) is kind):
                 meta[key] = source[key]
                 break
     meta["run_id"] = meta["run_id"] or default_id
+    meta["track"] = "exec" if meta.get("track") == "exec" else "no_exec"
     return meta
 
 
@@ -181,9 +184,9 @@ def _load_run(directory: Path, redaction_sources: Sequence[object]) -> Run:
     system_config = _system_config(summary_meta, run_meta, meta["system"])
     system_type = (system_config or {}).get("type", summary_meta.get("system_type"))
     if "llm_calls" not in overall:
-        efficiency = compute_efficiency(list(results.values()), system_type)
+        efficiency = compute_efficiency(list(results.values()), system_type, track=meta["track"])
         overall = {**overall, **{key: value for key, value in efficiency.items() if value is not None}}
-    if system_type == "llm_only":
+    if system_type == "llm_only" and meta["track"] != "exec":
         overall = {**overall, **dict.fromkeys(
             ("tool_calls", "tool_calls_mean", "tool_calls_by_name", "max_steps_hit_rate", "ex_by_tool_calls"),
         )}

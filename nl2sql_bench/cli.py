@@ -33,7 +33,7 @@ from nl2sql_bench.questions import preset_list, question_presets, resolve_questi
 from nl2sql_bench.report.dashboard import build_dashboard
 from nl2sql_bench.report.export import export_runs
 from nl2sql_bench.report.ledger import LEDGER_NAME, read_ledger, write_ledger_csv
-from nl2sql_bench.report.load import Record, load_runs
+from nl2sql_bench.report.load import TRACK_MISMATCH_WARNING, Record, load_runs
 from nl2sql_bench.report.single import build_run_reports
 from nl2sql_bench.run_spec import benchmark_items, prepare_run
 from nl2sql_bench.scoring.metrics import order_difficulties
@@ -106,7 +106,7 @@ def _build_parser() -> argparse.ArgumentParser:
     compare.add_argument("run_b", type=Path)
     compare.add_argument("--seed", type=int, default=0)
     compare.add_argument("--json", action="store_true")
-    leak = commands.add_parser("leak-scan", help="Scan stored MCP responses for golden SQL")
+    leak = commands.add_parser("leak-scan", help="Scan stored tool responses for golden SQL")
     leak.add_argument("run_dir", type=Path)
     leak.add_argument("--config")
     leak.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
@@ -610,10 +610,14 @@ def _compare(args: argparse.Namespace) -> int:
     result = paired_compare(a.results, b.results, seed=args.seed)
     payload = mask_secrets(asdict(result), redact=a.report_redact, mask_fields=False)
     payload = mask_secrets(payload, redact=b.report_redact, mask_fields=False)
+    if a.meta["track"] != b.meta["track"]:
+        payload["track_warning"] = TRACK_MISMATCH_WARNING
     if args.json:
         print(json.dumps(payload, ensure_ascii=False))
         return 0
     print(f"짝 비교 · A {a.run_id} · B {b.run_id}")
+    if payload.get("track_warning"):
+        print(payload["track_warning"])
     print(f"A만 정답 {result.a_only} · B만 정답 {result.b_only} · 둘 다 정답 {result.both} · 둘 다 오답 {result.neither}")
     print(f"n = {result.n} · 제외 {result.excluded}문항")
     if result.delta is not None and result.ci_low is not None and result.ci_high is not None:
@@ -676,11 +680,13 @@ def _ledger(args: argparse.Namespace) -> int:
     def score(value: float | None, *, rate: bool = False) -> str:
         return "–" if value is None else f"{value:.1%}" if rate else f"{value:.1f}"
 
-    table = [("Run", "Finished (UTC)", "System", "Items", "Index", "EX", "R-VES", "Valid SQL", "p50 ms", "Tools", "Prompt leakage")]
+    table = [("Run", "Finished (UTC)", "System", "Items", "Index", "EX", "R-VES", "Valid SQL", "p50 ms", "Tools",
+              "Track", "Prompt leakage")]
     table.extend((
         row["run_id"], row["finished_at"], row.get("system") or "–", str(row.get("items", "–")),
         score(row.get("benchmark_index")), score(row.get("ex"), rate=True), score(row.get("r_ves")),
         score(row.get("valid_sql_rate"), rate=True), score(row.get("latency_p50_ms")), score(row.get("tool_calls_mean")),
+        "실행 허용" if row.get("track") == "exec" else "–",
         "유출 의심" if row.get("prompt_leakage_suspected") else "–",
     ) for row in rows)
     widths = [max(map(len, column)) for column in zip(*table, strict=True)]

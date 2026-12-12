@@ -27,7 +27,9 @@ def _block_comment_end(sql: str, start: int) -> int:
     raise SQLGuardError("Unterminated SQL comment")
 
 
-def prepare_select(sql: str) -> tuple[str, list[str]]:
+def prepare_select(
+    sql: str, *, leading_keywords: tuple[str, ...] = ("SELECT", "WITH"),
+) -> tuple[str, list[str]]:
     """Clean a SELECT/WITH statement and return its significant tokens."""
     parts: list[str] = []
     tokens: list[str] = []
@@ -72,8 +74,8 @@ def prepare_select(sql: str) -> tuple[str, list[str]]:
         offset = end
 
     leading = next((token for token in tokens if token != "("), None)
-    if leading not in ("SELECT", "WITH"):
-        raise SQLGuardError("SQL must start with SELECT or WITH")
+    if leading not in leading_keywords:
+        raise SQLGuardError(f"SQL must start with {' or '.join(leading_keywords)}")
     return "".join(parts).strip(), tokens
 
 

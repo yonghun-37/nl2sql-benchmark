@@ -34,7 +34,7 @@ from nl2sql_bench.types import ExecResult, GoldenItem
 
 type _Record = dict[str, Any]
 _STATUSES = {"ok", "no_sql", "error", "timeout"}
-_COUNTS = ("input_tokens", "output_tokens", "llm_calls", "tool_calls")
+_COUNTS = ("input_tokens", "output_tokens", "llm_calls", "tool_calls", "run_sql_policy_blocks")
 _META_FIELDS = ("run_id", "system", "model", "prompt_hash", "prompt_path")
 _LOG = logging.getLogger(__name__)
 
@@ -470,11 +470,13 @@ def _evaluate(
     hosts = {item.db_host for item in items}
     leakage = scan_traces(run_dir, dataset.items, trace_limit=config.trace.max_chars,
                           system_type=system_type, redact=redact)
+    track = "exec" if run_meta.get("track") == "exec" else "no_exec"
     summary = {
         "meta": {
             **gold_metadata,
             **mask_secrets({"run_id": run_id, "system": system, "model": model}, redact=redact),
             "system_type": system_type,
+            "track": track,
             "config": config.masked_dump(),
             "difficulty_order": list(weights),
             "dataset_hash": golden_hash, "prompt_hash": prompt_hash, "git_commit": _git_commit(),
@@ -483,11 +485,13 @@ def _evaluate(
             **{
                 field: mask_secrets(run_meta[field])
                 for field in ("system_config", "schema_hash", "mcp_tools_hash", "filters", "resume_filters",
-                              "prompt", "prompt_leakage_suspected", "reference_date")
+                              "prompt", "prompt_leakage_suspected", "reference_date", "exec_limits",
+                              "solver_clickhouse_settings_modes", "solver_limits_notice")
                 if field in run_meta
             },
         },
-        "metrics": compute_metrics(results, weights, system_type=system_type, ves_enabled=config.scoring.ves.enabled),
+        "metrics": compute_metrics(results, weights, system_type=system_type, ves_enabled=config.scoring.ves.enabled,
+                                   track=track),
         "error_breakdown": breakdown,
         "leakage": leakage.summary(),
     }
@@ -495,7 +499,7 @@ def _evaluate(
         raise EvaluationCancelled
     safe_modes = mask_secrets({host: mode for host, mode in modes.items() if host in hosts}, redact=redact, redact_keys=True)
     published_meta = {
-        **run_meta, **gold_metadata, "ves_enabled": config.scoring.ves.enabled,
+        **run_meta, **gold_metadata, "ves_enabled": config.scoring.ves.enabled, "track": track,
         "clickhouse_settings_modes": safe_modes,
     }
     _write_outputs(run_dir, results, summary, published_meta, redact, leakage.hits)

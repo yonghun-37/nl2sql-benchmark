@@ -97,6 +97,10 @@ function runURL(id) {
   return `/api/runs/${encodeURIComponent(id)}`;
 }
 
+function execBadge() {
+  return element("span", "track-badge", "실행 허용");
+}
+
 function runHash(id) {
   return `#/run/${encodeURIComponent(id)}`;
 }
@@ -196,6 +200,7 @@ function renderHistory() {
     }
     const status = liveRun?.id === run.run_id ? liveRun.text : progressLabel(run, run.progress);
     meta.append(element("span", "run-progress", status));
+    if (run.track === "exec") meta.append(" ", execBadge());
     link.append(element("span", "run-name", name), meta);
     const timestamp = run.started_at || run.queued_at;
     if (Number.isFinite(Date.parse(timestamp))) {
@@ -371,6 +376,7 @@ async function runView(id, signal) {
   const message = $("run-error");
   const label = job.system || id;
   title.textContent = label;
+  if (job.track === "exec") title.append(" ", execBadge());
   $("run-model").textContent = payload.model ? ` · ${payload.model}` : "";
   showMessage($("run-id"), label === id ? "" : id);
   if (payload.run_meta?.spec) {
@@ -422,14 +428,18 @@ async function runView(id, signal) {
       const meta = summary.meta;
       const systemType = meta?.system_type ?? meta?.system_config?.type ?? runMeta?.system_config?.type ??
         meta?.config?.systems?.find((system) => system.name === meta.system)?.type;
-      const toolMean = systemType === "llm_only" ? null : metrics.tool_calls_mean;
+      const toolsAvailable = job.track === "exec" || systemType !== "llm_only";
       const stepsMean = metrics.llm_calls?.mean ?? metrics.llm_calls_mean;
       node.replaceChildren(...[
         ["Benchmark Index", indexScore(metrics.benchmark_index), "score"],
         ["R-VES", indexScore(metrics.r_ves)],
         ["LLM 단계 평균", indexScore(stepsMean)],
-        ["도구 호출 평균", indexScore(toolMean)],
-        ["최대 단계 도달률", percentage(systemType === "llm_only" ? null : metrics.max_steps_hit_rate)],
+        ["도구 호출 평균", indexScore(toolsAvailable ? metrics.tool_calls_mean : null)],
+        ["최대 단계 도달률", percentage(toolsAvailable ? metrics.max_steps_hit_rate : null)],
+        ...(job.track === "exec" ? [
+          ["run_sql 호출 평균", indexScore(metrics.run_sql_calls_mean)],
+          ["run_sql 정책 차단", count(metrics.run_sql_policy_blocks)],
+        ] : []),
       ].map(([label, value, className]) => {
         const stat = element("div");
         stat.append(element("dt", "", label), element("dd", className ? `num ${className}` : "num", value));
@@ -440,12 +450,12 @@ async function runView(id, signal) {
     $("copy-summary").hidden = !reports?.markdown;
     const reportWarning = reports?.html && reports?.markdown ? null : summary?.report_warning ?? job.report_warning;
     const ledgerWarning = summary?.ledger_warning ?? job.ledger_warning;
-    showMessage($("report-warning"), [reportWarning, ledgerWarning].filter(Boolean).join(" "));
+    showMessage($("report-warning"), [reportWarning, ledgerWarning, runMeta?.solver_limits_notice].filter(Boolean).join(" "));
     const leakage = summary?.leakage;
     const affected = new Set(hits.map((hit) => hit.trace_item_id)).size;
     const hitCount = affected ? `문항 ${count(affected)}개` : `일치 ${count(leakage?.hits)}건`;
     showMessage($("run-leakage-warning"), leakage?.hits ?
-      `MCP 응답에서 골든셋 정답 SQL이 발견됐습니다 (${hitCount}). 점수가 부풀려졌을 수 있습니다.` : "");
+      `${job.track === "exec" ? "도구" : "MCP"} 응답에서 골든셋 정답 SQL이 발견됐습니다 (${hitCount}). 점수가 부풀려졌을 수 있습니다.` : "");
     showMessage($("run-truncated-traces"), leakage?.truncated_traces ?
       `잘린 트레이스 ${count(leakage.truncated_traces)}개에 기록되지 않은 SQL이 있을 수 있습니다.` : "");
     $("run-leakage-list").replaceChildren(...hits.map((hit) => {
@@ -766,6 +776,7 @@ function renderLeaderboard(leaders) {
     const row = body.insertRow();
     const name = run.system || run.run_id;
     const system = rowTitle(row, name);
+    if (run.track === "exec") system.append(execBadge());
     if (run.run_id !== name) system.append(element("span", "muted", run.run_id));
     if (run.different_gold) system.append(element("span", "ledger-difference", "골든셋 다름"));
     const metrics = run.overall;
@@ -1047,6 +1058,7 @@ async function compareView(ids, signal) {
     .sort((a, b) => (b.overall.benchmark_index ?? -1) - (a.overall.benchmark_index ?? -1));
   $("compare-count").append("실행 ", element("span", "num", count(leaders.length)), "개 비교");
   const warnings = [];
+  if (data.track_warning) warnings.push(data.track_warning);
   if (data.question_set_mismatch?.mismatch) {
     warnings.push(`실행마다 문항 세트가 다릅니다. 공통 문항은 ${count(data.question_set_mismatch.common_count)}개입니다.`);
   }
@@ -1117,6 +1129,7 @@ async function ledgerView(signal) {
     link.href = runHash(run.run_dir || run.run_id);
     const title = rowTitle(row, "");
     title.append(link);
+    if (run.track === "exec") title.append(execBadge());
     if (run.system && run.system !== run.run_id) title.append(element("span", "muted", run.run_id));
     if (run.prompt_name) title.append(element("span", "muted", run.prompt_name));
     if (run.prompt_leakage_suspected) title.append(leakageBadge());
@@ -1272,6 +1285,16 @@ function populateDetail(item, mark, reason) {
     for (const call of item.trace.tool_calls) {
       const step = element("li");
       step.append(element("strong", "", call.name || "툴 이름 미기록"));
+      if (call.name === "run_sql" && call.status) {
+        const labels = {ok: "실행 성공", error: "실행 오류", policy_block: "정책 차단", budget: "실행 횟수 한도"};
+        const facts = [
+          labels[call.status],
+          Number.isFinite(call.row_count) ? `${count(call.row_count)}행` : "",
+          Number.isFinite(call.elapsed_ms) ? `${score.format(call.elapsed_ms)} ms` : "",
+          call.preview_truncated ? "제한된 미리보기" : "",
+        ].filter(Boolean);
+        step.append(element("p", call.status === "policy_block" ? "error" : "muted", facts.join(" · ")));
+      }
       if (call.arguments != null) step.append(element("pre", "", `인자\n${JSON.stringify(call.arguments, null, 2)}`));
       if (call.result != null) step.append(element("pre", "", `결과\n${call.result}`));
       list.append(step);

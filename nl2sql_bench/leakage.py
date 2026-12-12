@@ -74,7 +74,7 @@ def scan_traces(
 ) -> LeakageScan:
     scan = LeakageScan()
     traces = run_dir / "traces"
-    if system_type == "llm_only" or traces.is_symlink() or not traces.is_dir():
+    if traces.is_symlink() or not traces.is_dir():
         return scan
     try:
         limit = int(trace_limit)

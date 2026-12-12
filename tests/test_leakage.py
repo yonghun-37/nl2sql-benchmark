@@ -21,11 +21,11 @@ def item(qid: str, sql: str) -> GoldenItem:
     return GoldenItem(qid, f"Question {qid}", sql, "demo.test", "easy", {})
 
 
-def trace(run_dir: Path) -> None:
+def trace(run_dir: Path, tool_name: str = "search_metadata") -> None:
     traces = run_dir / "traces"
     traces.mkdir(parents=True)
     (traces / "solver.json").write_text(json.dumps({"id": "solver", "truncated": True, "messages": [
-        {"role": "assistant", "content": _NON_TOOL, "tool_calls": [{"id": "t1", "name": "search_metadata"}]},
+        {"role": "assistant", "content": _NON_TOOL, "tool_calls": [{"id": "t1", "name": tool_name}]},
         {"role": "tool", "tool_call_id": "t1", "content": json.dumps({"description": _TOOL_TEXT})},
         {"role": "tool", "tool_call_id": "t1", "content": "Saved query: SELECT 1"},
         {"role": "user", "content": _NON_TOOL},
@@ -42,7 +42,13 @@ def test_scan_finds_only_long_gold_sql_in_tool_results(tmp_path: Path) -> None:
     assert normalize_sql("SELECT 'a--b', `C` -- line comment\n FROM D;") == "select 'a--b', c from d"
     scan = scan_traces(tmp_path, items)
     assert scan.summary() == {"checked_traces": 1, "hits": 1, "truncated_traces": 1}
-    assert scan_traces(tmp_path, items, system_type="llm_only").summary() == dict.fromkeys(scan.summary(), 0)
+
+
+def test_scan_finds_gold_sql_in_llm_only_run_sql_result(tmp_path: Path) -> None:
+    trace(tmp_path, "run_sql")
+    scan = scan_traces(tmp_path, [item("gold", _GOLD)], system_type="llm_only")
+    assert scan.summary() == {"checked_traces": 1, "hits": 1, "truncated_traces": 1}
+    assert scan.hits[0].tool_name == "run_sql"
 
 
 def test_leakage_is_published_for_all_gold_items(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

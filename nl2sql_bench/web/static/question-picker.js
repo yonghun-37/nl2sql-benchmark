@@ -202,7 +202,7 @@ export function questionPicker({dataset, presets, saved, matrixIDs, getRuns, sig
     if (selection && mode === "ids" && saved && pasted === saved.ids.join(", ")) {
       Object.assign(selection, {preset: saved.preset, rule: saved.rule});
     }
-    onChange(selection, summary, !!result?.unknown_ids.length, result?.clickhouse_warnings);
+    onChange(selection, summary, !!result?.unknown_ids.length, result?.clickhouse_warnings, result?.selected_hosts);
   }
 
   function resolveSoon(delay = 180) {

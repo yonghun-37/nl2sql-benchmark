@@ -11,7 +11,7 @@ LEDGER_NAME = "ledger.jsonl"
 _CSV_FIELDS = (
     "run_id", "run_dir", "finished_at", "system", "model", "prompt_hash", "prompt_name", "prompt_leakage_suspected", "mcp_digest", "dataset_hash",
     "items", "snapshot_id", "benchmark_index", "ci", "ex", "ex_ci_95", "r_ves", "valid_sql_rate",
-    "latency_p50_ms", "tokens", "tool_calls_mean", "reeval",
+    "latency_p50_ms", "tokens", "tool_calls_mean", "track", "run_sql_calls_mean", "run_sql_policy_blocks", "reeval",
 )
 
 
@@ -27,7 +27,8 @@ def ledger_entry(summary: Record, run_meta: Record, run_dir: str, *, reeval: boo
         **{key: meta.get(key) for key in ("run_id", "finished_at", "system", "model", "prompt_hash",
                                         "dataset_hash", "snapshot_id")},
         **{key: overall.get(key) for key in ("items", "benchmark_index", "ex", "ex_ci_95", "r_ves",
-                                           "valid_sql_rate", "tool_calls_mean")},
+                                           "valid_sql_rate", "tool_calls_mean", "run_sql_calls_mean", "run_sql_policy_blocks")},
+        "track": meta.get("track") or run_meta.get("track") or "no_exec",
         "run_dir": run_dir, "mcp_digest": digest, "ci": overall.get("benchmark_index_ci_95"),
         "latency_p50_ms": overall["latency_ms"]["p50"], "tokens": overall["total_tokens"]["sum"],
         "prompt_name": prompt_label(meta),
@@ -64,7 +65,7 @@ def read_ledger(path: Path) -> list[Record]:
                 if not isinstance(row, dict) or not isinstance(row.get("run_id"), str):
                     raise ValueError("Invalid run ledger entry")
                 latest.pop(row["run_id"], None)
-                latest[row["run_id"]] = row
+                latest[row["run_id"]] = {"track": "no_exec", **row}
     except FileNotFoundError:
         return []
     return sorted(reversed(latest.values()), key=lambda row: row.get("finished_at") or "", reverse=True)

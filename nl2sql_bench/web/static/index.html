@@ -160,6 +160,18 @@
       <h2 id="clickhouse-heading">ClickHouse 연결</h2>
       <div id="clickhouse-profiles"></div>
       <p id="clickhouse-status" class="muted" role="status" hidden></p>
+      <section class="solver-account" aria-labelledby="solver-clickhouse-heading">
+        <h3 id="solver-clickhouse-heading">문제 풀이용 계정 (실행 허용 트랙)</h3>
+        <p class="muted">SELECT 권한만 있는 읽기 전용 계정을 쓰세요. 채점용 계정과 분리하세요.</p>
+        <div id="solver-clickhouse-profiles"></div>
+        <p id="solver-clickhouse-status" class="muted" role="status" hidden></p>
+        <div class="actions">
+          <button class="button" id="check-solver-clickhouse" type="button" aria-describedby="solver-clickhouse-check-status" disabled>점검</button>
+        </div>
+        <p id="solver-clickhouse-check-status" class="muted" role="status" hidden></p>
+        <pre id="solver-clickhouse-output" class="ch-output" hidden></pre>
+        <p id="solver-clickhouse-warnings" class="notice error" role="status" hidden></p>
+      </section>
     </section>
     <section class="section" aria-labelledby="prompt-settings-heading">
       <h2 id="prompt-settings-heading">프롬프트 기본값</h2>
@@ -312,6 +324,15 @@
             <dl id="run-spec-summary" class="count-list"></dl>
             <p id="gold-basis" class="muted">정답 기준을 확인하는 중입니다.</p>
             <p id="clickhouse-account-warning" class="notice" role="status" hidden></p>
+            <div class="form-stack">
+              <label class="check-label"><input type="checkbox" id="exec-enabled" aria-describedby="exec-hint" aria-controls="exec-limits" disabled> 실행 허용 트랙 (문제 풀이 AI가 SELECT 실행 가능)</label>
+              <p id="exec-hint" class="hint" role="status" hidden></p>
+              <fieldset class="exec-limits" id="exec-limits" aria-label="실행 허용 트랙 제한" disabled hidden>
+                <label class="field">문항당 SQL 실행 횟수<input type="number" id="exec-max-calls" min="1" step="1" required></label>
+                <label class="field">미리보기 행 수<input type="number" id="exec-preview-rows" min="1" step="1" required></label>
+                <label class="field">쿼리 실행 제한 (초)<input type="number" id="exec-max-time" min="1" step="1" required></label>
+              </fieldset>
+            </div>
             <div>
               <label class="check-label"><input type="checkbox" id="ves-enabled" aria-describedby="ves-hint" checked> 효율(R-VES) 측정</label>
               <p id="ves-hint" class="hint"></p>

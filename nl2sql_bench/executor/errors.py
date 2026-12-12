@@ -111,12 +111,16 @@ def error_details(error: BaseException) -> tuple[str, int | None, str | None]:
     return category, code, name
 
 
-def execution_error(error: BaseException, redact: Pattern[str] | None, ms: float = 0) -> ExecResult:
+def execution_error(
+    error: BaseException, redact: Pattern[str] | None, ms: float = 0, *, first_line: bool = False,
+) -> ExecResult:
     category, code, name = error_details(error)
     message = str(error)
     if message == "Error executing HTTP request" and error.__cause__ is not None:
         message = str(error.__cause__) or message
     message = mask_secrets(message or type(error).__name__, redact=redact)
+    if first_line:
+        message = next(iter(message.splitlines()), "")
     message = " ".join(message.split())
     return ExecResult(
         False, ms=ms, error=f"{category}: {message}"[:500],

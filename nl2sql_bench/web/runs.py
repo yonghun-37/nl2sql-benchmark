@@ -7,7 +7,9 @@ from pathlib import Path
 
 from nl2sql_bench.config import ConfigError, secret_pattern
 from nl2sql_bench.pipeline.evaluate import evaluation_items
-from nl2sql_bench.report.load import QuestionKey, Record, Run, is_scored, load_runs, question_key, run_labels
+from nl2sql_bench.report.load import (
+    TRACK_MISMATCH_WARNING, QuestionKey, Record, Run, is_scored, load_runs, question_key, run_labels,
+)
 from nl2sql_bench.scoring.metrics import order_difficulties
 from nl2sql_bench.scoring.paired import paired_compare
 from nl2sql_bench.settings import string_list
@@ -16,7 +18,7 @@ from nl2sql_bench.web.storage import InvalidRunPath, artifact, mask_run_data, re
 
 METRIC_FIELDS = (
     "benchmark_index", "ex", "ex_ci_95", "valid_sql_rate", "latency_ms", "total_tokens", "mismatch_reasons",
-    "r_ves", "tool_calls_mean", "max_steps_hit_rate",
+    "r_ves", "tool_calls_mean", "max_steps_hit_rate", "run_sql_calls_mean", "run_sql_policy_blocks",
 )
 
 ITEM_FIELDS = (
@@ -103,18 +105,23 @@ def trace_summary(directory: Path, trace_path: object, *, redact: re.Pattern[str
         return None
 
     trace = mask_run_data(mask_run_data(trace, secret_pattern(trace)), redact)
+    sql_calls = {entry["call_id"]: entry for entry in trace.get("run_sql", []) if isinstance(entry, dict)
+                 and isinstance(entry.get("call_id"), str)}
     calls: list[Record] = []
     by_id: dict[str, Record] = {}
     for message in trace.get("messages", []):
         if message.get("role") == "assistant":
             for call in message.get("tool_calls", []):
                 entry = {"name": call.get("name"), "arguments": call.get("arguments"), "result": None}
+                sql_call = sql_calls.get(call.get("id"))
+                if entry["name"] == "run_sql" and sql_call is not None:
+                    entry.update({key: sql_call.get(key) for key in ("status", "row_count", "elapsed_ms", "preview_truncated")})
                 calls.append(entry)
                 by_id[call.get("id")] = entry
         elif message.get("role") == "tool" and (entry := by_id.get(message.get("tool_call_id"))) is not None:
             content = message.get("content")
             if isinstance(content, str):
-                entry["result"] = content[:500]
+                entry["result"] = content[:4000 if entry["name"] == "run_sql" else 500]
     return {"tool_calls": calls}
 
 
@@ -177,6 +184,7 @@ def compare_runs(runs: Sequence[Run], ids: Sequence[str], *, dataset_hash: str |
         "difficulties": order_difficulties(observed, (name for run in runs for name in run.difficulty_order)),
         "matrix": list(matrix.values()),
         "snapshot_mismatch": len({run.meta.get("snapshot_id") for run in runs}) > 1,
+        "track_warning": TRACK_MISMATCH_WARNING if len({run.meta.get("track", "no_exec") for run in runs}) > 1 else None,
         "dataset_mismatch": len({row["dataset_hash"] for row in leaderboard if row["dataset_hash"]}) > 1,
         "question_set_mismatch": {
             "mismatch": any(questions != common for questions in question_sets),

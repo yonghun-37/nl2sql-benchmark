@@ -159,8 +159,11 @@ def create_app(
 
     def job_record(path: Path, summary: Record | None, run_meta: Record | None) -> Record:
         if (job := manager.jobs.get(path.name)) is not None:
-            return job.record()
-        return read_object(artifact(path, "job.json")) or legacy_job(path, summary, run_meta)
+            record = job.record()
+        else:
+            record = read_object(artifact(path, "job.json")) or legacy_job(path, summary, run_meta)
+        track = (run_meta or {}).get("track", (summary or {}).get("meta", {}).get("track"))
+        return {**record, "track": "exec" if track == "exec" else "no_exec"}
 
     def scoped_items(run_meta: Record | None, job: Job | None) -> list[GoldenItem]:
         dataset = dataset_config().dataset
@@ -340,7 +343,7 @@ def create_app(
                     **prepared.metadata(pattern),
                 }
             else:
-                initial = {"run_id": run_id, "system": system}
+                initial = {"run_id": run_id, "system": system, "track": "no_exec"}
                 system_config = next(entry for entry in config.systems if entry.name == system)
                 pattern = secret_pattern([config_values, *store.redaction_sources()])
             if not options.resume:
@@ -484,6 +487,8 @@ def create_app(
                 updates = job.progress[cursor:]
                 cursor += len(updates)
                 current = job.record()
+                if not job.snapshot:
+                    current["track"] = record["track"]
                 for event in updates:
                     yield _frame("progress", render(event))
                 if current["job_status"] != observed:
@@ -502,7 +507,7 @@ def create_app(
     async def events(run_id: str) -> StreamingResponse:
         path = directory(run_id)
         job = manager.jobs.get(run_id)
-        summary, run_meta = read_metadata(path) if job is None else (None, None)
+        summary, run_meta = read_metadata(path) if job is None else (None, read_object(artifact(path, "run_meta.json")))
         return job_stream(
             job, job_record(path, summary, run_meta),
             extras={"predictions": prediction_states(path)}, sources=(summary, run_meta),
@@ -583,7 +588,7 @@ def create_app(
                 raise HTTPException(404, "Question result not found")
         payload = {key: row[key] for key in ITEM_FIELDS if key in row}
         trace = trace_summary(path, row.get("trace_path"),
-                              redact=secret_pattern([config_values, summary, run_meta, row]))
+                              redact=secret_pattern([config_values, summary, run_meta, row, *store.redaction_sources()]))
         return reply({**payload, "trace": trace}, summary, run_meta, row)
 
     def selected_runs(runs: str, *, skip_missing: bool = False) -> list[Path]:

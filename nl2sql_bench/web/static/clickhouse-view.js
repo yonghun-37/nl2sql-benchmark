@@ -1,6 +1,5 @@
 import {$, button, count, element, errorText, field, get, option, post, request, showMessage} from "./ui.js";
 
-const url = "/api/settings/clickhouse";
 const booleanOptions = [["true", "켜짐"], ["false", "꺼짐"]];
 const fields = [
   ["port", "포트", "number"],
@@ -12,22 +11,28 @@ const fields = [
   ["use_env_proxy", "시스템 프록시 사용", booleanOptions],
 ];
 
-export async function clickhouseSettings(signal, focusCheck, afterSave) {
-  const container = $("clickhouse-profiles");
-  const checkAll = $("check-clickhouse");
-  const output = $("clickhouse-output");
-  const status = $("clickhouse-status");
-  const checkStatus = $("clickhouse-check-status");
+export async function clickhouseSettings(signal, focusCheck, afterSave, {solver = false} = {}) {
+  const section = solver ? "solver-clickhouse" : "clickhouse";
+  const url = `/api/settings/${section}`;
+  const container = $(`${section}-profiles`);
+  const checkAll = $(`check-${section}`);
+  const output = $(`${section}-output`);
+  const status = $(`${section}-status`);
+  const checkStatus = $(`${section}-check-status`);
+  const warnings = solver ? $(`${section}-warnings`) : null;
+  const profileFields = solver ? [["host", "접속 호스트", "text"], ...fields] : fields;
   let state;
 
-  async function check(control, result, feedback, host) {
+  async function check(control, result, feedback, host, warningLine = warnings) {
     control.disabled = true;
     showMessage(result);
-    showMessage(feedback, "ClickHouse 연결과 정답 SQL을 점검하는 중입니다.");
+    if (warningLine) showMessage(warningLine);
+    showMessage(feedback, solver ? "풀이용 계정의 연결과 권한을 점검하는 중입니다." : "ClickHouse 연결과 정답 SQL을 점검하는 중입니다.");
     try {
       const report = await post(`${url}/check`, signal, host ? {host} : {});
       if (signal.aborted) return;
       showMessage(result, report.output);
+      if (warningLine) showMessage(warningLine, report.warnings?.join("\n"));
       showMessage(feedback, report.ok ? "점검을 마쳤습니다." :
         report.output ? "점검 결과에서 실패 원인을 확인하세요." : "골든셋에 점검할 호스트가 없습니다.");
     } catch (error) {
@@ -39,14 +44,14 @@ export async function clickhouseSettings(signal, focusCheck, afterSave) {
 
   function profile(host, settings, opened) {
     const details = element("details", "ch-profile");
-    details.name = "clickhouse-profile";
+    details.name = `${section}-profile`;
     details.open = host === opened;
     const heading = element("summary", "", host === null ? "기본 프로필" : `${host} · ${count(settings.count)}문항`);
     if (settings.warning) heading.append(element("span", "ch-warning", settings.warning));
     const form = element("form", "form-stack ch-profile-form");
     const controls = element("div", "ch-fields");
     const inputs = new Map();
-    for (const [key, label, kind] of fields) {
+    for (const [key, label, kind] of profileFields) {
       const input = element(Array.isArray(kind) ? "select" : "input");
       inputs.set(key, input);
       const current = settings.values[key];
@@ -62,12 +67,13 @@ export async function clickhouseSettings(signal, focusCheck, afterSave) {
           input.min = 1;
           input.max = 65535;
         }
-        input.placeholder = key === "password" ? "새 비밀번호 또는 ${VAR}" : String(current);
+        input.placeholder = key === "password" ? "새 비밀번호 또는 ${VAR}" : String(current ?? host ?? "");
         if (key === "password") input.autocomplete = "new-password";
       }
       const row = field(label, input);
       const shown = key === "password" ? (settings.password_set ? "등록됨" : "비어 있음") :
-        Array.isArray(kind) ? kind.find(([value]) => value === String(current))?.[1] ?? String(current) : current;
+        Array.isArray(kind) ? kind.find(([value]) => value === String(current))?.[1] ?? String(current) :
+          current ?? (key === "host" ? host ?? "자동 선택" : "");
       row.append(element("span", "hint", `${shown} · ${source}`));
       controls.append(row);
     }
@@ -84,14 +90,20 @@ export async function clickhouseSettings(signal, focusCheck, afterSave) {
     statusLine.hidden = true;
     const result = element("pre", "ch-output");
     result.hidden = true;
+    const warningLine = solver ? element("p", "notice error") : null;
+    if (warningLine) {
+      warningLine.setAttribute("role", "status");
+      warningLine.hidden = true;
+    }
     if (host !== null) {
-      const connect = button("연결 확인");
-      connect.setAttribute("aria-label", `${host} 연결 확인`);
-      connect.addEventListener("click", () => void check(connect, result, statusLine, host));
+      const connect = button(solver ? "점검" : "연결 확인");
+      connect.setAttribute("aria-label", `${host} ${solver ? "풀이용 계정 점검" : "연결 확인"}`);
+      connect.addEventListener("click", () => void check(connect, result, statusLine, host, warningLine));
       actions.append(connect);
     }
     form.append(controls, field("비밀번호 변경 방식", passwordAction));
     form.append(actions, statusLine, result);
+    if (warningLine) form.append(warningLine);
     details.append(heading, form);
 
     form.addEventListener("submit", async (event) => {

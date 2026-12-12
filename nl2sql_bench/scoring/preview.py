@@ -13,7 +13,7 @@ _ROW_LIMIT = 20
 _CELL_LIMIT = 200
 
 
-def _cell_text(value: object, redact: Pattern[str] | None) -> str | None:
+def preview_cell(value: object, redact: Pattern[str] | None) -> str | None:
     if value is None:
         return None
     text = value.hex() if isinstance(value, bytes) else str(value)
@@ -32,7 +32,7 @@ def _preview(result: ExecResult, indices: Sequence[int], redact: Pattern[str] | 
     return {
         "columns": [redact.sub("***", name) for name in columns] if redact is not None else columns,
         "column_types": [result.column_types[index] if index < len(result.column_types) else None for index in indices],
-        "rows": [[_cell_text(cell, redact) for cell in row] for row in rows],
+        "rows": [[preview_cell(cell, redact) for cell in row] for row in rows],
     }, [tuple(normalize_value(cell, 0) for cell in row) for row in rows]
 
 

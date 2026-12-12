@@ -4,7 +4,7 @@ from importlib.resources import files
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from nl2sql_bench.report.load import QuestionKey, Record, Run, is_scored, question_key, run_labels
+from nl2sql_bench.report.load import TRACK_MISMATCH_WARNING, QuestionKey, Record, Run, is_scored, question_key, run_labels
 from nl2sql_bench.scoring.metrics import order_difficulties
 
 _DATA_MARKER = "__NLB_REPORT_DATA__"
@@ -62,6 +62,7 @@ def build_dashboard(runs: Sequence[Run], out: str | Path) -> Path:
     payload = {
         "runs": [_run_data(run, label, indices) for run, label in zip(runs, run_labels(runs), strict=True)],
         "difficulties": order_difficulties(observed, (name for run in runs for name in run.difficulty_order)),
+        "track_warning": TRACK_MISMATCH_WARNING if len({run.meta.get("track", "no_exec") for run in runs}) > 1 else None,
     }
     data = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     # Prevent the HTML parser from leaving or changing state inside the JSON script.

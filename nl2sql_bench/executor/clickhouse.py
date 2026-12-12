@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from contextlib import closing
 from functools import cache
 from ipaddress import IPv6Address
@@ -81,10 +81,16 @@ def _cache_setting_rejected(exc: BaseException) -> bool:
 
 
 class ClickHouseExecutor:
+    _prepare_query = staticmethod(guard_sql)
+    _require_readonly_in_none = True
+    _execution_errors_first_line = False
+    _stream_all_results = False
+
     def __init__(self, config: ClickHouseConfig, *, secret_sources: object = ()) -> None:
         require_resolved(config.max_execution_time)
         require_resolved(config.max_result_rows)
         self._max_execution_time = int(config.max_execution_time)
+        self._timeout = self._max_execution_time
         self._max_result_rows = int(config.max_result_rows)
         if self._max_execution_time <= 0 or self._max_result_rows <= 0:
             raise ConfigError("ClickHouse execution time and result row limits must be positive")
@@ -113,11 +119,15 @@ class ClickHouseExecutor:
         with self._lock:
             return dict(sorted(self._modes.items()))
 
+    def _endpoint(self, host: str) -> str:
+        return host
+
     def _proxy(self, host: str) -> str | None:
         profile = self._config.profile_for(host)
         require_resolved((profile.use_env_proxy, profile.secure, profile.port))
         if not profile.use_env_proxy:
             return None
+        host = self._endpoint(host)
         if profile.secure and (proxy := check_env_proxy("https", host, profile.port)):
             return proxy if proxy.startswith("http") else f"https://{proxy}"
         return check_env_proxy("http", host, profile.port)
@@ -125,24 +135,31 @@ class ClickHouseExecutor:
     def proxy_in_effect(self, host: str) -> bool:
         return bool(self._proxy(host))
 
+    def _client_options(self) -> dict[str, int]:
+        return {}
+
     def _new_client(self, host: str, *, send: bool) -> Client:
         profile = self._config.profile_for(host)
         require_resolved(profile)
-        if ":" in host:
+        endpoint = self._endpoint(host)
+        if ":" in endpoint:
             try:
-                IPv6Address(host.removeprefix("[").removesuffix("]"))
+                IPv6Address(endpoint.removeprefix("[").removesuffix("]"))
             except ValueError:
                 raise ConnectionError("db_host must contain a host name or IP. Set the port in its profile.") from None
-        if not host or any(character in host for character in "/@?#") or any(character.isspace() for character in host):
+        if not endpoint or any(character in endpoint for character in "/@?#") or any(
+            character.isspace() for character in endpoint
+        ):
             raise ConnectionError("db_host must contain a host name or IP. Set the port in its profile.")
         proxy = self._proxy(host)
-        pool = get_proxy_manager(host, proxy) if proxy else default_pool_manager()
+        pool = get_proxy_manager(endpoint, proxy) if proxy else default_pool_manager()
         client = clickhouse_connect.get_client(
-            host=host, port=profile.port, username=profile.username, password=profile.password,
+            host=endpoint, port=profile.port, username=profile.username, password=profile.password,
             database=profile.database, secure=profile.secure, interface="https" if profile.secure else "http",
             autogenerate_session_id=False,
-            send_receive_timeout=self._max_execution_time, show_clickhouse_errors="scrub",
+            send_receive_timeout=self._timeout, show_clickhouse_errors="scrub",
             pool_mgr=pool if send else _settings_free_pool(pool),
+            **self._client_options(),
         )
         if send:
             try:
@@ -173,7 +190,7 @@ class ClickHouseExecutor:
                 mode = "none" if profile.settings_mode == "none" else "send"
                 self._modes[host] = mode
                 client = self._new_client(host, send=mode == "send")
-                if mode == "none" and not self._readonly(client):
+                if mode == "none" and self._require_readonly_in_none and not self._readonly(client):
                     self._close(client)
                     raise ConfigError("이 계정은 쓰기 가능 계정입니다. settings_mode=none은 읽기 전용 계정에서만 허용됩니다")
                 self._clients[host] = client
@@ -260,15 +277,20 @@ class ClickHouseExecutor:
 
     def _read(
         self, client: Client, host: str, query: str, mode: str, timed: bool, started: float,
-    ) -> tuple[QueryResult, Sequence[Sequence[object]], float]:
-        if mode == "none" and hasattr(client, "query_rows_stream"):
+    ) -> tuple[QueryResult, Sequence[Sequence[object]], int, float]:
+        if (mode == "none" or self._stream_all_results) and hasattr(client, "query_rows_stream"):
             with client.query_rows_stream(query) as stream:
                 result = stream.source
-                rows = list(islice(stream, self._max_result_rows + 1))
-            return result, rows, started
+                rows, count = self._collect_rows(islice(stream, self._max_result_rows + 1))
+            return result, rows, count, started
         result, started = self._query(client, host, query, mode, timed, started)
         with closing(result):
-            return result, result.result_rows, started
+            rows = result.result_rows
+            return result, rows, len(rows), started
+
+    def _collect_rows(self, stream: Iterable[Sequence[object]]) -> tuple[Sequence[Sequence[object]], int]:
+        rows = list(stream)
+        return rows, len(rows)
 
     def execute(self, host: str, sql: str) -> ExecResult:
         with protect_driver_logs(self._redact):
@@ -285,9 +307,9 @@ class ClickHouseExecutor:
             return (perf_counter() - started) * 1000
 
         try:
-            query = guard_sql(sql)
+            query = self._prepare_query(sql)
         except SQLGuardError as exc:
-            return execution_error(exc, self._redact, elapsed_ms())
+            return execution_error(exc, self._redact, elapsed_ms(), first_line=self._execution_errors_first_line)
 
         try:
             mode = "send"
@@ -295,7 +317,7 @@ class ClickHouseExecutor:
                 client, mode = self._client(host)
                 if timed:
                     started = perf_counter()
-                result, rows, started = self._read(client, host, query, mode, timed, started)
+                result, rows, row_count, started = self._read(client, host, query, mode, timed, started)
             except ConfigError:
                 raise
             except Exception as exc:
@@ -304,13 +326,13 @@ class ClickHouseExecutor:
                     raise
                 if timed:
                     started = perf_counter()
-                result, rows, started = self._read(fallback, host, query, "none", timed, started)
+                result, rows, row_count, started = self._read(fallback, host, query, "none", timed, started)
         except ConfigError:
             raise
         except Exception as exc:
-            return execution_error(exc, self._redact, elapsed_ms())
+            return execution_error(exc, self._redact, elapsed_ms(), first_line=self._execution_errors_first_line)
 
-        if len(rows) > self._max_result_rows:
+        if row_count > self._max_result_rows:
             return ExecResult(
                 False, ms=elapsed_ms(), error="too_many_rows: ClickHouse exceeded max_result_rows",
                 error_type="pred_error", error_category="too_many_rows",
@@ -319,4 +341,5 @@ class ClickHouseExecutor:
             True, columns=result.column_names, rows=rows, ms=elapsed_ms(),
             column_types=tuple(column.name for column in result.column_types),
             server_ms=_server_ms(result.summary) if timed else None,
+            row_count=row_count if row_count != len(rows) else None,
         )

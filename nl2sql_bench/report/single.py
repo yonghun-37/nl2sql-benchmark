@@ -87,6 +87,11 @@ def _tables(run: Run) -> list[tuple[str, list[str], list[list[str]]]]:
     ]
     if overall.get("gold_errors"):
         headline.insert(len(score_labels) + 1, ("채점 불가(정답 실행 실패)", str(overall["gold_errors"])))
+    if run.meta["track"] == "exec":
+        headline.extend([
+            ("run_sql 호출 (문항당 평균)", _number(overall.get("run_sql_calls_mean"))),
+            ("run_sql 정책 차단", _text(overall.get("run_sql_policy_blocks"))),
+        ])
     buckets = overall.get("ex_by_tool_calls") or {}
     reasons = overall.get("mismatch_reasons") or {}
     by_tool = overall.get("tool_calls_by_name") or {}
@@ -156,6 +161,11 @@ def build_run_reports(
     run, = load_runs([directory], redaction_sources=redaction_sources)
     run_id = _display(run, run.run_id)
     metadata = _metadata(run)
+    exec_track = run.meta["track"] == "exec"
+    if exec_track:
+        metadata["평가 트랙"] = "실행 허용"
+    if notice := run.meta.get("solver_limits_notice"):
+        metadata["풀이용 실행 제한"] = _display(run, notice)
     label = prompt_label(run.meta)
     if label:
         metadata["프롬프트"] = label
@@ -168,13 +178,14 @@ def build_run_reports(
         leakage_line = f"검사한 트레이스 {leakage['checked_traces']}개"
         if leakage.get("hits"):
             count = len({hit.trace_item_id for hit in read_hits(directory)})
+            source = "도구 응답" if exec_track else "MCP 응답"
             leakage_line = (
-                f"MCP 응답에서 골든셋 정답 SQL이 발견됐습니다 (문항 {count}개). 점수가 부풀려졌을 수 있습니다."
-                if count else f"MCP 응답에서 골든셋 정답 SQL이 발견됐습니다 (일치 {leakage['hits']}건)."
+                f"{source}에서 골든셋 정답 SQL이 발견됐습니다 (문항 {count}개). 점수가 부풀려졌을 수 있습니다."
+                if count else f"{source}에서 골든셋 정답 SQL이 발견됐습니다 (일치 {leakage['hits']}건)."
             )
         if leakage.get("truncated_traces"):
             leakage_line += f" · 잘린 트레이스 {leakage['truncated_traces']}개"
-        metadata["MCP 유출 검사"] = leakage_line
+        metadata["도구 응답 유출 검사" if exec_track else "MCP 유출 검사"] = leakage_line
     prompt_path = directory / "prompt.md"
     disclosure = ""
     if label and prompt_path.is_file() and not prompt_path.is_symlink():
@@ -182,8 +193,9 @@ def build_run_reports(
         disclosure = f'<details><summary>프롬프트 보기</summary><pre>{escape(_display(run, text))}</pre></details>'
     tables = _tables(run)
     labels = "".join(f"<div><dt>{escape(key)}</dt><dd>{escape(value)}</dd></div>" for key, value in metadata.items())
+    badge = ' <span class="track-badge">실행 허용</span>' if exec_track else ""
     html = single_run_page(
-        f'<header><div class="wrap"><h1>{escape(run_id)}</h1><dl class="single-meta">{labels}</dl></div></header>'
+        f'<header><div class="wrap"><h1>{escape(run_id)}{badge}</h1><dl class="single-meta">{labels}</dl></div></header>'
         '<main class="wrap">' + disclosure + "".join(_html_table(*table) for table in tables) + _wrong_items(run) + "</main>"
     )
     markdown = "\n\n".join([

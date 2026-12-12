@@ -4,7 +4,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import AbstractAsyncContextManager, contextmanager, nullcontext
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, contextmanager, nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime
 from math import isfinite
@@ -14,8 +14,10 @@ from time import perf_counter
 from typing import Any, BinaryIO
 from urllib.parse import quote
 
+from nl2sql_bench.ch_settings import require_solver_accounts
 from nl2sql_bench.config import Config, ConfigError, SystemConfig, mask_secrets, require_resolved, secret_pattern
 from nl2sql_bench.dataset import filter_items, read_dataset, same_dataset_fields
+from nl2sql_bench.executor.solver_sql import SolverClickHouseExecutor, SolverSQL
 from nl2sql_bench.pipeline.locking import acquire_prediction_lock
 from nl2sql_bench.prompts import (
     PromptStore, PromptTemplate, has_leakage, lint_prompt, prompt_identity, read_prompt,
@@ -86,6 +88,9 @@ def _locked_predictions(path: Path, *, resume: bool) -> Iterator[BinaryIO]:
 
 
 def _resume_run_meta(current: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
+    current = {"track": "no_exec", **current}
+    if isinstance(current.get("spec"), dict):
+        current["spec"] = {"track": "no_exec", **current["spec"]}
     mutable = {"filters", "hidden_tools", "mcp_tools_hash", "mcp_servers", "mcp_allowed_tools",
                "prompt_leakage_suspected", "dataset_field_map"}
     if "prompt" not in current:
@@ -263,7 +268,12 @@ async def generate(
     if prepared is not None and [item.id for item in selected] != prepared.spec.questions.ids:
         raise GenerationError("The selected questions changed after submission. Resolve the question set again.")
     store = settings_store or SettingsStore(DEFAULT_SETTINGS_PATH, None)
-    redact = secret_pattern([asdict(config), asdict(system_config), *store.redaction_sources()])
+    solver_profile = prepared.solver_clickhouse if prepared else None
+    secret_sources = [asdict(config), asdict(system_config), *store.redaction_sources()]
+    if solver_profile is not None:
+        require_solver_accounts(solver_profile, (item.db_host for item in selected))
+        secret_sources.append(asdict(solver_profile))
+    redact = secret_pattern(secret_sources)
     run_dir = Path(runs_dir) / run_id
     try:
         run_dir.mkdir(parents=True, exist_ok=resume or reserved_run_dir)
@@ -281,7 +291,18 @@ async def generate(
         system_config = replace(original, prompt=template.ref)
         system_config._prompt_text = template.text
         system_config._reference_date = prompt_fields["reference_date"]
-        async with (system_factory or build_system)(system_config) as system:
+        limits = prepared.spec.exec_limits if prepared else None
+        async with AsyncExitStack() as stack:
+            solver = None
+            if solver_profile is not None and limits is not None:
+                executor = SolverClickHouseExecutor(solver_profile, limits, secret_sources=secret_sources)
+                solver = SolverSQL(executor, limits, redact, concurrency=concurrency)
+                stack.callback(solver.close)
+            if solver is not None and system_factory is None:
+                context = build_system(system_config, solver=solver)
+            else:
+                context = (system_factory or build_system)(system_config)
+            system = await stack.enter_async_context(context)
             snapshot = _system_snapshot(original, redact)
             if template.version is not None:
                 snapshot["prompt"] = template.ref
@@ -292,6 +313,7 @@ async def generate(
                 **prompt_fields, "schema_hash": system.schema_hash,
                 "dataset_hash": dataset.digest,
                 "dataset_field_map": config.dataset.field_map,
+                "track": "no_exec",
                 "filters": {"limit": limit, "difficulty": difficulty, "ids": list(ids) if ids is not None else None},
             }
             if isinstance(system, LLMMCPSystem):
@@ -316,10 +338,20 @@ async def generate(
                 _write_json(path, metadata)
             (run_dir / "traces").mkdir(exist_ok=True)
             pending = [item for item in selected if item.id not in completed]
-            await _generate_pending(
-                system, pending, output, run_dir, concurrency, item_timeout, trace_limit, redact,
-                on_progress, already_done=len(selected) - len(pending),
-            )
+            try:
+                await _generate_pending(
+                    system, pending, output, run_dir, concurrency, item_timeout, trace_limit, redact,
+                    on_progress, already_done=len(selected) - len(pending),
+                )
+            finally:
+                if solver is not None:
+                    observed_modes = await asyncio.to_thread(solver.effective_modes)
+                    modes = {**metadata.get("solver_clickhouse_settings_modes", {}),
+                             **mask_secrets(observed_modes, redact=redact, redact_keys=True)}
+                    metadata["solver_clickhouse_settings_modes"] = modes
+                    if "none" in modes.values():
+                        metadata["solver_limits_notice"] = "settings_mode=none인 호스트는 서버 계정의 실행 제한을 사용합니다."
+                    _write_json(path, metadata)
     return run_dir
 
 
@@ -340,6 +372,8 @@ async def _generate_pending(
             if trace.stop_reason is None:
                 trace.stop_reason = {"ok": "submitted", "no_sql": "no_sql"}.get(prediction.status, "error")
             trace_record = mask_secrets(asdict(trace), redact=redact)
+            if not trace.run_sql:
+                del trace_record["run_sql"]
             counts: Counter[str] = Counter()
             for name, count in trace.tool_calls_by_name.items():
                 counts[mask_secrets(name, redact=redact)] += count
@@ -367,6 +401,8 @@ async def _generate_pending(
             }
             if counts:
                 record["tool_calls_by_name"] = dict(counts)
+            if trace.run_sql:
+                record["run_sql_policy_blocks"] = sum(entry.status == "policy_block" for entry in trace.run_sql)
             output.write((json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n").encode(
                 "utf-8", errors="backslashreplace",
             ))
