@@ -40,7 +40,7 @@ def _results(runs: Sequence[Run], include_previews: bool) -> Iterator[Record]:
     for run in runs:
         for row in run.results.values():
             fields = row if include_previews else {
-                key: value for key, value in row.items() if key not in {"gold_preview", "pred_preview"}
+                key: value for key, value in row.items() if key not in {"gold_preview", "pred_preview", "judge_pred_preview"}
             }
             masked = mask_secrets({**fields, "run_id": run.run_id, "system": run.system},
                                   label_maps={"tool_calls_by_name"})

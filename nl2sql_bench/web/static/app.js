@@ -151,6 +151,9 @@ async function refreshSetupNotices(signal) {
 
 function progressLabel(job, progress) {
   if (job.job_status !== "running") return statusNames[job.job_status] || job.job_status;
+  if (progress?.phase === "judge" || (job.phase === "judge" && !progress)) {
+    return progress?.total ? `LLM 판정 ${count(progress.done)}/${count(progress.total)}` : "LLM 판정 중";
+  }
   if (!progress?.total) return "진행 중 0%";
   const phase = progress.phase === "evaluate" ? "채점 중" : "생성 중";
   return `${phase} ${Math.round(100 * progress.done / progress.total)}%`;
@@ -371,6 +374,9 @@ async function runView(id, signal) {
   const sheet = $("run-sheet");
   const countsLine = $("run-counts");
   const action = $("run-action");
+  const judgeAction = $("start-judge");
+  const judgeFilter = $("judge-filter");
+  let judgeAvailable = false;
   const remove = $("delete-run");
   const connection = $("connection");
   const message = $("run-error");
@@ -420,7 +426,7 @@ async function runView(id, signal) {
     }
   });
 
-  function showEvaluation({summary, reports, job, run_meta: runMeta, leakage_hits: hits = []}) {
+  function showEvaluation({summary, reports, job, judge, run_meta: runMeta, leakage_hits: hits = []}) {
     const metrics = summary?.metrics?.overall;
     const node = $("run-metrics");
     node.hidden = !metrics;
@@ -432,6 +438,7 @@ async function runView(id, signal) {
       const stepsMean = metrics.llm_calls?.mean ?? metrics.llm_calls_mean;
       node.replaceChildren(...[
         ["Benchmark Index", indexScore(metrics.benchmark_index), "score"],
+        ["공식 EX", percentage(metrics.ex)],
         ["R-VES", indexScore(metrics.r_ves)],
         ["LLM 단계 평균", indexScore(stepsMean)],
         ["도구 호출 평균", indexScore(toolsAvailable ? metrics.tool_calls_mean : null)],
@@ -443,6 +450,29 @@ async function runView(id, signal) {
       ].map(([label, value, className]) => {
         const stat = element("div");
         stat.append(element("dt", "", label), element("dd", className ? `num ${className}` : "num", value));
+        return stat;
+      }));
+    }
+    judgeAvailable = !!judge?.available;
+    judgeAction.hidden = !summary;
+    $("judge-settings-link").hidden = !summary || judgeAvailable;
+    showMessage($("run-judge-warning"), judge?.warning);
+    const auxiliary = $("run-judge-metrics");
+    const judged = judge?.metrics;
+    auxiliary.hidden = !judged;
+    $("judge-filter-label").hidden = !judged;
+    if (!judged) judgeFilter.checked = false;
+    if (judged) {
+      const stats = [
+        ["EX (LLM 판정 반영) · 보조", percentage(judged.ex_judge)],
+        ["EX (검토 반영) · 보조", percentage(judged.ex_review)],
+        ...(judged.reviewed_count ? [["판정·검토 일치 · 보조",
+          `${count(judged.judge_agreement_count)}/${count(judged.reviewed_count)} (${percentage(judged.judge_agreement)})`]] : []),
+        ["판정 비용", `${count(judged.judge_calls)}회 · ${count(judged.judge_tokens)}토큰`],
+      ];
+      auxiliary.replaceChildren(...stats.map(([label, value]) => {
+        const stat = element("div");
+        stat.append(element("dt", "", label), element("dd", "num", value));
         return stat;
       }));
     }
@@ -491,6 +521,7 @@ async function runView(id, signal) {
     }
     Object.assign(entry, {
       mark, reason, graded, gold: cell.gold_error_category, pred: cell.pred_error_category,
+      judge: cell.judge_verdict,
     });
   }
 
@@ -577,17 +608,22 @@ async function runView(id, signal) {
 
   function applyFailureFilter(summary) {
     for (const entry of entries.values()) {
-      entry.button.hidden = !!failureFilter && entry[failureFilter.side] !== failureFilter.category;
+      entry.button.hidden = (!!failureFilter && entry[failureFilter.side] !== failureFilter.category)
+        || (judgeFilter.checked && entry.judge !== "equivalent");
     }
     for (const band of sheet.querySelectorAll(".sheet-band")) {
       band.hidden = !band.querySelector(".bubble:not([hidden])");
     }
     releaseKeyboard();
     releaseKeyboard = keyboardGrid(sheet, () => wrappedRows(sheet));
+    showMessage($("judge-filter-empty"), judgeFilter.checked && !sheet.querySelector(".bubble:not([hidden])")
+      ? "필터에 해당하는 문항이 없습니다." : "");
     renderExecutionErrors(summary);
   }
 
-  renderExecutionErrors(payload.summary);
+  let displayedSummary = payload.summary;
+  judgeFilter.addEventListener("change", () => applyFailureFilter(displayedSummary));
+  renderExecutionErrors(displayedSummary);
 
   function renderRun() {
     const isActive = active(job.job_status);
@@ -608,6 +644,7 @@ async function runView(id, signal) {
     action.textContent = isActive ? "취소" : "다시 채점";
     action.disabled = cancelling && isActive;
     remove.disabled = isActive;
+    judgeAction.disabled = isActive || !judgeAvailable;
     if (job.error) showMessage(message, errorText(job.error, "실행 설정을 확인한 뒤 새 평가에서 다시 시작하세요."));
     countsLine.replaceChildren(
       element("strong", "num", `${count(totals.graded)}/${count(entries.size)}`),
@@ -622,7 +659,7 @@ async function runView(id, signal) {
 
   function applyProgress(event, animate) {
     progress = event;
-    updateItem(event.id, event, event.phase === "evaluate", animate);
+    if (event.phase !== "judge") updateItem(event.id, event, event.phase === "evaluate", animate);
   }
 
   async function settle(record) {
@@ -638,6 +675,7 @@ async function runView(id, signal) {
       if (signal.aborted) return;
       hasPredictions = fresh.sheet.has_predictions;
       showEvaluation(fresh);
+      displayedSummary = fresh.summary;
       if (fresh.summary) {
         const scopeChanged = fresh.sheet.items.length !== entries.size || fresh.sheet.items.some(
           (item) => entries.get(item.id)?.difficulty !== (item.difficulty || "기타"),
@@ -690,6 +728,34 @@ async function runView(id, signal) {
     }
   });
 
+  judgeAction.addEventListener("click", async () => {
+    judgeAction.disabled = true;
+    showMessage(message);
+    try {
+      await post(`${endpoint}/judge`, signal);
+      if (!signal.aborted) {
+        main.focus({preventScroll: true});
+        void showRoute();
+        void refreshRuns();
+      }
+    } catch (error) {
+      if (!signal.aborted) {
+        renderRun();
+        showMessage(message, errorText(error, "판정 모델 설정을 확인하세요."));
+      }
+    }
+  });
+
+  document.addEventListener("nlb:review-saved", async ({detail: reviewedRun}) => {
+    if (reviewedRun !== id) return;
+    try {
+      const fresh = await get(endpoint, signal);
+      if (!signal.aborted) showEvaluation(fresh);
+    } catch (error) {
+      if (!signal.aborted) showMessage(message, errorText(error, "페이지를 새로고침해 보조 지표를 확인하세요."));
+    }
+  }, {signal});
+
   remove.addEventListener("click", async () => {
     if (!window.confirm(`‘${label}’ 실행 기록을 삭제할까요? runs/.trash로 옮겨집니다.`)) return;
     remove.disabled = true;
@@ -713,9 +779,11 @@ async function runView(id, signal) {
   signal.addEventListener("abort", () => source.close(), {once: true});
   source.addEventListener("snapshot", ({data}) => {
     const snapshot = JSON.parse(data);
-    if (!payload.summary || active(payload.job.job_status)) {
+    if (!payload.summary || (active(payload.job.job_status) && payload.job.phase !== "judge")) {
       for (const prediction of snapshot.predictions) updateItem(prediction.id, prediction, false);
       for (const previous of snapshot.progress) applyProgress(previous, false);
+    } else {
+      progress = snapshot.progress.at(-1);
     }
     if (active(snapshot.job_status)) {
       showMessage(connection);
@@ -1253,11 +1321,58 @@ function previewTable(title, preview) {
   return section;
 }
 
-function populateDetail(item, mark, reason) {
+function judgePanel(item, view) {
+  const section = element("section", "judge-panel");
+  const heading = element("h3", "", "LLM 판정 (보조)");
+  const labels = {equivalent: "같은 답", different: "다른 답", unclear: "판단 보류"};
+  const label = labels[item.judge.verdict];
+  const summary = element("p", "detail-verdict", item.judge.historical ? `검토 당시 판정 · ${label}` : label);
+  const reason = element("p", "", item.judge.reason);
+  const actions = element("div", "actions");
+  const status = element("p", "inline-result");
+  status.setAttribute("role", "status");
+  const decisions = [["accept", "정답 인정"], ["keep_incorrect", "오답 유지"]];
+  const buttons = decisions.map(([, title]) => button(title));
+  function selected(review) {
+    buttons.forEach((control, index) =>
+      control.setAttribute("aria-pressed", String(review?.decision === decisions[index][0])));
+    const label = decisions.find(([decision]) => decision === review?.decision)?.[1];
+    showMessage(status, label ? `검토 결정 · ${label}` : "");
+  }
+  selected(item.review);
+  const {signal} = view.controller;
+  buttons.forEach((control, index) => {
+    control.addEventListener("click", async () => {
+      buttons.forEach((control) => { control.disabled = true; });
+      try {
+        const response = await request(`${runURL(view.runID)}/review`, {method: "PUT", signal, json: {
+          id: item.id, decision: decisions[index][0], judge_verdict: item.judge.verdict,
+        }});
+        const result = await response.json();
+        if (signal.aborted) return;
+        selected(result.review);
+        if (result.report_warning) status.textContent += ` · ${result.report_warning}`;
+        document.dispatchEvent(new CustomEvent("nlb:review-saved", {detail: view.runID}));
+      } catch (error) {
+        if (!signal.aborted) showMessage(status, errorText(error, "판정 결과를 다시 확인하세요."));
+      } finally {
+        buttons.forEach((control) => { control.disabled = false; });
+      }
+    });
+    actions.append(control);
+  });
+  section.append(heading, summary);
+  if (item.judge.reason) section.append(reason);
+  section.append(actions, status);
+  return section;
+}
+
+function populateDetail(item, mark, reason, view) {
   const body = $("detail-body");
   const context = [item.difficulty, item.db_host].filter(Boolean).join(" · ");
   body.replaceChildren(element("p", "muted", context), element("h3", "", item.question || "문항 상세"),
     element("p", "detail-verdict", verdict(mark, reason)));
+  if (item.judge) body.append(judgePanel(item, view));
   const gold = item.gold_sql || "";
   const pred = item.pred_sql || "";
   const [left, right] = changedTokens(gold, pred);
@@ -1331,7 +1446,7 @@ async function loadDetail(view) {
     const marked = Object.hasOwn(item, "ex");
     const mark = marked ? markFor(item) : entry.mark;
     const reason = marked ? reasonFor(item) : entry.reason;
-    populateDetail(item, mark, reason);
+    populateDetail(item, mark, reason, view);
   } catch (error) {
     if (!signal.aborted) {
       $("detail-body").replaceChildren(element("p", "message error",

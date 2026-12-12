@@ -26,7 +26,8 @@ from nl2sql_bench.report.ledger import LEDGER_NAME, append_ledger, ledger_entry
 from nl2sql_bench.report.single import build_run_reports
 from nl2sql_bench.scoring.compare import compare_with_alignment, row_order_matters
 from nl2sql_bench.scoring.metrics import STOP_REASONS, UNGRADED_REASONS, compute_metrics
-from nl2sql_bench.scoring.preview import result_previews
+from nl2sql_bench.scoring.judge import RESULT_MISMATCHES
+from nl2sql_bench.scoring.preview import result_preview, result_previews
 from nl2sql_bench.scoring.sql_norm import em_norm
 from nl2sql_bench.scoring.ves import measure_ves
 from nl2sql_bench.types import ExecResult, GoldenItem
@@ -140,6 +141,10 @@ def _score(
     gold_preview, pred_preview = result_previews(
         gold, pred, alignment, float(scoring.float_tol), ordered=ordered, matched=ex, redact=redact,
     )
+    judge_preview = (
+        {"judge_pred_preview": result_preview(pred, redact)}
+        if reason in RESULT_MISMATCHES and alignment is not None else {}
+    )
     if gold.ok and status == "no_sql":
         reason = "no_sql"
     efficiency = {}
@@ -152,14 +157,14 @@ def _score(
     if not gold.ok and gold.error_type != "gold_missing":
         gold = replace(gold, error_type="gold_error")
     return {
-        **prediction,
+        **{key: value for key, value in prediction.items() if key != "judge_pred_preview"},
         "id": item.id, "run_id": run_id, "system": system,
         "difficulty": item.difficulty, "db_host": item.db_host, "question": item.question,
         "gold_sql": item.gold_sql, "pred_sql": pred_sql, "status": status,
         "gold_exec": _exec_summary(gold), "pred_exec": _exec_summary(pred), "gold_from": gold_from,
         "gold_preview": gold_preview, "pred_preview": pred_preview,
         "ex": ex, "valid_sql": pred.ok, "em_norm": exact_match, "mismatch_reason": reason,
-        **efficiency,
+        **judge_preview, **efficiency,
     }
 
 
@@ -252,7 +257,7 @@ def _write_outputs(
         with (stage / "results.jsonl").open("w", encoding="utf-8") as output:
             for row in results:
                 safe = mask_secrets(row, label_maps={"tool_calls_by_name"})
-                for key in ("gold_sql", "pred_sql", "question", "error", "ves"):
+                for key in ("gold_sql", "pred_sql", "question", "error", "ves", "judge_pred_preview"):
                     if key in safe:
                         safe[key] = mask_secrets(safe[key], redact=redact)
                 for side in ("gold_exec", "pred_exec"):

@@ -25,5 +25,6 @@ NL2SQL 시스템을 ClickHouse 골든셋으로 평가하고 결과를 파일로 
 - 웹 설정에서 골든셋 경로와 필드 매핑을 확인하고 저장할 수 있다. 웹과 CLI가 같은 우선순위를 적용해 작업마다 파일을 다시 읽는다. `nlb dataset show`로 유효한 파일을 확인하고 웹이나 `nlb dataset pin-ids`로 줄 번호 기반 ID를 고정할 수 있다. `nlb serve`는 빈 설정으로 시작해 미설정 항목을 안내한다. [티켓 23 구현 기록](specs/golden-path-setting/result.md), [티켓 24 구현 기록](specs/paired-compare/result.md)
 - 웹과 `nlb compare`는 공통 채점 문항의 EX 차이, McNemar p값, 부트스트랩 95% 구간을 계산한다. 평가 뒤 저장된 도구 응답에서 골든셋 정답 SQL을 검사하며 웹 답안지와 실행 보고서에 결과를 표시한다. [티켓 24 구현 기록](specs/paired-compare/result.md)
 - 공식 평가는 실행 미허용 트랙이 기본이다. 웹에서 실행 허용을 선택하면 LLM 단독 및 MCP 풀이가 별도의 ClickHouse 계정으로 제한된 `run_sql`을 사용할 수 있다. 도구 응답도 유출 검사에 포함하며, 트랙과 호출 지표를 기록하고 혼합 트랙 비교에 경고를 표시한다. [티켓 25 구현 기록 및 화면](specs/exec-track/result.md)
+- 선택적 LLM 판정은 내부 게이트웨이 모델로 정상 실행 결과가 다른 문항을 검토한다. 판정 및 사람 검토 EX, 일치율과 비용을 보조 지표로 기록한다. 공식 점수와 순위는 실행 비교에 따른다. [티켓 26 구현 기록 및 화면](specs/llm-judge/result.md)
 - 실행 화면에서 단일 실행을 삭제하거나 사이드바에서 여러 실행을 선택해 삭제할 수 있다. 대기·진행 중인 작업은 삭제 대상에서 제외한다. 삭제한 폴더는 `runs/.trash/`에 보관하며 원래 위치로 옮겨 복원할 수 있다. 웹 기록은 실행 폴더가 있는 항목을 표시한다. [티켓 21·22 구현 기록](specs/delete-runs/result.md)
 - 로컬 검증 명령과 구현 세부 사항은 [티켓 01 구현 기록](specs/project-skeleton/result.md)에 있다.

@@ -85,6 +85,15 @@ def _tables(run: Run) -> list[tuple[str, list[str], list[list[str]]]]:
         ("도구 호출 (평균 / p50 / p90)", _distribution(overall.get("tool_calls"), legacy_mean=overall.get("tool_calls_mean"))),
         ("최대 단계 도달률", _percent(overall.get("max_steps_hit_rate"))),
     ]
+    if judge := run.judge_metrics:
+        headline.extend([
+            ("EX (LLM 판정 반영, 보조)", _percent(judge["ex_judge"])),
+            ("EX (검토 반영, 보조)", _percent(judge["ex_review"])),
+            ("판정 비용 (호출 / 토큰)", f"{judge['judge_calls']:,} / {judge['judge_tokens']:,}"),
+        ])
+        if judge["reviewed_count"]:
+            agreement = f"{judge['judge_agreement_count']}/{judge['reviewed_count']} ({_percent(judge['judge_agreement'])})"
+            headline.append(("판정·검토 일치 (보조)", agreement))
     if overall.get("gold_errors"):
         headline.insert(len(score_labels) + 1, ("채점 불가(정답 실행 실패)", str(overall["gold_errors"])))
     if run.meta["track"] == "exec":

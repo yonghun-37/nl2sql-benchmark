@@ -131,6 +131,16 @@ nlb report --runs runs/compare-a runs/compare-b --out reports/comparison.html
 
 상단 테마 버튼을 누르면 **시스템 → 라이트 → 다크** 순서로 바뀐다. 선택은 브라우저에 저장되며, 기본값인 **시스템**과 `nlb report`의 오프라인 HTML은 운영체제 테마를 따른다.
 
+### LLM 보조 판정과 검토
+
+모델 연결을 **내부 게이트웨이**로 지정한 뒤 **설정 → LLM 판정 (보조)**에서 판정 모델, 미리보기 행 수, 실행당 최대 문항을 선택한다. 결과 데이터 일부가 판정 모델로 전달된다. 자동 판정은 기본으로 꺼져 있으며 새 평가의 확인 단계에서 실행별로 선택할 수 있다.
+
+채점이 끝난 실행에서 **LLM 판정 실행**을 누른다. **LLM 판정: 같은 답**으로 후보를 좁히고 문항 상세에서 **정답 인정** 또는 **오답 유지**를 선택한다. 실행 화면, 단일 실행 보고서와 원장 CSV에서 보조 EX를 확인할 수 있다. 공식 EX와 비교 순위는 원래 실행 결과를 사용한다.
+
+```bash
+nlb judge runs/<id> [--model CONN/MODEL] [--limit N]
+```
+
 ### 웹에서 골든셋 편집
 
 **골든셋** 탭에서 설정된 JSONL의 문항을 검색하고 난이도·DB 호스트로 좁힐 수 있다. `/`로 검색, ↑/↓와 Enter로 문항을 선택한다. 문항을 열면 정답 SQL, 스냅샷 결과의 앞 20행, 문항별 평가 기록을 확인할 수 있다.
@@ -266,6 +276,7 @@ nlb ch-check --config configs/local.yaml --host 192.0.2.10 --sample 1
 | `nlb report-run` | `RUN_DIR` | 기존 채점 결과로 `report.html`과 `report.md`를 재생성한다. |
 | `nlb compare` | `RUN_A RUN_B [--seed N] [--json]` | 두 실행의 짝 비교 통계와 한 실행만 맞힌 문항 ID를 출력한다. |
 | `nlb leak-scan` | `RUN_DIR [--config PATH] [--settings PATH]` | 저장된 MCP 도구 응답을 설정된 전체 골든셋과 대조한다. |
+| `nlb judge` | `RUN_DIR [--model ID] [--limit N] [--settings PATH]` | 저장된 실행 결과에 LLM 보조 판정을 수행한다. |
 | `nlb ledger` | `[--runs-dir DIR] [--csv PATH]` | 완료된 평가의 실행별 최신 기록을 표나 CSV로 출력한다. |
 | `nlb export` | `--runs DIR [DIR ...] --format FORMAT --out PATH` `[--include-previews]` | `xlsx`, `csv`, `jsonl` 중 지정한 형식으로 내보낸다. CSV는 `_results.csv`와 `_summary.csv`를 생성한다. |
 | `nlb gold snapshot` | `--config PATH` `[--ids ID1,ID2 또는 --preset NAME]` `[--settings PATH]` | 정답을 두 번씩 실행해 스냅샷을 만들고 활성화한다. |

@@ -151,6 +151,34 @@ def test_preview_limits_and_export_opt_in(config: Config, tmp_path: Path) -> Non
                 assert ("gold_preview.rows" in results.read_text()) is include
 
 
+def test_judge_preview_uses_execution_order_and_ignores_external_preview(config: Config, tmp_path: Path) -> None:
+    from nl2sql_bench.report.export import export_runs
+    from nl2sql_bench.report.load import load_runs
+
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "predictions.jsonl").write_text(json.dumps({
+        "id": "q1", "pred_sql": "SELECT 2", "judge_pred_preview": {"rows": [["injected"]]},
+    }) + "\n", encoding="utf-8")
+    gold = ExecResult(True, ("key",), [(1,), (2,)])
+    predictions = [
+        ExecResult(True, ("key",), [(2,), (1,), (3,)]),
+        ExecResult(True, ("left", "right"), [(1, 2)]),
+    ]
+    for pred in predictions:
+        evaluate(config, run, FakeExecutor({"SELECT 1": gold, "SELECT 2": pred}))
+        row = json.loads((run / "results.jsonl").read_text())
+        assert "injected" not in json.dumps(row)
+        if row["mismatch_reason"] == "row_count":
+            assert row["pred_preview"]["rows"][0] == ["1"]
+            assert row["judge_pred_preview"]["rows"][0] == ["2"]
+            output, = export_runs(load_runs([run]), "jsonl", tmp_path / "export.jsonl")
+            assert "judge_pred_preview" not in output.read_text()
+        else:
+            assert row["mismatch_reason"] == "column_count"
+            assert "judge_pred_preview" not in row
+
+
 def test_snapshot_row_warnings_limits_and_cancel(config: Config, tmp_path: Path) -> None:
     from nl2sql_bench.gold.snapshot import SnapshotCancelled, create_snapshot, load_current
 

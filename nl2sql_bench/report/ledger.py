@@ -4,14 +4,18 @@ import json
 from pathlib import Path
 
 from nl2sql_bench.pipeline.locking import acquire_file_lock, repair_jsonl_tail
-from nl2sql_bench.report.load import Record, mcp_metadata, prompt_label
+from nl2sql_bench.report.load import Record, load_runs, mcp_metadata, prompt_label
+from nl2sql_bench.scoring.judge import JUDGE_FILE, REVIEW_FILE
 
 
 LEDGER_NAME = "ledger.jsonl"
+_AUX_FIELDS = ("ex_judge", "ex_review", "judge_agreement_count", "reviewed_count", "judge_agreement",
+               "judge_calls", "judge_tokens")
 _CSV_FIELDS = (
     "run_id", "run_dir", "finished_at", "system", "model", "prompt_hash", "prompt_name", "prompt_leakage_suspected", "mcp_digest", "dataset_hash",
     "items", "snapshot_id", "benchmark_index", "ci", "ex", "ex_ci_95", "r_ves", "valid_sql_rate",
     "latency_p50_ms", "tokens", "tool_calls_mean", "track", "run_sql_calls_mean", "run_sql_policy_blocks", "reeval",
+    *_AUX_FIELDS,
 )
 
 
@@ -71,7 +75,20 @@ def read_ledger(path: Path) -> list[Record]:
     return sorted(reversed(latest.values()), key=lambda row: row.get("finished_at") or "", reverse=True)
 
 
-def write_ledger_csv(rows: list[Record], path: Path) -> None:
+def write_ledger_csv(rows: list[Record], path: Path, *, runs_dir: Path | None = None) -> None:
+    def with_auxiliary(row: Record) -> Record:
+        name = row.get("run_dir") or row["run_id"]
+        if runs_dir is None or not isinstance(name, str) or Path(name).name != name or name in {"", ".", ".."}:
+            return row
+        directory = runs_dir / name
+        if directory.is_symlink() or not any((directory / file).is_file() for file in (JUDGE_FILE, REVIEW_FILE)):
+            return row
+        try:
+            run, = load_runs([directory])
+        except FileNotFoundError:
+            return row
+        return {**row, **{key: (run.judge_metrics or {}).get(key) for key in _AUX_FIELDS}}
+
     def cell(value: object) -> object:
         if isinstance(value, (dict, list)):
             return json.dumps(value, ensure_ascii=False)
@@ -83,4 +100,6 @@ def write_ledger_csv(rows: list[Record], path: Path) -> None:
     with path.open("w", encoding="utf-8", newline="") as output:
         writer = csv.writer(output)
         writer.writerow(_CSV_FIELDS)
-        writer.writerows([cell(row.get(key)) for key in _CSV_FIELDS] for row in rows)
+        for row in rows:
+            updated = with_auxiliary(row)
+            writer.writerow([cell(updated.get(key)) for key in _CSV_FIELDS])

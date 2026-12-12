@@ -75,13 +75,15 @@ def prediction_states(directory: Path) -> list[Record]:
     ]
 
 
-def result_states(directory: Path) -> list[Record]:
+def result_states(directory: Path, judgments: dict[str, Record] | None = None) -> list[Record]:
     fields = ("id", "difficulty", "status", "ex", "mismatch_reason")
     states = []
     for row in _rows(directory, "results.jsonl"):
         if not isinstance(row.get("id"), str):
             continue
         state = {key: row.get(key) for key in fields}
+        if judgments is not None and row["id"] in judgments:
+            state["judge_verdict"] = judgments[row["id"]]["verdict"]
         for side in ("gold", "pred"):
             execution = row.get(f"{side}_exec")
             if isinstance(execution, dict) and (category := execution.get("error_category")):

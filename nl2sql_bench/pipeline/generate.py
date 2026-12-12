@@ -18,6 +18,7 @@ from nl2sql_bench.ch_settings import require_solver_accounts
 from nl2sql_bench.config import Config, ConfigError, SystemConfig, mask_secrets, require_resolved, secret_pattern
 from nl2sql_bench.dataset import filter_items, read_dataset, same_dataset_fields
 from nl2sql_bench.executor.solver_sql import SolverClickHouseExecutor, SolverSQL
+from nl2sql_bench.judge_settings import read_judge_settings
 from nl2sql_bench.pipeline.locking import acquire_prediction_lock
 from nl2sql_bench.prompts import (
     PromptStore, PromptTemplate, has_leakage, lint_prompt, prompt_identity, read_prompt,
@@ -268,6 +269,7 @@ async def generate(
     if prepared is not None and [item.id for item in selected] != prepared.spec.questions.ids:
         raise GenerationError("The selected questions changed after submission. Resolve the question set again.")
     store = settings_store or SettingsStore(DEFAULT_SETTINGS_PATH, None)
+    judge = read_judge_settings(store) if not (resume or reserved_run_dir) else None
     solver_profile = prepared.solver_clickhouse if prepared else None
     secret_sources = [asdict(config), asdict(system_config), *store.redaction_sources()]
     if solver_profile is not None:
@@ -316,6 +318,10 @@ async def generate(
                 "track": "no_exec",
                 "filters": {"limit": limit, "difficulty": difficulty, "ids": list(ids) if ids is not None else None},
             }
+            if "judge" in current:
+                metadata["judge"] = current["judge"]
+            elif judge is not None and judge.enabled:
+                metadata["judge"] = asdict(judge)
             if isinstance(system, LLMMCPSystem):
                 metadata["hidden_tools"] = mask_secrets(system.hidden_tools, redact=redact)
                 metadata["mcp_tools_hash"] = system.mcp_tools_hash

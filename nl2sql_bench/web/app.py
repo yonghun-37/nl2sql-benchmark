@@ -25,15 +25,18 @@ from nl2sql_bench.dataset_settings import effective_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor, Executor
 from nl2sql_bench.gold.editor import DatasetConflict, GoldenEditor, ItemNotFound
 from nl2sql_bench.gold.snapshot import DEFAULT_SNAPSHOTS_DIR, SnapshotError, load_current, verify_snapshot
+from nl2sql_bench.judge_settings import judge_entry, judge_status, read_judge_settings
 from nl2sql_bench.leakage import read_hits
 from nl2sql_bench.mcp_client import MCPError
 from nl2sql_bench.pipeline.evaluate import evaluation_items
 from nl2sql_bench.pipeline.generate import SystemFactory, pin_prompt
+from nl2sql_bench.pipeline.judge import SAME_MODEL_WARNING, JudgeBusy, ReviewConflict, review_item
 from nl2sql_bench.prompts import PromptStore, read_prompt
 from nl2sql_bench.report.export import export_runs
 from nl2sql_bench.report.ledger import LEDGER_NAME, read_ledger
-from nl2sql_bench.report.load import Record
+from nl2sql_bench.report.load import Record, load_runs
 from nl2sql_bench.run_spec import benchmark_items, prepare_run
+from nl2sql_bench.scoring.judge import JUDGE_FILE, REVIEW_FILE, item_judgment, read_records
 from nl2sql_bench.scoring.metrics import order_difficulties
 from nl2sql_bench.settings import DEFAULT_SETTINGS_PATH, SettingsEntryNotFound, SettingsStore
 from nl2sql_bench.types import GoldenItem
@@ -147,8 +150,13 @@ def create_app(
     def current_report(path: Path, filename: str) -> Path | None:
         report = artifact(path, filename)
         results = artifact(path, "results.jsonl")
-        if report.is_file() and results.is_file() and report.stat().st_mtime_ns >= results.stat().st_mtime_ns:
-            return report
+        if report.is_file() and results.is_file():
+            updated = [results.stat().st_mtime_ns]
+            for name in (JUDGE_FILE, REVIEW_FILE):
+                if (sidecar := artifact(path, name)).is_file():
+                    updated.append(sidecar.stat().st_mtime_ns)
+            if report.stat().st_mtime_ns >= max(updated):
+                return report
         return None
 
     def has_report(path: Path, filename: str) -> bool:
@@ -290,11 +298,13 @@ def create_app(
     @app.post("/api/runs")
     async def start_run(body: dict[str, Any]) -> JSONResponse:
         ves_enabled = body.get("ves_enabled")
+        if "judge_enabled" in body and type(body["judge_enabled"]) is not bool:
+            raise HTTPException(422, "judge_enabled must be a boolean")
         if "ves_enabled" in body and type(ves_enabled) is not bool:
             raise HTTPException(422, "ves_enabled must be a boolean")
         effective = dataset_config()
         if "spec" in body:
-            if body.keys() - {"spec", "run_name", "run_id", "ves_enabled"}:
+            if body.keys() - {"spec", "run_name", "run_id", "ves_enabled", "judge_enabled"}:
                 raise HTTPException(422, "Submit either a run spec or a configured system")
             try:
                 prepared = await prepare_run(effective, store, body["spec"], body.get("run_name"))
@@ -326,9 +336,14 @@ def create_app(
         path = run_path(root, run_id)
         if (job := manager.jobs.get(run_id)) is not None and job.status in ACTIVE:
             raise HTTPException(409, "Run already has an active job")
+        judge = None
         if options.resume:
             directory(run_id)
         else:
+            defaults = read_judge_settings(store)
+            if body.get("judge_enabled", defaults.enabled):
+                judge = replace(defaults, enabled=True)
+                judge_entry(store.load(), judge)
             try:
                 path.mkdir()
             except FileExistsError:
@@ -346,6 +361,8 @@ def create_app(
                 initial = {"run_id": run_id, "system": system, "track": "no_exec"}
                 system_config = next(entry for entry in config.systems if entry.name == system)
                 pattern = secret_pattern([config_values, *store.redaction_sources()])
+            if judge is not None:
+                initial["judge"] = asdict(judge)
             if not options.resume:
                 pin_prompt(
                     prepared.system if prepared is not None else system_config, store, items,
@@ -396,6 +413,33 @@ def create_app(
         job = manager.enqueue(path, system, None)
         return reply({"run_id": run_id, "job_status": job.status}, status_code=202)
 
+    @app.post("/api/runs/{run_id}/judge")
+    async def start_judge(run_id: str) -> JSONResponse:
+        path = directory(run_id)
+        if (job := manager.jobs.get(run_id)) is not None and job.status in ACTIVE:
+            raise HTTPException(409, "Run already has an active job")
+        summary, run_meta = read_metadata(path)
+        if summary is None or not artifact(path, "results.jsonl").is_file():
+            raise HTTPException(409, "채점을 끝낸 실행에서 LLM 판정을 실행하세요.")
+        options = read_judge_settings(store)
+        judge_entry(store.load(), options)
+        job = manager.enqueue(path, job_record(path, summary, run_meta).get("system"), None, judge=options)
+        return reply({"run_id": run_id, "job_status": job.status}, status_code=202)
+
+    @app.put("/api/runs/{run_id}/review")
+    async def save_review(run_id: str, body: Record) -> JSONResponse:
+        path = directory(run_id)
+        if (job := manager.jobs.get(run_id)) is not None and job.status in ACTIVE:
+            raise HTTPException(409, "Run already has an active job")
+        qid, decision, verdict = (body.get(key) for key in ("id", "decision", "judge_verdict"))
+        if not all(isinstance(value, str) and value for value in (qid, decision, verdict)):
+            raise HTTPException(422, "Invalid review")
+        try:
+            result = review_item(path, qid, decision, verdict, redaction_sources=[config_values, *store.redaction_sources()])
+        except (JudgeBusy, ReviewConflict) as exc:
+            raise HTTPException(409, str(exc)) from None
+        return reply(result)
+
     @app.get("/api/runs/{run_id}")
     async def detail(run_id: str, sheet: bool = False) -> JSONResponse:
         path = directory(run_id)
@@ -412,12 +456,25 @@ def create_app(
             "summary": summary, "run_meta": run_meta, "job": record, "model": model,
             "reports": {"html": has_report(path, "report.html"), "markdown": has_report(path, "report.md")},
         }
+        judgments = None
+        if summary is not None:
+            try:
+                judge_ui = judge_status(store.read())
+            except FileNotFoundError:
+                judge_ui = judge_status({"connections": []})
+            judgments = read_records(path, JUDGE_FILE)
+            reviews = read_records(path, REVIEW_FILE)
+            metrics = load_runs([path])[0].judge_metrics if judgments is not None or reviews is not None else None
+            warning = record.get("judge_warning")
+            if judge_ui["available"] and model == judge_ui["model_id"] and warning != SAME_MODEL_WARNING:
+                warning = " ".join(filter(None, (warning, SAME_MODEL_WARNING)))
+            payload["judge"] = {"available": judge_ui["available"], "warning": warning, "metrics": metrics}
         if (summary or {}).get("leakage", {}).get("hits"):
             payload["leakage_hits"] = [asdict(hit) for hit in read_hits(path)]
         if sheet:
             configured_order = config.scoring.difficulty_weights
-            if summary is not None and record["job_status"] not in ACTIVE:
-                rows = result_states(path)
+            if summary is not None and (record["job_status"] not in ACTIVE or record.get("phase") == "judge"):
+                rows = result_states(path, judgments)
                 saved_order = summary.get("meta", {}).get("difficulty_order")
                 if isinstance(saved_order, list):
                     configured_order = saved_order
@@ -569,7 +626,7 @@ def create_app(
         path = directory(run_id)
         summary, run_meta = read_metadata(path)
         job = manager.jobs.get(run_id)
-        in_progress = live and job is not None and job.status in ACTIVE
+        in_progress = live and job is not None and job.status in ACTIVE and not job.judging
         row = None if in_progress else read_item(path, "results.jsonl", qid)
         if row is None:
             row = read_item(path, "predictions.jsonl", qid)
@@ -587,6 +644,11 @@ def create_app(
             if row is None:
                 raise HTTPException(404, "Question result not found")
         payload = {key: row[key] for key in ITEM_FIELDS if key in row}
+        if not in_progress:
+            judgment = (read_records(path, JUDGE_FILE) or {}).get(qid)
+            review = (read_records(path, REVIEW_FILE) or {}).get(qid)
+            if shown := item_judgment(judgment, review):
+                payload.update(judge=shown, review=review)
         trace = trace_summary(path, row.get("trace_path"),
                               redact=secret_pattern([config_values, summary, run_meta, row, *store.redaction_sources()]))
         return reply({**payload, "trace": trace}, summary, run_meta, row)

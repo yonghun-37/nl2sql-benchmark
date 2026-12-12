@@ -14,9 +14,11 @@ from nl2sql_bench.executor.clickhouse import ClickHouseExecutor, Executor
 from nl2sql_bench.gold.snapshot import (
     DEFAULT_SNAPSHOTS_DIR, SnapshotCancelled, SnapshotError, create_snapshot, refresh_snapshot,
 )
+from nl2sql_bench.judge_settings import JudgeSettings
 from nl2sql_bench.mcp_client import MCPError
 from nl2sql_bench.pipeline.evaluate import EvaluationCancelled, EvaluationError, evaluate
 from nl2sql_bench.pipeline.generate import GenerationError, SystemFactory, generate
+from nl2sql_bench.pipeline.judge import JudgeBusy, pinned_judge, run_judge
 from nl2sql_bench.report.load import Record
 from nl2sql_bench.run_spec import PreparedRun
 from nl2sql_bench.settings import SettingsStore
@@ -58,7 +60,10 @@ class Job:
     progress: list[Record] = field(default_factory=list)
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     cancel_requested: Event = field(default_factory=Event)
-    generation_task: asyncio.Task[Path] | None = None
+    active_task: asyncio.Task[Path | Record] | None = None
+    judge: JudgeSettings | None = None
+    judging: bool = False
+    judge_warning: str | None = None
     snapshot: bool = False
     refresh_ids: list[str] | None = None
     snapshot_dataset_hash: str | None = None
@@ -74,6 +79,8 @@ class Job:
             **({"report_warning": self.report_warning} if self.report_warning else {}),
             **({"ledger_warning": self.ledger_warning} if self.ledger_warning else {}),
             **({"ves_enabled": self.ves_enabled} if self.ves_enabled is not None else {}),
+            **({"phase": "judge"} if self.judging else {}),
+            **({"judge_warning": self.judge_warning} if self.judge_warning else {}),
         }
 
     def notify(self) -> None:
@@ -136,7 +143,10 @@ class JobManager:
         if self._worker is not None:
             await self._worker
 
-    def enqueue(self, directory: Path, system: str | None, generation: GenerationOptions | None) -> Job:
+    def enqueue(
+        self, directory: Path, system: str | None, generation: GenerationOptions | None, *,
+        judge: JudgeSettings | None = None,
+    ) -> Job:
         ves_enabled = generation.ves_enabled if generation is not None else None
         if ves_enabled is None and (generation is None or generation.resume):
             for filename in ("run_meta.json", "job.json"):
@@ -144,7 +154,7 @@ class JobManager:
                 if type(previous.get("ves_enabled")) is bool:
                     ves_enabled = previous["ves_enabled"]
                     break
-        job = Job(directory, system, generation, ves_enabled=ves_enabled)
+        job = Job(directory, system, generation, ves_enabled=ves_enabled, judge=judge, judging=judge is not None)
         write_job(directory, mask_secrets(job.record(), redact=self.redact))
         self.jobs[directory.name] = job
         self._queue.put_nowait(job)
@@ -171,8 +181,8 @@ class JobManager:
         job.cancel_requested.set()
         if job.status == "queued":
             self._finish(job, status)
-        elif job.generation_task is not None:
-            job.generation_task.cancel()
+        elif job.active_task is not None:
+            job.active_task.cancel()
 
     def _finish(self, job: Job, status: JobStatus, error: str | None = None) -> None:
         job.status = status
@@ -226,11 +236,13 @@ class JobManager:
                         )
 
                 await asyncio.to_thread(snapshot)
+            elif job.judge is not None:
+                await self._run_judge(job, job.judge)
             else:
                 await self._run_evaluation(job, progress)
         except (asyncio.CancelledError, EvaluationCancelled, SnapshotCancelled):
             self._finish(job, "interrupted" if self._stopping else "cancelled")
-        except (ConfigError, EvaluationError, GenerationError, MCPError, SnapshotError) as exc:
+        except (ConfigError, EvaluationError, GenerationError, JudgeBusy, MCPError, SnapshotError) as exc:
             detail = mask_secrets(str(exc), redact=self.redact)
             if options is not None and options.prepared is not None:
                 detail = mask_secrets(detail, redact=secret_pattern(asdict(options.prepared.system)))
@@ -248,16 +260,16 @@ class JobManager:
             assert job.system is not None
             for name in ("run_meta.json", "prompt.md", "predictions.jsonl", "traces"):
                 artifact(job.directory, name)
-            job.generation_task = asyncio.create_task(generate(
+            job.active_task = asyncio.create_task(generate(
                 self.dataset_config(), job.system, run_id=job.directory.name, runs_dir=self.runs_dir,
                 resume=options.resume, limit=options.limit, difficulty=options.difficulty, ids=options.ids,
                 on_progress=job.add_progress, system_factory=self.system_factory, reserved_run_dir=True,
                 prepared=options.prepared, settings_store=self.settings_store,
             ))
             try:
-                await job.generation_task
+                await job.active_task
             finally:
-                job.generation_task = None
+                job.active_task = None
 
         if job.cancel_requested.is_set():
             raise EvaluationCancelled
@@ -278,3 +290,26 @@ class JobManager:
         job.system = summary["meta"]["system"] or job.system
         job.report_warning = summary.get("report_warning")
         job.ledger_warning = summary.get("ledger_warning")
+        judge = pinned_judge(read_object(artifact(job.directory, "run_meta.json")))
+        if judge.enabled and not job.cancel_requested.is_set():
+            try:
+                await self._run_judge(job, judge)
+            except (ValueError, OSError):
+                job.judge_warning = "LLM 판정에 실패했습니다. 판정 모델과 실행 파일을 확인하세요."
+
+    async def _run_judge(self, job: Job, options: JudgeSettings) -> None:
+        assert self.settings_store is not None
+        job.judging = True
+
+        def warn(message: str) -> None:
+            job.judge_warning = message
+
+        task = asyncio.create_task(run_judge(
+            job.directory, self.settings_store, options, on_progress=job.add_progress, on_warning=warn,
+        ))
+        job.active_task = task
+        try:
+            result = await task
+            job.report_warning = result["report_warning"]
+        finally:
+            job.active_task = None

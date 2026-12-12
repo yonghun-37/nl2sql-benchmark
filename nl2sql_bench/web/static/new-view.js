@@ -433,12 +433,13 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
     rerun ? get(`/api/runs/${encodeURIComponent(rerun)}/spec?include_scoring=true`, signal) : null,
     get("/api/gold", signal).catch(() => null),
     get("/api/settings/solver-clickhouse", signal).catch(() => null),
+    get("/api/settings/judge", signal),
   ]).catch((error) => {
     if (signal.aborted || blockForDataset(error)) return null;
     throw error;
   });
   if (!data || signal.aborted) return;
-  const [connections, servers, defaults, prompts, presets, saved, initialGold, solverConfig] = data;
+  const [connections, servers, defaults, prompts, presets, saved, initialGold, solverConfig, judge] = data;
   $("setup-summary").textContent = `골든셋 ${count(setup.dataset.total)}문항`;
   if (rerun) showMessage($("rerun-context"), `실행 ‘${rerun}’의 저장된 평가 설정을 불러왔습니다.`);
 
@@ -448,6 +449,10 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
   const maxSteps = $("max-steps");
   const timeout = $("item-timeout");
   const ves = $("ves-enabled");
+  const judgeEnabled = $("judge-enabled");
+  judgeEnabled.disabled = !judge.available;
+  judgeEnabled.checked = judge.available && judge.enabled;
+  judgeEnabled.addEventListener("change", updateSummary);
   const exec = $("exec-enabled");
   const limits = $("exec-limits");
   const solverHosts = new Set(Object.entries(solverConfig?.hosts ?? {})
@@ -520,6 +525,16 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
       return row;
     }));
     $("gold-basis").textContent = goldBasis();
+    const judgeHint = $("new-judge-hint");
+    if (judge.available) {
+      judgeHint.textContent = judgeEnabled.checked && judge.model_id === model?.model_id
+        ? `판정 모델 ${judge.model_id}이(가) 풀이 모델과 같습니다.`
+        : `판정 모델 ${judge.model_id}`;
+    } else {
+      const link = element("a", "", "설정에서 판정 모델 선택");
+      link.href = "#/settings?section=judge-settings";
+      judgeHint.replaceChildren(link);
+    }
     showMessage($("clickhouse-account-warning"), Object.entries(clickhouseWarnings)
       .map(([host, warning]) => `${host} · ${warning}`).join("\n"));
     limits.hidden = limits.disabled = !exec.checked;
@@ -608,7 +623,7 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
       mcp, prompt: promptPickerState.value(), max_steps: maxSteps.valueAsNumber,
       item_timeout_s: timeout.valueAsNumber, questions,
     };
-    const body = {spec, ves_enabled: ves.checked};
+    const body = {spec, ves_enabled: ves.checked, judge_enabled: judgeEnabled.checked};
     if (exec.checked) {
       spec.track = "exec";
       spec.exec_limits = {...saved?.exec_limits, ...Object.fromEntries(

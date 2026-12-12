@@ -9,7 +9,7 @@ from nl2sql_bench.types import ExecResult
 type Preview = dict[str, Any]
 type _Row = tuple[Hashable, ...]
 
-_ROW_LIMIT = 20
+PREVIEW_ROW_LIMIT = 20
 _CELL_LIMIT = 200
 
 
@@ -27,7 +27,7 @@ def preview_cell(value: object, redact: Pattern[str] | None) -> str | None:
 def _preview(result: ExecResult, indices: Sequence[int], redact: Pattern[str] | None) -> tuple[Preview | None, list[_Row]]:
     if not result.ok:
         return None, []
-    rows = [tuple(row[index] for index in indices) for row in result.rows[:_ROW_LIMIT]]
+    rows = [tuple(row[index] for index in indices) for row in result.rows[:PREVIEW_ROW_LIMIT]]
     columns = [result.columns[index] for index in indices]
     return {
         "columns": [redact.sub("***", name) for name in columns] if redact is not None else columns,

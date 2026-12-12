@@ -44,7 +44,7 @@ def _arguments(raw: str) -> dict[str, Any]:
 class OpenAICompatClient:
     """Use the Chat Completions API on the configured LiteLLM proxy."""
 
-    def __init__(self, config: LLMConfig) -> None:
+    def __init__(self, config: LLMConfig, *, retry: bool = True) -> None:
         require_resolved(config)
         api_key = normalize_secret(config.api_key, bearer=False) if config.api_key is not None else ""
         if not config.base_url or (not api_key and not config.api_key_optional):
@@ -54,6 +54,7 @@ class OpenAICompatClient:
         if config.extra.keys() & {"model", "messages", "tools", "temperature", "stream"}:
             raise ConfigError("llm.extra cannot override model, messages, tools, temperature, or stream")
         self._config = config
+        self._max_attempts = _MAX_ATTEMPTS if retry else 1
         headers = {
             "Authorization" if key.lower() == "authorization" else key: value
             for key, value in config.headers.items()
@@ -89,7 +90,7 @@ class OpenAICompatClient:
             }}
             for tool in tools or ()
         ]
-        for attempt in range(1, _MAX_ATTEMPTS + 1):
+        for attempt in range(1, self._max_attempts + 1):
             try:
                 completion = await self._client.chat.completions.create(
                     model=self._config.model, messages=payload,
@@ -100,10 +101,10 @@ class OpenAICompatClient:
                 )
                 break
             except APIStatusError as exc:
-                if attempt == _MAX_ATTEMPTS or not (exc.status_code == 429 or 500 <= exc.status_code < 600):
+                if attempt == self._max_attempts or not (exc.status_code == 429 or 500 <= exc.status_code < 600):
                     raise
             except APIConnectionError:
-                if attempt == _MAX_ATTEMPTS:
+                if attempt == self._max_attempts:
                     raise
             await sleep(2 ** (attempt - 1))
 

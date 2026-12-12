@@ -15,6 +15,7 @@ from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
 from nl2sql_bench.executor.diagnostics import check_clickhouse
 from nl2sql_bench.executor.solver_sql import ExecLimits, SolverClickHouseExecutor
 from nl2sql_bench.gold.editor import GoldenEditor, required_text
+from nl2sql_bench.judge_settings import edit_judge_settings, judge_status
 from nl2sql_bench.mcp_client import MCPError
 from nl2sql_bench.mcp_registry import discover, server_config
 from nl2sql_bench.model_registry import ModelRegistry
@@ -183,6 +184,14 @@ def settings_routes(
     registry_routes("connections", "connections")
     registry_routes("mcp", "mcp_servers")
 
+    @router.get("/settings/judge")
+    def get_judge_settings() -> JSONResponse:
+        return reply(judge_status(store.load()))
+
+    @router.put("/settings/judge")
+    def put_judge_settings(body: Record) -> JSONResponse:
+        return reply(edit_judge_settings(store, body))
+
     @router.get("/settings/defaults")
     def get_defaults() -> JSONResponse:
         defaults = store.load()["defaults"]
@@ -216,9 +225,9 @@ def settings_routes(
         return reply(result, *store.redaction_sources(settings))
 
     @router.get("/models")
-    async def model_list(refresh: bool = False) -> JSONResponse:
+    async def model_list(refresh: bool = False, internal: bool = False) -> JSONResponse:
         settings = store.load()
-        enabled = [entry for entry in settings["connections"] if entry["enabled"]]
+        enabled = [entry for entry in settings["connections"] if entry["enabled"] and (not internal or entry["internal"])]
         catalogs = await asyncio.gather(*(models.models(entry, refresh=refresh) for entry in enabled))
         return reply({"connections": [
             {"id": entry["id"], "name": entry["name"], **catalog}

@@ -6,6 +6,7 @@ from re import Pattern
 from typing import Any, NoReturn
 
 from nl2sql_bench.config import mask_secrets, secret_pattern
+from nl2sql_bench.scoring.judge import read_auxiliary_metrics
 from nl2sql_bench.scoring.metrics import UNGRADED_REASONS, compute_efficiency, order_difficulties
 
 type Record = dict[str, Any]
@@ -24,6 +25,8 @@ class Run:
     by_db_host: dict[str, Record] = field(default_factory=dict)
     report_meta: Record = field(default_factory=dict)
     report_redact: Pattern[str] | None = field(default=None, repr=False)
+
+    judge_metrics: Record | None = None
 
     @property
     def run_id(self) -> str:
@@ -203,6 +206,7 @@ def _load_run(directory: Path, redaction_sources: Sequence[object]) -> Run:
     return Run(
         mask_secrets(meta, redact=redact), system_config, overall, by_difficulty, results,
         difficulty_order, by_db_host, mask_secrets(report_meta, redact=redact, label_maps={"servers"}), redact,
+        read_auxiliary_metrics(directory, list(results.values())),
     )
 
 

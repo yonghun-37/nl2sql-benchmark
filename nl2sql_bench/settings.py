@@ -24,7 +24,7 @@ DEFAULTS = {
 }
 _CONNECTION = {
     "name": "", "base_url": "", "api_key": "", "enabled": True, "model_ids": [],
-    "prefix_id": "", "headers": {}, "use_env_proxy": True,
+    "prefix_id": "", "headers": {}, "use_env_proxy": True, "internal": False,
 }
 _SERVER = {
     "name": "", "url": "", "auth": "none", "token": "", "enabled": True,

@@ -149,6 +149,24 @@
       </div>
       <div id="settings-connections"></div>
     </section>
+    <section class="section" aria-labelledby="judge-settings-heading">
+      <h2 id="judge-settings-heading">LLM 판정 (보조)</h2>
+      <p id="judge-data-hint" class="muted">결과 데이터 일부가 판정 모델로 전달됩니다. 내부 게이트웨이의 모델만 선택할 수 있습니다.</p>
+      <form class="form-stack" id="judge-settings-form">
+        <label class="field">판정 모델<select id="judge-model" aria-describedby="judge-data-hint"></select></label>
+        <div class="split-fields">
+          <label class="field">결과당 미리보기 행 수<input id="judge-preview-rows" type="number" min="1" max="20" step="1" required></label>
+          <label class="field">실행당 최대 판정 문항<input id="judge-max-items" type="number" min="1" step="1" required></label>
+        </div>
+        <label class="check-label"><input id="judge-default-enabled" type="checkbox"> 새 평가가 끝나면 자동 판정</label>
+        <div class="actions">
+          <button class="button primary" type="submit" id="save-judge-settings">판정 설정 저장</button>
+          <button class="button" type="button" id="refresh-judge-models">모델 목록 새로고침</button>
+        </div>
+        <p id="judge-model-status" class="muted" role="status" hidden></p>
+        <p id="judge-settings-status" class="inline-result" role="status" hidden></p>
+      </form>
+    </section>
     <section class="section" aria-labelledby="mcp-heading">
       <div class="section-heading">
         <h2 id="mcp-heading">MCP 서버</h2>
@@ -337,6 +355,10 @@
               <label class="check-label"><input type="checkbox" id="ves-enabled" aria-describedby="ves-hint" checked> 효율(R-VES) 측정</label>
               <p id="ves-hint" class="hint"></p>
             </div>
+            <div>
+              <label class="check-label"><input type="checkbox" id="judge-enabled" aria-describedby="new-judge-hint" disabled> LLM 판정 (보조)</label>
+              <p id="new-judge-hint" class="hint"></p>
+            </div>
             <p id="form-error" class="notice error" role="alert" tabindex="-1" hidden></p>
             <div class="form-actions"><button class="button primary" id="start-run" type="submit" disabled>평가 시작</button></div>
           </div>
@@ -355,9 +377,11 @@
         <pre class="prompt-preview" id="run-prompt-text"></pre>
       </details>
       <dl id="run-metrics" class="run-metrics" aria-label="평가 지표" hidden></dl>
+      <dl id="run-judge-metrics" class="run-metrics judge-metrics muted" aria-label="보조 평가 지표" hidden></dl>
       <div class="actions run-spec-actions">
         <a class="button" id="run-report" target="_blank" rel="noopener">보고서</a>
         <button class="button" id="copy-summary" type="button">요약 복사</button>
+        <button class="button" id="start-judge" type="button" hidden>LLM 판정 실행</button>
         <button class="button" id="delete-run" type="button" disabled>삭제</button>
         <span class="muted" id="copy-status" role="status" hidden></span>
       </div>
@@ -365,6 +389,8 @@
     </header>
     <p id="run-error" class="message error" role="alert" hidden></p>
     <p id="report-warning" class="notice" role="status" hidden></p>
+    <p id="run-judge-warning" class="notice" role="status" hidden></p>
+    <p id="judge-settings-link" class="muted" hidden><a href="#/settings?section=judge-settings">설정에서 판정 모델 선택</a></p>
     <div id="run-leakage" class="notice" hidden>
       <p id="run-leakage-warning" class="error" role="status" hidden></p>
       <p id="run-truncated-traces" class="muted" hidden></p>
@@ -379,6 +405,10 @@
         <h2 id="sheet-heading">답안지</h2>
         <ul id="run-legend" class="legend" aria-label="채점 기호"></ul>
       </div>
+      <label id="judge-filter-label" class="check-label judge-filter" hidden>
+        <input id="judge-filter" type="checkbox" aria-controls="run-sheet"> LLM 판정: 같은 답
+      </label>
+      <p id="judge-filter-empty" class="muted" role="status" hidden></p>
       <div id="run-execution-errors" class="form-stack run-execution-errors" hidden></div>
       <div id="run-sheet" class="run-sheet" role="group" aria-labelledby="sheet-heading"></div>
       <div class="sheet-footer">

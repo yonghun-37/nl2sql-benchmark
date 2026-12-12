@@ -181,6 +181,7 @@ nlb compare    RUN_A RUN_B [--seed N] [--json]
 nlb leak-scan  RUN_DIR [--config cfg.yaml] [--settings PATH]
 nlb report     --runs runs/* --out reports/dashboard.html
 nlb report-run runs/<id>
+nlb judge RUN_DIR [--model ID] [--limit N]
 nlb ledger     [--runs-dir runs] [--csv reports/ledger.csv]
 nlb prompts    list | show REF | export REF -o FILE | import FILE --name NAME --kind KIND | lint REF_OR_FILE
 nlb export     --runs runs/* --format xlsx --out reports/raw.xlsx
@@ -473,3 +474,11 @@ MCP 서버:
 - 설정 탭에 "정답 스냅샷" 섹션: 활성 스냅샷(생성 시각, 문항 수, 실패·경고 수), **스냅샷 만들기**(작업 대기열로 실행, 진행률 표시), **데이터 고정 여부 확인**(verify), 경고 문항 목록(사유별).
 - 현재 골든셋과 활성 스냅샷의 파일 경로나 해시가 다르면 설정에 **골든셋 다름**을 표시한다.
 - 새 평가 확인 단계에 "정답 기준: 스냅샷 2026-12-11 09:03 (118/120문항)" 표시. 스냅샷이 없으면 "정답 쿼리를 매번 실행합니다. 설정에서 스냅샷을 만들면 채점이 빨라집니다."
+
+
+## 15. 보조 LLM 판정과 검토
+
+- 기본값은 꺼짐이다. 자동 옵션을 선택한 새 실행은 채점 결과를 저장한 뒤 별도 판정 작업을 실행한다. 기존 실행은 웹의 **LLM 판정 실행** 또는 `nlb judge`에서 지정한다. 모델 레지스트리의 사용 중인 내부 게이트웨이 연결만 사용할 수 있다. 풀이와 판정 모델 ID가 같으면 안내한다.
+- 양쪽 SQL 실행이 성공했고 비교 결과가 `row_count`, `column_count`, `order`, `values` 중 하나인 EX 오답만 보낸다. 질문, 기준일, SQL, 비교 사유와 원래 결과 순서의 미리보기, 컬럼 이름·타입, 전체 행 수를 사용한다. 미리보기 기본값은 10행이고 저장된 결과의 범위에서 1–20행을 선택한다. 실행당 기본 상한은 200문항이다.
+- 버전이 있는 고정 프롬프트와 온도 0을 쓴다. JSON 판정이 올바르지 않으면 `unclear`로 기록한다. 전송 오류는 한 번 재시도한다. 완료 시 `judge.jsonl`을 교체하고 취소 시 기존 파일을 보존한다. `review.jsonl`은 문항별 최신 검토 결정과 당시 판정을 보관한다. 재채점 이전 판정과 검토는 현재 평가의 집계에서 제외한다.
+- 공식 EX의 채점 분모에 대해 `equivalent` 문항 또는 사람이 정답으로 인정한 문항을 각각 더해 보조 EX를 구한다. 검토 일치는 검토 당시 판정이 같은 답을 제안했는지와 사람이 정답을 인정했는지를 비교한다. 보조 EX와 비용은 실행 화면, 단일 실행 보고서, 원장 CSV에 표시한다. 순위는 공식 지표를 사용한다.

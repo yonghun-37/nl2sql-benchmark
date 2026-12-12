@@ -23,10 +23,12 @@ from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
 from nl2sql_bench.executor.diagnostics import check_clickhouse
 from nl2sql_bench.gold.editor import GoldenEditor
 from nl2sql_bench.gold.snapshot import create_snapshot, load_current, verify_snapshot
+from nl2sql_bench.judge_settings import JudgeSettings, read_judge_settings, select_cli_model
 from nl2sql_bench.leakage import scan_traces
 from nl2sql_bench.mcp_client import filter_tools, open_mcp
 from nl2sql_bench.pipeline.evaluate import evaluate
 from nl2sql_bench.pipeline.generate import generate
+from nl2sql_bench.pipeline.judge import pinned_judge, run_judge
 from nl2sql_bench.prompts import KINDS, PromptStore, lint_prompt, read_prompt, reference_date, write_prompt
 from nl2sql_bench.pipeline.locking import acquire_prediction_lock
 from nl2sql_bench.questions import preset_list, question_presets, resolve_questions
@@ -74,6 +76,12 @@ def _build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--config", required=True)
     evaluate.add_argument("--run", required=True)
     evaluate.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
+
+    judge = commands.add_parser("judge", help="Run the auxiliary LLM judge for an evaluated run")
+    judge.add_argument("run_dir", type=Path)
+    judge.add_argument("--model", help="Internal model ID or CONN/MODEL")
+    judge.add_argument("--limit", type=int)
+    judge.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
 
     check = commands.add_parser("ch-check", help="Check ClickHouse connections and sample gold SQL")
     check.add_argument("--config", required=True)
@@ -299,6 +307,40 @@ def _evaluate(config_path: str, run_dir: str, settings_path: str) -> int:
     gold_errors = summary["metrics"]["overall"]["gold_errors"]
     if gold_errors:
         print(f"채점 불가(정답 실행 실패) {gold_errors}문항")
+    try:
+        metadata = json.loads((Path(run_dir) / "run_meta.json").read_bytes())
+        options = pinned_judge(metadata)
+    except (OSError, ValueError):
+        print("저장된 LLM 판정 설정을 읽을 수 없습니다.", file=sys.stderr)
+        return 1
+    if options.enabled:
+        return _judge(Path(run_dir), store, options=options, redaction_sources=[asdict(config)])
+    return 0
+
+
+def _judge(
+    directory: Path, store: SettingsStore, *, model: str | None = None, limit: int | None = None,
+    options: JudgeSettings | None = None, redaction_sources: Sequence[object] = (),
+) -> int:
+    async def judge() -> Record:
+        selected = options
+        if selected is None:
+            selected = await select_cli_model(store, model) if model else read_judge_settings(store)
+        return await run_judge(directory, store, selected, limit=limit, redaction_sources=redaction_sources,
+                               on_warning=lambda warning: print(warning, file=sys.stderr))
+
+    try:
+        result = asyncio.run(judge())
+    except KeyboardInterrupt:
+        print("LLM 판정을 취소했습니다.", file=sys.stderr)
+        return 130
+    except (OSError, ValueError) as exc:
+        detail = mask_secrets(str(exc), redact=secret_pattern([*store.redaction_sources(), *redaction_sources]))
+        print(f"LLM 판정에 실패했습니다. {detail}", file=sys.stderr)
+        return 1
+    print(f"LLM 판정 {result['judged_count']}문항. {directory / 'judge.jsonl'}")
+    if result["report_warning"]:
+        print(result["report_warning"], file=sys.stderr)
     return 0
 
 
@@ -667,7 +709,7 @@ def _ledger(args: argparse.Namespace) -> int:
         if args.csv is not None:
             if args.csv.resolve() == path.resolve():
                 raise ValueError("Choose a CSV output path other than the ledger")
-            write_ledger_csv(rows, args.csv)
+            write_ledger_csv(rows, args.csv, runs_dir=args.runs_dir)
             print(f"Wrote {args.csv}")
             return 0
     except (OSError, ValueError) as exc:
@@ -722,6 +764,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _validate(args.config, args.execute, args.settings)
     if args.command == "evaluate":
         return _evaluate(args.config, args.run, args.settings)
+    if args.command == "judge":
+        return _judge(args.run_dir, SettingsStore(args.settings, None), model=args.model, limit=args.limit)
     if args.command == "ch-check":
         return _ch_check(args)
     if args.command in ("generate", "run"):

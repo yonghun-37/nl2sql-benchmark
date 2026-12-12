@@ -261,6 +261,13 @@ main {
 .run-metrics dt { font-size: 13px; color: var(--muted); }
 .run-metrics dd { margin: 2px 0 0; font-size: 18px; }
 .run-metrics .score { color: var(--grader); }
+.judge-metrics { border-top: 1px solid var(--line); padding-top: 10px; gap: 8px 24px; }
+.judge-metrics dd { font-size: 14px; }
+.judge-filter { margin-bottom: 10px; }
+.judge-panel { border-block: 1px solid var(--line); padding-block: 14px; }
+.judge-panel p { margin: 6px 0 10px; }
+.judge-panel .actions { flex-wrap: wrap; }
+.judge-panel [aria-pressed="true"] { border-color: var(--grader); color: var(--grader); }
 .state { font-weight: 500; }
 .state[data-state="running"], .state[data-state="failed"] { color: var(--grader); }
 
