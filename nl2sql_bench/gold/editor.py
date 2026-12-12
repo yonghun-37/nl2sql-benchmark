@@ -17,7 +17,9 @@ from sqlglot import exp, parse
 from sqlglot.errors import SqlglotError
 
 from nl2sql_bench.config import ConfigError, DatasetConfig, mask_secrets
-from nl2sql_bench.dataset import DatasetRecord, ITEM_FIELDS, dataset_fields, open_dataset, parse_dataset_lines
+from nl2sql_bench.dataset import (
+    DatasetRecord, ITEM_FIELDS, dataset_fields, dataset_revision, open_dataset, parse_dataset_lines,
+)
 from nl2sql_bench.executor.guard import SQLGuardError, guard_sql
 from nl2sql_bench.pipeline.locking import acquire_file_lock, repair_jsonl_tail
 from nl2sql_bench.types import GoldenItem
@@ -132,8 +134,7 @@ class DatasetFile:
 
     @property
     def revision(self) -> str:
-        scope = _audit_key(json.dumps([str(self.path), self.fields], sort_keys=True))
-        return f"{scope}:{self.mtime_ns}:{self.digest}"
+        return dataset_revision(self.path, self.fields, self.mtime_ns, self.digest)
 
 
 @dataclass
@@ -197,6 +198,8 @@ class GoldenEditor:
                     if not line.endswith(b"\n"):
                         break
                     row = json.loads(line)
+                    if row.get("operation") == "pin_ids":
+                        continue
                     stored_key = row.get("dataset_path_key")
                     same_path = stored_key == path_key if stored_key else row["dataset_path"] == path
                     if same_path and row["time"] > after:
@@ -225,64 +228,92 @@ class GoldenEditor:
         for expired in backups[:-9]:
             expired.unlink()
 
-    def mutate(
-        self, operation: Operation, qid: str, body: Record, *, redaction: Callable[[], re.Pattern[str] | None],
-    ) -> Record:
-        revision = required_text(body.get("revision"), "revision")
-        session = required_text(body.get("session", "server"), "session")
+    @contextmanager
+    def _writable(self, revision: str | None) -> Iterator[EditorDataset]:
         path, fields = self.selection()
         if not path.is_file():
             self._file(path, fields)
         with _locked_file(path.with_name(path.name + ".lock")):
             dataset = self._read(path, fields)
-            if revision != dataset.file.revision:
+            if revision is not None and revision != dataset.file.revision:
                 raise DatasetConflict(_CONFLICT)
             dataset.require_writable()
+            yield dataset
+
+    def mutate(
+        self, operation: Operation, qid: str, body: Record, *, redaction: Callable[[], re.Pattern[str] | None],
+    ) -> Record:
+        revision = required_text(body.get("revision"), "revision")
+        session = required_text(body.get("session", "server"), "session")
+        with self._writable(revision) as dataset:
             if operation == "add" and qid in dataset.records:
                 raise DatasetConflict("이미 있는 문항 ID입니다.")
             old = None if operation == "add" else dataset.item(qid)
             content, entry = self._change(dataset, operation, qid, old, body)
-            if content == dataset.file.data:
-                return {"id": qid, "revision": revision, "dataset_hash": dataset.file.digest}
+            updated = self._publish(dataset.file, content, operation, {**entry, "id": qid}, session, redaction)
+            return {"id": qid, "revision": updated.revision, "dataset_hash": updated.digest}
 
-            digest = sha256(content).hexdigest()
-            details = {**entry, "dataset_path": str(path), "id": qid}
-            safe_details = mask_secrets(details, redact=redaction())
-            for key in ("dataset_path", "id"):
-                if safe_details[key] != details[key]:
-                    safe_details[f"{key}_key"] = _audit_key(details[key])
-            audit_row = {
-                **safe_details, "time": datetime.now(UTC).isoformat(),
-                "operation": operation, "old_dataset_hash": dataset.file.digest, "new_dataset_hash": digest,
-            }
-            self.audit.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with TemporaryDirectory(prefix=".golden-", dir=path.parent) as staging:
-                temporary = Path(staging) / path.name
-                with temporary.open("wb") as output:
-                    output.write(content)
-                    output.flush()
-                    os.fsync(output.fileno())
-                temporary.chmod(dataset.file.mode)
-                if (path, session) not in self.backed_up_sessions:
-                    self._backup(path, dataset.file.data)
-                with _locked_file(self.audit) as audit:
-                    start = repair_jsonl_tail(audit)
-                    try:
-                        line = _json_line(audit_row)
-                        if audit.write(line) != len(line):
-                            raise OSError("Incomplete golden edit audit write")
-                        os.fsync(audit.fileno())
-                        if self.selection() != (path, fields) or self._file(path, fields).revision != revision:
-                            raise DatasetConflict(_CONFLICT)
-                        mtime = temporary.stat().st_mtime_ns
-                        temporary.replace(path)
-                    except BaseException:
-                        audit.truncate(start)
-                        os.fsync(audit.fileno())
-                        raise
-            self.backed_up_sessions.add((path, session))
-            updated = replace(dataset.file, mtime_ns=mtime, digest=digest)
-            return {"id": qid, "revision": updated.revision, "dataset_hash": digest}
+    def pin_ids(
+        self, revision: str | None = None, *, redaction: Callable[[], re.Pattern[str] | None],
+        session: str = "server",
+    ) -> Record:
+        with self._writable(revision) as dataset:
+            id_key = dataset.file.fields["id"]
+            ids = []
+            for number, item, row in dataset.records.values():
+                if id_key not in row:
+                    dataset.lines[number - 1] = _replace_fields(dataset.lines[number - 1], {id_key: item.id})
+                    ids.append(item.id)
+            bom = BOM_UTF8 if dataset.file.data.startswith(BOM_UTF8) else b""
+            updated = self._publish(dataset.file, bom + b"".join(dataset.lines), "pin_ids",
+                                    {"ids": ids, "changed_fields": [id_key]},
+                                    session, redaction)
+            return {"pinned_count": len(ids), "revision": updated.revision, "dataset_hash": updated.digest}
+
+    def _publish(
+        self, original: DatasetFile, content: bytes, operation: Operation | Literal["pin_ids"],
+        entry: Record, session: str, redaction: Callable[[], re.Pattern[str] | None],
+    ) -> DatasetFile:
+        if content == original.data:
+            return original
+        path, fields = original.path, original.fields
+        digest = sha256(content).hexdigest()
+        details = {**entry, "dataset_path": str(path)}
+        safe_details = mask_secrets(details, redact=redaction())
+        for key in ("dataset_path", "id"):
+            if key in details and safe_details[key] != details[key]:
+                safe_details[f"{key}_key"] = _audit_key(details[key])
+        audit_row = {
+            **safe_details, "time": datetime.now(UTC).isoformat(),
+            "operation": operation, "old_dataset_hash": original.digest, "new_dataset_hash": digest,
+        }
+        self.audit.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".golden-", dir=path.parent) as staging:
+            temporary = Path(staging) / path.name
+            with temporary.open("wb") as output:
+                output.write(content)
+                output.flush()
+                os.fsync(output.fileno())
+            temporary.chmod(original.mode)
+            if (path, session) not in self.backed_up_sessions:
+                self._backup(path, original.data)
+            with _locked_file(self.audit) as audit:
+                start = repair_jsonl_tail(audit)
+                try:
+                    line = _json_line(audit_row)
+                    if audit.write(line) != len(line):
+                        raise OSError("Incomplete golden edit audit write")
+                    os.fsync(audit.fileno())
+                    if self.selection() != (path, fields) or self._file(path, fields).revision != original.revision:
+                        raise DatasetConflict(_CONFLICT)
+                    mtime = temporary.stat().st_mtime_ns
+                    temporary.replace(path)
+                except BaseException:
+                    audit.truncate(start)
+                    os.fsync(audit.fileno())
+                    raise
+        self.backed_up_sessions.add((path, session))
+        return replace(original, mtime_ns=mtime, digest=digest)
 
     def _change(
         self, dataset: EditorDataset, operation: Operation, qid: str, old: GoldenItem | None, body: Record,

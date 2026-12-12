@@ -139,6 +139,7 @@ def test_serves_setup(client: TestClient, solver: Solver) -> None:
         "systems": [{"name": "sample", "type": "llm_only", "model": "fixture-alias",
                      "prompt_hash": solver.prompt_hash}],
         "ves": {"enabled": True, "repeats": 3},
+        "missing": ["clickhouse"],
         "dataset": {"total": 2, "difficulty_order": ["easy", "hard"],
                     "by_difficulty": {"easy": 1, "hard": 1}, "by_db_host": {"fixture.test": 2}},
     }

@@ -412,8 +412,23 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
     return true;
   }
 
+  const setup = await get("/api/setup", signal).catch((error) => {
+    if (signal.aborted || blockForDataset(error)) return null;
+    throw error;
+  });
+  if (!setup || signal.aborted) return;
+  if (setup.missing.includes("dataset_path")) {
+    fields.hidden = true;
+    const actions = start.parentElement;
+    actions.title = "골든셋 경로를 설정하면 평가를 시작할 수 있습니다.";
+    start.title = actions.title;
+    start.setAttribute("aria-describedby", "setup-notices");
+    form.append(actions);
+    showMessage($("setup-summary"));
+    return;
+  }
   const data = await Promise.all([
-    get("/api/setup", signal), get(settingsURL("connections"), signal), get(settingsURL("mcp"), signal),
+    get(settingsURL("connections"), signal), get(settingsURL("mcp"), signal),
     get("/api/settings/defaults", signal), get("/api/prompts?include_archived=true", signal), get("/api/questions/presets", signal),
     rerun ? get(`/api/runs/${encodeURIComponent(rerun)}/spec?include_scoring=true`, signal) : null,
     get("/api/gold", signal).catch(() => null),
@@ -422,7 +437,7 @@ export async function newView({signal, rerun, matrixIDs, getRuns, onStarted}) {
     throw error;
   });
   if (!data || signal.aborted) return;
-  const [setup, connections, servers, defaults, prompts, presets, saved, initialGold] = data;
+  const [connections, servers, defaults, prompts, presets, saved, initialGold] = data;
   $("setup-summary").textContent = `골든셋 ${count(setup.dataset.total)}문항`;
   if (rerun) showMessage($("rerun-context"), `실행 ‘${rerun}’의 저장된 평가 설정을 불러왔습니다.`);
 

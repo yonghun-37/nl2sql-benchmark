@@ -65,6 +65,8 @@ run 메타(시스템 설정, 모델, 시작/종료 시각, git commit, 골든셋
 
 `error_breakdown`의 `gold`, `pred`에 실행 오류 분류별 문항 수를 기록한다. `run_meta.json`의 `clickhouse_settings_modes`에는 호스트별 유효 모드(`send` 또는 `none`)를 저장한다. 웹 답안지에서 오류 분류를 선택하면 해당 정답·예측 실행 실패 문항만 표시한다. 문항 상세에는 코드, 오류 이름과 메시지를 표시한다.
 
+`leakage`에 `checked_traces`, `hits`, `truncated_traces`를 기록한다. `leakage.json`은 트레이스 문항 ID, 골든셋 문항 ID, 도구 이름, 160자 이내의 일치 구간을 저장한다. 평가가 끝나면 저장된 도구 응답을 전체 골든셋의 정답 SQL과 대조한다. 소문자 변환, 주석 및 식별자 인용부호 제거, 공백 축약을 적용한 뒤 40자 이상인 정답 SQL이 나타나는지 검사한다. 잘린 응답은 파일에 남은 범위를 검사한다.
+
 ## 4. 채점 규칙
 
 ### 4.1 실행 (ClickHouse)
@@ -151,8 +153,11 @@ class NL2SQLSystem(Protocol):
   5. 오류 유형 분포 (mismatch_reason)
 - 필터: 난이도, db_host, 시스템, 정답/오답.
 
+웹의 **짝 비교**는 ID, 질문, 호스트가 같고 두 실행에서 모두 채점된 문항을 사용한다. A만, B만, 둘 다 정답, 둘 다 오답의 수와 A−B의 EX 차이, exact McNemar p값, 10,000회 짝지은 부트스트랩의 95% 구간을 표시한다. 실행을 세 개 이상 선택하면 처음 선택한 실행을 기준으로 삼는다. 답안지에서 A 또는 B만 맞힌 문항을 좁힐 수 있으며 Markdown 내보내기에 짝 비교가 포함된다. ID가 같고 질문이나 호스트가 바뀐 문항은 문항 세트 경고에 집계한다.
+
 ### 6.3 단일 실행 보고서와 원장
 - CLI와 웹은 평가 완료 후 `runs/<id>/report.html`과 `report.md`를 생성한다. HTML은 오프라인 대시보드의 스타일과 운영체제 테마를 사용한다. 두 보고서에 시스템과 재현성 정보, 정확도와 효율 지표, 난이도·호스트별 집계, 오류 유형, 도구별 사용량과 호출 구간별 EX를 표시한다. HTML에는 오답·오류 문항의 질문, 정답 SQL, 예측 SQL과 사유를 추가한다. Markdown은 집계만 담는다.
+- 저장된 MCP 응답에서 정답 SQL을 발견하면 웹 답안지와 두 보고서에 해당 트레이스의 문항 수를 표시한다. 웹에서는 일치한 문항과 도구 및 SQL을 펼쳐 볼 수 있다. 트레이스 잘림은 검사 결과에 함께 표시한다.
 - 같은 상위 경로의 `ledger.jsonl`에 파일 잠금을 사용해 완료 시각, 실행·데이터 식별 정보, 주요 지표를 추가한다. 재채점 항목은 `reeval: true`를 기록한다. 조회는 실행 ID마다 마지막 항목을 선택하고 완료 시각 내림차순으로 정렬한다.
 - 보고서 및 원장 저장 실패는 평가 결과를 보존하고 로그와 웹에 경고를 남긴다. `nlb report-run <run_dir>`로 이전 실행의 보고서를 다시 생성할 수 있다. 원장은 평가 완료 때 기록한다.
 
@@ -164,7 +169,10 @@ nlb evaluate   --config cfg.yaml --run runs/<id>
 nlb run        --config cfg.yaml --system NAME      # generate + evaluate
 nlb ch-check   --config cfg.yaml [--host HOST] [--sample N]
 nlb dataset show [--config cfg.yaml] [--settings PATH]
+nlb dataset pin-ids [--config cfg.yaml] [--settings PATH]
 nlb serve      [--config cfg.yaml] [--settings PATH]
+nlb compare    RUN_A RUN_B [--seed N] [--json]
+nlb leak-scan  RUN_DIR [--config cfg.yaml] [--settings PATH]
 nlb report     --runs runs/* --out reports/dashboard.html
 nlb report-run runs/<id>
 nlb ledger     [--runs-dir runs] [--csv reports/ledger.csv]
@@ -255,7 +263,7 @@ runs/  reports/  tests/
 API (쓰기 요청은 `X-NLB: 1`과 localhost Host 헤더를 확인):
 | Method | Path | 내용 |
 |---|---|---|
-| GET | `/api/setup` | 시스템 목록(이름, 타입, 모델 alias, 프롬프트 해시 — 비밀값 제외), 골든셋 요약(문항 수, 난이도 순서·개수, 호스트별 개수) |
+| GET | `/api/setup` | 시스템 목록, 골든셋 요약, 미설정 항목(`missing`). `status_only=true`는 미설정 항목만 조회 |
 | GET | `/api/runs` | run 목록: run_id, system, 상태(queued/running/done/failed/cancelled/interrupted), 시작 시각, 핵심 지표, 마지막 진행 현황 |
 | POST | `/api/runs` | 실행 시작 `{system, run_id?, difficulty?, limit?, ids?, resume?}` → `{run_id, job_status}` |
 | POST | `/api/runs/{id}/cancel` | 취소 |
@@ -266,7 +274,7 @@ API (쓰기 요청은 `X-NLB: 1`과 localhost Host 헤더를 확인):
 | GET | `/api/runs/{id}/report.html`, `/api/runs/{id}/report.md` | 실행 폴더의 보고서 읽기 전용 제공 |
 | GET | `/api/runs/{id}/events` | SSE: 진행 이벤트 (접속 시 현재까지의 상태 스냅샷 먼저 전송) |
 | GET | `/api/runs/{id}/items?qid=…` 또는 `/api/runs/{id}/items/{qid}` | 문항 상세: 질문, gold/pred SQL, gold/pred 실행 요약, 판정 사유, trace 요약(툴 호출 순서·인자·결과 앞부분). `live=true`이면 진행 중인 실행의 현재 예측을 조회 |
-| GET | `/api/compare?runs=a,b,c` | 비교용 데이터 (report/load.py 재사용): 리더보드, 난이도별, 오류 유형, 문항×run 매트릭스 |
+| GET | `/api/compare?runs=a,b,c` | 리더보드, 난이도별 집계, 오류 유형, 문항×run 매트릭스와 짝 비교 |
 | GET | `/api/ledger` | 실행별 최신 원장 기록. 현재 골든셋과 해시가 다른 실행 및 최신 기록과 스냅샷이 다른 실행 표시 |
 | GET, POST | `/api/golden` | 골든 문항, 배지, 파일 리비전, 검증 오류 조회 및 문항 추가 |
 | GET, PUT, DELETE | `/api/golden/{id}` | 문항 상세와 스냅샷 결과 조회, 편집, 삭제 |
@@ -369,7 +377,7 @@ API (쓰기 요청은 `X-NLB: 1`과 localhost Host 헤더를 확인):
 - 설정 저장, YAML 로드와 인증 헤더 생성 시 API 키와 MCP 토큰의 앞뒤 공백 및 짝이 맞는 바깥 따옴표 한 쌍을 제거한다. MCP 토큰은 대소문자와 관계없이 앞의 `Bearer `도 제거한다. 내부 스페이스와 줄바꿈은 제거 후 토큰 문자 집합(`[A-Za-z0-9._~+/=-]`)에 맞을 때만 정리한다. 환경변수 참조는 값을 해석한 뒤 적용한다.
 - 첫 실행 시 settings.json이 없으면 YAML config의 기존 `systems`에서 연결·MCP를 가져와 초기화(가져오기 1회).
 - `clickhouse.default`와 `clickhouse.hosts`에는 웹에서 저장한 접속 프로필 필드만 기록한다. 설정 화면은 골든셋의 호스트와 문항 수, 필드별 유효값의 출처를 표시한다. 비밀번호는 쓰기 전용이며 `${VAR}`를 지원한다. 기본 계정으로 접속하는 경우 설정, 새 평가 확인 단계, `nlb run`, `nlb ch-check`에 안내를 표시한다.
-- `dataset`은 `path`와 `field_map`을 저장한다. 웹과 CLI는 경로와 매핑을 필드별로 설정 → YAML 순으로 찾는다. 매핑이 양쪽에서 비어 있으면 내부 필드명을 사용한다. 각 작업은 경로의 `~`와 `${VAR}`를 해석하고 JSONL을 다시 읽는다. 설정의 **골든셋** 섹션은 값과 출처를 표시한다. **확인**은 저장 없이 문항 수, 난이도 분포, 호스트 수, 해시, 수정 시각과 처음 세 개의 파싱 오류를 반환한다. 파일을 열 수 없으면 새 평가를 차단하고 설정 링크를 표시한다. `nlb serve`는 설정에 골든셋 경로와 ClickHouse 프로필이 있으면 YAML 없이 시작할 수 있다.
+- `dataset`은 `path`와 `field_map`을 저장한다. 웹과 CLI는 경로와 매핑을 필드별로 설정 → YAML 순으로 찾는다. 매핑이 양쪽에서 비어 있으면 내부 필드명을 사용한다. 각 작업은 경로의 `~`와 `${VAR}`를 해석하고 JSONL을 다시 읽는다. 설정의 **골든셋** 섹션은 값과 출처를 표시한다. **확인**은 저장 없이 문항 수, ID가 없는 문항 수, 난이도 분포, 호스트 수, 해시, 수정 시각과 처음 세 개의 파싱 오류를 반환한다. `nlb serve`는 초기 설정과 YAML 없이 시작할 수 있다. 골든셋 경로나 ClickHouse 프로필이 비어 있으면 각각의 설정으로 이동할 수 있는 안내를 표시한다. 골든셋을 열 수 없으면 새 평가를 차단한다.
 
 - `defaults.prompt_llm_only`와 `defaults.prompt_llm_mcp`는 §5.3의 프롬프트 참조를 받는다. `defaults.reference_date`는 ISO 날짜(`YYYY-MM-DD`) 또는 빈 문자열이다. 설정의 **데이터 기준일**에서 변경한다.
 - 사용자 프롬프트는 설정 파일과 같은 디렉터리의 `prompts/<id>.json`에 저장한다. 기본 위치는 `.nlb/prompts/`다. 디렉터리는 700, 파일은 600으로 생성하며 잠금과 원자적 교체를 적용한다. 저장은 버전 목록에 원문, 해시, 생성 시각, 메모를 추가한다. 보관하면 새 평가 선택 목록에서 숨겨지며, 영구 삭제는 보관했고 알려진 실행 디렉터리에 참조가 없을 때 다시 확인한 뒤 수행한다.
@@ -420,6 +428,7 @@ MCP 서버:
 - 웹 편집기는 현재 유효한 골든셋 경로와 필드 매핑을 사용한다. 매핑이나 JSONL 검증 오류가 있으면 줄과 필드를 표시하고 파일을 읽기 전용으로 연다. 난이도 선택은 `scoring.difficulty_weights`를 따른다.
 - 저장 전 단일 읽기 전용 SELECT/WITH 가드와 ClickHouse 문법을 검사한다. 수정된 줄에는 기존 JSON 키와 순서 및 추가 필드를 유지한다. 나머지 줄의 원본 바이트, UTF-8 BOM과 줄바꿈을 보존한다. 문항 삭제로 줄 번호 기반 자동 ID가 바뀔 경우에는 영향받는 ID를 원래 값으로 명시한다.
 - 파일 옆의 잠금 파일을 잡고 읽을 때의 mtime과 SHA-256을 확인한 뒤 임시 파일을 원자적으로 교체한다. 브라우저 탭 세션의 첫 수정에 원본을 `<file>.bak-<YYYYmmdd-HHMMSS>`로 백업하며 최신 10개를 유지한다. 파일을 다른 곳에서 수정했다면 다시 불러와야 한다.
+- 설정의 **ID 고정**과 `nlb dataset pin-ids`는 ID가 없는 문항에 현재 줄 번호 기반 ID를 기록한다. 같은 잠금, 변경 확인, 백업, 감사 기록을 적용하고 기존 문항 ID 및 다른 JSONL 내용을 보존한다.
 - 설정 파일 옆 `golden-edits.jsonl`에 시각, 경로, 작업, 문항 ID, 변경된 원본 키, 전후 해시와 SQL 변경을 기록한다. 설정에서 읽은 비밀값은 마스킹한다. 기본 경로는 Git이 무시하는 `.nlb/golden-edits.jsonl`이다.
 - 변경 후 갱신 버튼은 기존 작업 대기열에서 변경된 문항만 재실행한다. 정답 SQL, 호스트, 데이터베이스가 그대로인 다른 문항의 결과를 이어받고 삭제한 문항은 제외한 새 스냅샷을 활성화한다. 이전 실행의 점수는 그대로 보존한다.
 

@@ -4,6 +4,7 @@ from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from nl2sql_bench.leakage import read_hits
 from nl2sql_bench.report.dashboard import single_run_page
 from nl2sql_bench.report.load import Record, Run, load_runs, prompt_label
 
@@ -162,6 +163,18 @@ def build_run_reports(
         metadata["프롬프트 검사"] = "유출 의심"
     if run.meta.get("reference_date"):
         metadata["데이터 기준일"] = run.meta["reference_date"]
+    leakage = run.report_meta.get("leakage") or {}
+    if leakage.get("checked_traces"):
+        leakage_line = f"검사한 트레이스 {leakage['checked_traces']}개"
+        if leakage.get("hits"):
+            count = len({hit.trace_item_id for hit in read_hits(directory)})
+            leakage_line = (
+                f"MCP 응답에서 골든셋 정답 SQL이 발견됐습니다 (문항 {count}개). 점수가 부풀려졌을 수 있습니다."
+                if count else f"MCP 응답에서 골든셋 정답 SQL이 발견됐습니다 (일치 {leakage['hits']}건)."
+            )
+        if leakage.get("truncated_traces"):
+            leakage_line += f" · 잘린 트레이스 {leakage['truncated_traces']}개"
+        metadata["MCP 유출 검사"] = leakage_line
     prompt_path = directory / "prompt.md"
     disclosure = ""
     if label and prompt_path.is_file() and not prompt_path.is_symlink():

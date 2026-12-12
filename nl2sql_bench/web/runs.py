@@ -2,13 +2,14 @@ import json
 import re
 from collections.abc import Callable, Generator, Sequence
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from nl2sql_bench.config import ConfigError, secret_pattern
 from nl2sql_bench.pipeline.evaluate import evaluation_items
 from nl2sql_bench.report.load import QuestionKey, Record, Run, is_scored, load_runs, question_key, run_labels
 from nl2sql_bench.scoring.metrics import order_difficulties
+from nl2sql_bench.scoring.paired import paired_compare
 from nl2sql_bench.settings import string_list
 from nl2sql_bench.types import GoldenItem
 from nl2sql_bench.web.storage import InvalidRunPath, artifact, mask_run_data, read_object
@@ -144,6 +145,10 @@ def compare_runs(runs: Sequence[Run], ids: Sequence[str], *, dataset_hash: str |
     observed: set[str] = set()
     question_sets = [{question_key(row) for row in run.results.values()} for run in runs]
     common = set.intersection(*question_sets) if question_sets else set()
+    keys_by_id: dict[str, set[QuestionKey]] = {}
+    for questions in question_sets:
+        for key in questions:
+            keys_by_id.setdefault(key[0], set()).add(key)
 
     for run, run_id, label in zip(runs, ids, run_labels(runs), strict=True):
         overall = {key: run.overall.get(key) for key in METRIC_FIELDS}
@@ -167,7 +172,7 @@ def compare_runs(runs: Sequence[Run], ids: Sequence[str], *, dataset_hash: str |
                 "status": row.get("status"), "mismatch_reason": row.get("mismatch_reason"),
             }
 
-    return {
+    payload = {
         "leaderboard": leaderboard, "by_difficulty": by_difficulty, "mismatch_reasons": mismatch_reasons,
         "difficulties": order_difficulties(observed, (name for run in runs for name in run.difficulty_order)),
         "matrix": list(matrix.values()),
@@ -176,9 +181,18 @@ def compare_runs(runs: Sequence[Run], ids: Sequence[str], *, dataset_hash: str |
         "question_set_mismatch": {
             "mismatch": any(questions != common for questions in question_sets),
             "common_count": len(common),
+            "changed_id_count": sum(len(keys) > 1 for keys in keys_by_id.values()),
             "per_run_counts": {run_id: len(questions) for run_id, questions in zip(ids, question_sets, strict=True)},
         },
     }
+    if len(runs) == 2:
+        payload["paired"] = asdict(paired_compare(runs[0].results, runs[1].results))
+    elif len(runs) > 2:
+        payload["paired_vs_first"] = [
+            {"run_id": run_id, **asdict(paired_compare(runs[0].results, run.results))}
+            for run_id, run in zip(ids[1:], runs[1:], strict=True)
+        ]
+    return payload
 
 
 def run_outcome(row: Record | None) -> str:

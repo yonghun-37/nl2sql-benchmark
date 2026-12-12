@@ -20,6 +20,7 @@ from nl2sql_bench.config import Config, ScoringConfig, mask_secrets, require_res
 from nl2sql_bench.dataset import dataset_hash, filter_items, read_dataset, same_dataset_fields
 from nl2sql_bench.executor.clickhouse import Executor
 from nl2sql_bench.gold.snapshot import DEFAULT_SNAPSHOTS_DIR, load_current
+from nl2sql_bench.leakage import LEAKAGE_FILE, LeakHit, scan_traces
 from nl2sql_bench.pipeline.locking import acquire_prediction_lock
 from nl2sql_bench.report.ledger import LEDGER_NAME, append_ledger, ledger_entry
 from nl2sql_bench.report.single import build_run_reports
@@ -243,10 +244,11 @@ def evaluation_items(items: list[GoldenItem], run_meta: _Record) -> list[GoldenI
 
 def _write_outputs(
     run_dir: Path, results: list[_Record], summary: _Record, run_meta: _Record, redact: Pattern[str] | None,
+    hits: list[LeakHit],
 ) -> None:
     with TemporaryDirectory(dir=run_dir) as staging_dir:
         stage = Path(staging_dir)
-        names = ("results.jsonl", "run_meta.json", "summary.json")
+        names = ("results.jsonl", "run_meta.json", LEAKAGE_FILE, "summary.json")
         with (stage / "results.jsonl").open("w", encoding="utf-8") as output:
             for row in results:
                 safe = mask_secrets(row, label_maps={"tool_calls_by_name"})
@@ -261,7 +263,8 @@ def _write_outputs(
                         execution["error_name"] = mask_secrets(execution["error_name"], redact=redact)
                 output.write(json.dumps(safe, ensure_ascii=False, allow_nan=False) + "\n")
         metadata = mask_secrets(run_meta, label_maps={"dataset_field_map", "mcp_servers", "mcp_catalog_hashes"})
-        for name, payload in (("run_meta.json", metadata), ("summary.json", summary)):
+        for name, payload in (("run_meta.json", metadata), (LEAKAGE_FILE, [asdict(hit) for hit in hits]),
+                              ("summary.json", summary)):
             with (stage / name).open("w", encoding="utf-8") as output:
                 json.dump(payload, output, indent=2, ensure_ascii=False, allow_nan=False)
                 output.write("\n")
@@ -465,6 +468,8 @@ def _evaluate(
     effective_modes = getattr(executor, "effective_modes", None)
     modes = effective_modes() if effective_modes is not None else {}
     hosts = {item.db_host for item in items}
+    leakage = scan_traces(run_dir, dataset.items, trace_limit=config.trace.max_chars,
+                          system_type=system_type, redact=redact)
     summary = {
         "meta": {
             **gold_metadata,
@@ -484,6 +489,7 @@ def _evaluate(
         },
         "metrics": compute_metrics(results, weights, system_type=system_type, ves_enabled=config.scoring.ves.enabled),
         "error_breakdown": breakdown,
+        "leakage": leakage.summary(),
     }
     if should_cancel is not None and should_cancel():
         raise EvaluationCancelled
@@ -492,7 +498,7 @@ def _evaluate(
         **run_meta, **gold_metadata, "ves_enabled": config.scoring.ves.enabled,
         "clickhouse_settings_modes": safe_modes,
     }
-    _write_outputs(run_dir, results, summary, published_meta, redact)
+    _write_outputs(run_dir, results, summary, published_meta, redact, leakage.hits)
     _publish_reports_and_ledger(
         run_dir, summary, published_meta, redact, reeval=reeval, redaction_sources=redaction_sources,
     )

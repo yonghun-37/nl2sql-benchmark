@@ -48,6 +48,7 @@
           </svg>
         </button>
       </nav>
+      <div id="setup-notices" class="notice" role="status" hidden></div>
       <main id="main" tabindex="-1"></main>
     </div>
   </div>
@@ -137,7 +138,7 @@
           <button id="check-dataset" class="button" type="button" disabled>확인</button>
           <button id="save-dataset" class="button primary" type="submit" disabled>저장</button>
         </div>
-        <p id="dataset-status" class="inline-result" role="status" hidden></p>
+        <p id="dataset-status" class="inline-result" role="status" tabindex="-1" hidden></p>
         <div id="dataset-preview" class="form-stack" aria-live="polite" hidden></div>
       </form>
     </section>
@@ -343,6 +344,14 @@
     </header>
     <p id="run-error" class="message error" role="alert" hidden></p>
     <p id="report-warning" class="notice" role="status" hidden></p>
+    <div id="run-leakage" class="notice" hidden>
+      <p id="run-leakage-warning" class="error" role="status" hidden></p>
+      <p id="run-truncated-traces" class="muted" hidden></p>
+      <details class="disclosure" id="run-leakage-details" hidden>
+        <summary>발견된 정답 SQL 보기</summary>
+        <ul id="run-leakage-list" class="plain-list"></ul>
+      </details>
+    </div>
     <p id="connection" class="message" role="status" hidden></p>
     <section class="section" aria-labelledby="sheet-heading">
       <div class="section-heading">
@@ -471,6 +480,7 @@
         <label class="check-label"><input type="checkbox" id="export-previews"> 결과 미리보기 포함</label>
         <button class="button" id="export-xlsx" type="button">XLSX 내보내기</button>
         <button class="button" id="export-csv" type="button">CSV 내보내기</button>
+        <button class="button" id="export-paired-markdown" type="button" hidden>Markdown 내보내기</button>
       </div>
     </header>
     <p id="export-error" class="message error" role="alert" hidden></p>
@@ -486,6 +496,10 @@
     <section class="section" aria-labelledby="chart-heading">
       <h2 id="chart-heading">난이도별 정확도</h2>
       <div id="difficulty-chart"></div>
+    </section>
+    <section class="section" id="paired-comparison" aria-labelledby="paired-heading" hidden>
+      <h2 id="paired-heading">짝 비교</h2>
+      <div id="paired-results"></div>
     </section>
     <section class="section" aria-labelledby="matrix-heading">
       <div class="section-heading">

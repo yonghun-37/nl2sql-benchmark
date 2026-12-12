@@ -1,5 +1,6 @@
 import json
 import os
+from codecs import BOM_UTF8
 from hashlib import sha256
 from pathlib import Path
 
@@ -68,6 +69,7 @@ def test_preview_reports_first_three_errors_and_leaves_settings_unchanged(
         "path": str(candidate), "field_map": {"question": "text"},
     })
     assert result["item_count"] == result["db_host_count"] == 1
+    assert result["missing_id_count"] == 1
     assert result["by_difficulty"] == {"medium": 1}
     assert result["hash"] == sha256(data).hexdigest()
     assert result["mtime"]
@@ -172,10 +174,11 @@ def test_dataset_show_uses_effective_mapping_and_reports_hash(
     Path("chosen.jsonl").write_text(data)
     Path("settings.json").write_text('{"version": 1, "dataset": {"path": "chosen.jsonl"}}')
     assert main(["dataset", "show", "--config", str(config), "--settings", "settings.json"]) == 0
-    out = capsys.readouterr().out
+    out, err = capsys.readouterr()
     assert str(tmp_path / "chosen.jsonl") in out and "설정" in out
     assert "문항 수: 2" in out and "호스트 수: 2" in out and "medium: 1" in out and "hard: 1" in out
     assert sha256(data.encode()).hexdigest() in out
+    assert "ID가 없는 문항 2개" in err
     assert main(["validate", "--config", str(config), "--settings", "settings.json"]) == 0
     assert "Valid items: 2" in capsys.readouterr().out
     Path("settings.json").write_text(json.dumps({"version": 1, "dataset": {
@@ -186,7 +189,7 @@ def test_dataset_show_uses_effective_mapping_and_reports_hash(
 
 
 def test_serve_without_config_reports_missing_pieces_and_serves_saved_dataset(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     settings = Path("settings.json")
@@ -198,14 +201,83 @@ def test_serve_without_config_reports_missing_pieces_and_serves_saved_dataset(
 
     monkeypatch.setattr("uvicorn.run", run)
     args = ["serve", "--settings", str(settings)]
-    assert main(args) == 1
-    assert "골든셋" in capsys.readouterr().err and not calls
+    assert main(args) == 0
+    assert calls[-1]["missing"] == ["dataset_path", "clickhouse"]
     data = {"version": 1, "dataset": {"path": "saved.jsonl", "field_map": {"question": "text"}}}
     Path("saved.jsonl").write_text(sample("saved"))
     settings.write_text(json.dumps(data))
-    assert main(args) == 1
-    assert "ClickHouse" in capsys.readouterr().err and not calls
+    assert main(args) == 0
+    assert calls[-1]["missing"] == ["clickhouse"]
     data["clickhouse"] = {"default": {"username": "fixture"}}
     settings.write_text(json.dumps(data))
     assert main(args) == 0
-    assert calls[0]["dataset"]["total"] == 1
+    assert calls[-1]["missing"] == [] and calls[-1]["dataset"]["total"] == 1
+
+
+@pytest.mark.parametrize("content", ["", "{}", '{"version": 1}'])
+def test_empty_settings_app_reports_required_configuration(tmp_path: Path, content: str) -> None:
+    settings = tmp_path / "settings.json"
+    settings.write_text(content)
+    with TestClient(create_app(None, tmp_path / "runs", settings_path=settings),
+                    base_url="http://localhost") as client:
+        setup = request(client, "GET", "/api/setup")
+        assert setup["missing"] == ["dataset_path", "clickhouse"]
+        assert setup["dataset"]["total"] == 0
+        assert request(client, "GET", "/api/runs") == []
+        assert isinstance(request(client, "GET", "/api/prompts"), list)
+        assert request(client, "GET", _ENDPOINT)["values"]["path"] == ""
+        request(client, "GET", "/api/settings/connections")
+        request(client, "GET", "/api/settings/clickhouse")
+        assert request(client, "GET", "/api/golden", 422)["settings_url"] == "#/settings"
+        request(client, "POST", "/api/runs", 422, json={"system": "sample"})
+
+
+def test_pin_ids_preserves_bytes_and_records_once(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    settings = tmp_path / "settings.json"
+    dataset = tmp_path / "golden.jsonl"
+    settings.write_text(json.dumps({"version": 1, "dataset": {
+        "path": str(dataset), "field_map": {"question": "text", "id": "key"},
+    }}))
+    explicit = b' { "key":"existing", "text":"one","gold_sql":"SELECT 1","db_host":"test","difficulty":"easy"}\r\n'
+    implicit = b'{"text":"two","gold_sql":"SELECT 1","db_host":"test","difficulty":"easy","extra":1.00001e+00 }'
+    original = BOM_UTF8 + explicit + implicit
+    dataset.write_bytes(original)
+    args = ["dataset", "pin-ids", "--settings", str(settings)]
+    assert main(args) == 0
+    assert "문항 1개" in capsys.readouterr().out
+    pinned = BOM_UTF8 + explicit + implicit.replace(b" }", b',"key":"q0002" }')
+    assert dataset.read_bytes() == pinned
+    mtime = dataset.stat().st_mtime_ns
+    assert main(args) == 0
+    assert "문항 0개" in capsys.readouterr().out
+    assert dataset.read_bytes() == pinned and dataset.stat().st_mtime_ns == mtime
+    backup, = tmp_path.glob("golden.jsonl.bak-*")
+    assert backup.read_bytes() == original
+    entry, = (tmp_path / "golden-edits.jsonl").read_text().splitlines()
+    audit = json.loads(entry)
+    assert audit["operation"] == "pin_ids" and audit["ids"] == ["q0002"]
+    assert audit["changed_fields"] == ["key"]
+    assert audit["old_dataset_hash"] == sha256(original).hexdigest()
+    assert audit["new_dataset_hash"] == sha256(pinned).hexdigest()
+
+
+def test_pin_ids_api_rejects_stale_settings_preview(tmp_path: Path) -> None:
+    dataset = tmp_path / "golden.jsonl"
+    dataset.write_text(sample("before"))
+    with TestClient(create_app(None, tmp_path / "runs", settings_path=tmp_path / "settings.json"),
+                    base_url="http://localhost") as client:
+        draft = {"path": str(dataset), "field_map": {"question": "text"}}
+        request(client, "PUT", _ENDPOINT, json=draft)
+        preview = request(client, "POST", f"{_ENDPOINT}/check", json=draft)
+        stat = dataset.stat()
+        dataset.write_text(sample("latest"))
+        os.utime(dataset, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        request(client, "POST", f"{_ENDPOINT}/pin-ids", 409, json={"revision": preview["revision"]})
+        assert dataset.read_text() == sample("latest")
+        preview = request(client, "POST", f"{_ENDPOINT}/check", json=draft)
+        assert preview["missing_id_count"] == 1
+        pinned = request(client, "POST", f"{_ENDPOINT}/pin-ids", json={"revision": preview["revision"]})
+        assert pinned["pinned_count"] == 1 and json.loads(dataset.read_text())["id"] == "q0001"
+        assert request(client, "POST", f"{_ENDPOINT}/check", json=draft)["missing_id_count"] == 0

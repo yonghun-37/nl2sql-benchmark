@@ -270,9 +270,12 @@ class SettingsStore:
     def read(self) -> Record:
         """Read an existing settings file without initializing it."""
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"), parse_constant=_reject_constant)
+            content = self.path.read_text(encoding="utf-8")
+            data = json.loads(content, parse_constant=_reject_constant) if content.strip() else {}
         except (ValueError, RecursionError):
             raise ConfigError("Settings file contains invalid JSON") from None
+        if data == {}:
+            data = {"version": 1}
         if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
             raise ConfigError("Unsupported settings version. Expected version 1.")
         for key, defaults in _REGISTRIES.items():

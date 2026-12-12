@@ -18,13 +18,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from nl2sql_bench.ch_settings import merge_clickhouse
+from nl2sql_bench.ch_settings import merge_clickhouse, read_profiles
 from nl2sql_bench.config import ClickHouseConfig, Config, ConfigError, load_config, mask_secrets, secret_pattern
-from nl2sql_bench.dataset import DatasetUnavailable, dataset_hash, load_dataset, read_dataset
+from nl2sql_bench.dataset import DatasetUnavailable, dataset_hash, load_dataset, open_dataset, read_dataset
 from nl2sql_bench.dataset_settings import effective_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor, Executor
 from nl2sql_bench.gold.editor import DatasetConflict, GoldenEditor, ItemNotFound
 from nl2sql_bench.gold.snapshot import DEFAULT_SNAPSHOTS_DIR, SnapshotError, load_current, verify_snapshot
+from nl2sql_bench.leakage import read_hits
 from nl2sql_bench.mcp_client import MCPError
 from nl2sql_bench.pipeline.evaluate import evaluation_items
 from nl2sql_bench.pipeline.generate import SystemFactory, pin_prompt
@@ -87,6 +88,9 @@ def create_app(
 
     def dataset_config() -> Config:
         return replace(config, dataset=effective_dataset(config.dataset, store.dataset()))
+
+    editor = GoldenEditor(lambda: dataset_config().dataset, store.path.with_name("golden-edits.jsonl"),
+                          list(config.scoring.difficulty_weights))
 
     def scoring_config() -> Config:
         return replace(dataset_config(), clickhouse=merge_clickhouse(config.clickhouse, store.clickhouse()))
@@ -223,8 +227,16 @@ def create_app(
                             status_code=500)
 
     @app.get("/api/setup")
-    def setup() -> JSONResponse:
-        items = benchmark_items(dataset_config())
+    def setup(status_only: bool = False) -> JSONResponse:
+        overrides = store.dataset()
+        has_dataset = bool((overrides["path"] or config.dataset.path).strip())
+        default, hosts = read_profiles(store.clickhouse())
+        missing = [] if has_dataset else ["dataset_path"]
+        if not (default or any(hosts.values()) or config.clickhouse.default_sources or any(config.clickhouse.hosts.values())):
+            missing.append("clickhouse")
+        if status_only:
+            return reply({"missing": missing})
+        items = benchmark_items(replace(config, dataset=effective_dataset(config.dataset, overrides))) if has_dataset else []
         difficulties = Counter(item.difficulty for item in items)
         order = order_difficulties(difficulties, config.scoring.difficulty_weights)
         systems = []
@@ -238,6 +250,7 @@ def create_app(
         return reply({
             "systems": systems,
             "ves": asdict(config.scoring.ves),
+            "missing": missing,
             "dataset": {
                 "total": len(items), "difficulty_order": order,
                 "by_difficulty": {name: difficulties[name] for name in order},
@@ -373,6 +386,8 @@ def create_app(
             raise HTTPException(409, "Run already has an active job")
         if not artifact(path, "predictions.jsonl").is_file():
             raise HTTPException(409, "Run has no predictions to evaluate")
+        with open_dataset(dataset_config().dataset.path):
+            pass
         summary, run_meta = read_metadata(path)
         system = job_record(path, summary, run_meta).get("system")
         job = manager.enqueue(path, system, None)
@@ -394,6 +409,8 @@ def create_app(
             "summary": summary, "run_meta": run_meta, "job": record, "model": model,
             "reports": {"html": has_report(path, "report.html"), "markdown": has_report(path, "report.md")},
         }
+        if (summary or {}).get("leakage", {}).get("hits"):
+            payload["leakage_hits"] = [asdict(hit) for hit in read_hits(path)]
         if sheet:
             configured_order = config.scoring.difficulty_weights
             if summary is not None and record["job_status"] not in ACTIVE:
@@ -648,11 +665,9 @@ def create_app(
         return FileResponse(_STATIC / "index.html")
 
     app.mount("/static", StaticFiles(directory=_STATIC), name="static")
-    app.include_router(settings_routes(store, config, dataset_config, directory, reply, scoring_executor))
+    app.include_router(settings_routes(store, config, dataset_config, directory, reply, scoring_executor, editor))
     app.include_router(prompt_routes(store, config, dataset_config, tuple({root, Path("runs").resolve()}), reply))
     app.include_router(golden_routes(
-        GoldenEditor(lambda: dataset_config().dataset, store.path.with_name("golden-edits.jsonl"),
-                     list(config.scoring.difficulty_weights)),
-        root, snapshots, manager, scoring_config, scoring_executor, credential_pattern,
+        editor, root, snapshots, manager, scoring_config, scoring_executor, credential_pattern,
     ))
     return app

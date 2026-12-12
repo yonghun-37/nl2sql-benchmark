@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from nl2sql_bench.ch_settings import account_warnings, merge_clickhouse, read_profiles
+from nl2sql_bench.ch_settings import account_warnings, merge_clickhouse
 from nl2sql_bench.config import (
     MCP_TRANSPORTS, Config, ConfigError, MCPConfig, SystemConfig, load_config, mask_secrets, require_resolved,
     secret_pattern,
@@ -21,7 +21,9 @@ from nl2sql_bench.dataset import filter_items, load_dataset, read_dataset
 from nl2sql_bench.dataset_settings import dataset_summary, effective_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
 from nl2sql_bench.executor.diagnostics import check_clickhouse
+from nl2sql_bench.gold.editor import GoldenEditor
 from nl2sql_bench.gold.snapshot import create_snapshot, load_current, verify_snapshot
+from nl2sql_bench.leakage import scan_traces
 from nl2sql_bench.mcp_client import filter_tools, open_mcp
 from nl2sql_bench.pipeline.evaluate import evaluate
 from nl2sql_bench.pipeline.generate import generate
@@ -35,6 +37,7 @@ from nl2sql_bench.report.load import Record, load_runs
 from nl2sql_bench.report.single import build_run_reports
 from nl2sql_bench.run_spec import benchmark_items, prepare_run
 from nl2sql_bench.scoring.metrics import order_difficulties
+from nl2sql_bench.scoring.paired import paired_compare
 from nl2sql_bench.settings import DEFAULT_SETTINGS_PATH, SettingsStore, normalize_secret, token_summary
 from nl2sql_bench.types import GoldenItem
 
@@ -98,6 +101,15 @@ def _build_parser() -> argparse.ArgumentParser:
 
     report_run = commands.add_parser("report-run", help="Regenerate the reports for a completed run")
     report_run.add_argument("run_dir", type=Path)
+    compare = commands.add_parser("compare", help="Compare paired execution accuracy for two evaluated runs")
+    compare.add_argument("run_a", type=Path)
+    compare.add_argument("run_b", type=Path)
+    compare.add_argument("--seed", type=int, default=0)
+    compare.add_argument("--json", action="store_true")
+    leak = commands.add_parser("leak-scan", help="Scan stored MCP responses for golden SQL")
+    leak.add_argument("run_dir", type=Path)
+    leak.add_argument("--config")
+    leak.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
     ledger = commands.add_parser("ledger", help="List the latest evaluation for every run")
     ledger.add_argument("--runs-dir", type=Path, default=Path("runs"))
     ledger.add_argument("--csv", type=Path)
@@ -114,11 +126,13 @@ def _build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
     serve.add_argument("--port", type=int, default=8765)
 
-    dataset = commands.add_parser("dataset", help="Inspect the effective golden dataset")
+    dataset = commands.add_parser("dataset", help="Inspect or pin IDs in the effective golden dataset")
     dataset_commands = dataset.add_subparsers(dest="dataset_command", required=True)
-    show = dataset_commands.add_parser("show", help="Show the active JSONL path and statistics")
-    show.add_argument("--config")
-    show.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
+    for action, help_text in (("show", "Show the active JSONL path and statistics"),
+                              ("pin-ids", "Write the current automatic IDs to the JSONL file")):
+        subcommand = dataset_commands.add_parser(action, help=help_text)
+        subcommand.add_argument("--config")
+        subcommand.add_argument("--settings", default=DEFAULT_SETTINGS_PATH)
 
     presets = commands.add_parser("presets", help="List question presets and their question counts")
     presets.add_argument("--config", required=True)
@@ -167,7 +181,7 @@ def _with_dataset_settings(config: Config, store: SettingsStore) -> Config:
     return replace(config, dataset=effective_dataset(config.dataset, store.dataset()))
 
 
-def _dataset_show(args: argparse.Namespace) -> int:
+def _dataset(args: argparse.Namespace) -> int:
     store = SettingsStore(args.settings, args.config)
     redact = None
     try:
@@ -175,6 +189,12 @@ def _dataset_show(args: argparse.Namespace) -> int:
         redact = secret_pattern([asdict(config), *store.redaction_sources()])
         raw = store.dataset()
         dataset = effective_dataset(config.dataset, raw)
+        if args.dataset_command == "pin-ids":
+            editor = GoldenEditor(lambda: effective_dataset(config.dataset, store.dataset()),
+                                  store.path.with_name("golden-edits.jsonl"), list(config.scoring.difficulty_weights))
+            result = editor.pin_ids(redaction=lambda: redact)
+            print(f"ID를 고정한 문항 {result['pinned_count']}개")
+            return 0
         summary = dataset_summary(dataset.path, read_dataset(dataset.path, dataset.field_map))
     except (OSError, ConfigError) as exc:
         print(mask_secrets(str(exc), redact=redact), file=sys.stderr)
@@ -182,6 +202,11 @@ def _dataset_show(args: argparse.Namespace) -> int:
     source = "설정" if raw["path"] else "YAML"
     print(mask_secrets(f"골든셋 경로: {dataset.path} ({source})", redact=redact))
     print(f"문항 수: {summary['item_count']}")
+    missing = summary["missing_id_count"]
+    print(f"ID가 없는 문항 {missing}개")
+    if missing:
+        print(f"ID가 없는 문항 {missing}개: 줄 번호로 ID를 만들고 있어 줄을 추가·삭제하면 다른 실행과 "
+              "비교가 어긋납니다. nlb dataset pin-ids로 고정하세요.", file=sys.stderr)
     print(f"호스트 수: {summary['db_host_count']}")
     print(f"SHA-256: {summary['hash']}")
     for difficulty, count in summary["by_difficulty"].items():
@@ -574,6 +599,63 @@ def _report_run(directory: Path) -> int:
     return 0
 
 
+def _compare(args: argparse.Namespace) -> int:
+    paths = [Path("runs") / path if path.parent == Path(".") and not path.is_dir() else path
+             for path in (args.run_a, args.run_b)]
+    try:
+        a, b = load_runs(paths)
+    except (OSError, ValueError) as exc:
+        print(f"채점 결과를 읽을 수 없습니다. {exc}", file=sys.stderr)
+        return 1
+    result = paired_compare(a.results, b.results, seed=args.seed)
+    payload = mask_secrets(asdict(result), redact=a.report_redact, mask_fields=False)
+    payload = mask_secrets(payload, redact=b.report_redact, mask_fields=False)
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+    print(f"짝 비교 · A {a.run_id} · B {b.run_id}")
+    print(f"A만 정답 {result.a_only} · B만 정답 {result.b_only} · 둘 다 정답 {result.both} · 둘 다 오답 {result.neither}")
+    print(f"n = {result.n} · 제외 {result.excluded}문항")
+    if result.delta is not None and result.ci_low is not None and result.ci_high is not None:
+        print(f"EX A {result.ex_a:.1%} · B {result.ex_b:.1%}")
+        print(f"ΔEX {result.delta * 100:+.1f}%p (95% 구간 {result.ci_low * 100:+.1f} ~ {result.ci_high * 100:+.1f})")
+    else:
+        print("ΔEX —")
+    p = result.mcnemar_p
+    probability = "—" if p is None else f"{p:.3g}" if p < 0.001 else f"{p:.3f}"
+    print(f"McNemar p = {probability}")
+    if result.n < 30 or result.a_only + result.b_only < 10:
+        print("표본이 작아 차이를 단정하기 어렵습니다")
+    for label, key in (("A만 정답", "a_only_ids"), ("B만 정답", "b_only_ids")):
+        print(f"{label} ID · {', '.join(payload[key]) or '—'}")
+    return 0
+
+
+def _leak_scan(args: argparse.Namespace) -> int:
+    redact = None
+    try:
+        config = load_config(args.config, defer_dataset=True) if args.config else Config()
+        store = SettingsStore(args.settings, args.config)
+        redact = secret_pattern([asdict(config), *store.redaction_sources()])
+        if not args.run_dir.is_dir():
+            raise ConfigError(f"실행 폴더를 찾을 수 없습니다. {args.run_dir}")
+        items = benchmark_items(_with_dataset_settings(config, store))
+        path = args.run_dir / "summary.json"
+        summary = json.loads(path.read_bytes()) if path.is_file() else {}
+        meta = summary.get("meta", {})
+        trace_limit = meta.get("config", {}).get("trace", {}).get("max_chars", config.trace.max_chars)
+        scan = scan_traces(args.run_dir, items, trace_limit=trace_limit,
+                           system_type=meta.get("system_type"), redact=redact)
+    except (OSError, ValueError) as exc:
+        print(mask_secrets(str(exc), redact=redact), file=sys.stderr)
+        return 1
+    print(f"검사한 트레이스 {scan.checked_traces}개 · 정답 SQL 일치 {len(scan.hits)}건 · "
+          f"잘린 트레이스 {scan.truncated_traces}개")
+    for hit in scan.hits:
+        print(json.dumps(asdict(hit), ensure_ascii=False))
+    return 0
+
+
 def _ledger(args: argparse.Namespace) -> int:
     try:
         path = args.runs_dir / LEDGER_NAME
@@ -617,15 +699,6 @@ def _serve(args: argparse.Namespace) -> int:
         return 1
     try:
         store = SettingsStore(args.settings, args.config)
-        if args.config is None:
-            if not store.dataset()["path"]:
-                raise ConfigError(f"골든셋 경로를 {store.path}의 dataset.path에 입력하거나 --config로 YAML을 지정하세요.")
-            default, hosts = read_profiles(store.clickhouse())
-            if not default and not any(hosts.values()):
-                raise ConfigError(
-                    f"ClickHouse 프로필을 {store.path}의 clickhouse.default 또는 clickhouse.hosts에 입력하거나 "
-                    "--config로 YAML을 지정하세요."
-                )
         app = create_app(args.config, args.runs_dir, settings_path=args.settings)
         store.load()
     except (ConfigError, OSError) as exc:
@@ -654,7 +727,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "serve":
         return _serve(args)
     if args.command == "dataset":
-        return _dataset_show(args)
+        return _dataset(args)
+    if args.command == "compare":
+        return _compare(args)
+    if args.command == "leak-scan":
+        return _leak_scan(args)
     if args.command == "prompts":
         return _prompts(args)
     if args.command == "presets":

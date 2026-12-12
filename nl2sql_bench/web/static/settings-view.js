@@ -462,9 +462,11 @@ async function datasetSettings(signal, afterSave) {
   });
   let state;
   let checked;
+  let dirty = false;
 
   function render(latest) {
     state = latest;
+    dirty = false;
     path.value = state.values.path;
     $("dataset-path-source").textContent = state.sources.path ?? "미설정";
     for (const {key, input, source} of fields) {
@@ -484,6 +486,32 @@ async function datasetSettings(signal, afterSave) {
       element("p", "hint", `SHA-256 ${result.hash.slice(0, 12)} · 수정 시각 ${modified}`),
       ...(result.error_count ? [element("p", "error", `파싱 오류 ${count(result.error_count)}개`), errors] : []),
     );
+    if (result.missing_id_count) {
+      const notice = element("div", "notice");
+      const warning = element("p", "", `ID가 없는 문항 ${count(result.missing_id_count)}개: 줄 번호로 ID를 만들고 있어 줄을 추가·삭제하면 다른 실행과 비교가 어긋납니다.`);
+      const pin = button("ID 고정");
+      pin.disabled = dirty || result.error_count > 0;
+      if (dirty) pin.title = "골든셋 설정을 먼저 저장하세요.";
+      else if (result.error_count) pin.title = "파일의 파싱 오류를 먼저 수정하세요.";
+      pin.addEventListener("click", async () => {
+        pin.disabled = true;
+        await run(async () => {
+          const session = sessionStorage.getItem("nlb-golden-session") || crypto.randomUUID();
+          sessionStorage.setItem("nlb-golden-session", session);
+          const pinned = await post(`${url}/pin-ids`, signal, {revision: result.revision, session});
+          if (signal.aborted) return;
+          await inspect();
+          if (signal.aborted) return;
+          checked = null;
+          showMessage(status, `ID를 고정한 문항 ${count(pinned.pinned_count)}개`);
+          status.focus();
+          afterSave();
+        });
+        pin.disabled = false;
+      });
+      notice.append(warning, pin);
+      preview.append(notice);
+    }
     preview.hidden = false;
   }
 
@@ -510,6 +538,8 @@ async function datasetSettings(signal, afterSave) {
     preview.hidden = true;
     showMessage(status, "골든셋 파일을 확인하는 중입니다.");
     const draft = {path: path.value, field_map: Object.fromEntries(fields.map(({key, input}) => [key, input.value]))};
+    dirty = draft.path !== state.values.path ||
+      fields.some(({key}) => draft.field_map[key] !== state.values.field_map[key]);
     const result = await post(`${url}/check`, signal, draft);
     if (signal.aborted) return;
     showPreview(result);
@@ -531,9 +561,11 @@ async function datasetSettings(signal, afterSave) {
       const saved = await response.json();
       if (signal.aborted) return;
       render(saved);
+      afterSave();
+      await inspect();
+      if (signal.aborted) return;
       checked = null;
       showMessage(status, "골든셋 설정을 저장했습니다.");
-      afterSave();
     });
   });
   await run(async () => {
@@ -546,7 +578,7 @@ async function datasetSettings(signal, afterSave) {
   });
 }
 
-export async function settingsView(signal, query) {
+export async function settingsView(signal, query, refreshSetup) {
   const kinds = ["connections", "mcp"];
   const [connections, mcp, defaults] = await Promise.all([
     ...kinds.map((kind) => get(settingsURL(kind), signal)), get("/api/settings/defaults", signal),
@@ -557,9 +589,16 @@ export async function settingsView(signal, query) {
   kinds.forEach((kind, index) => registry(kind, lists[index], signal, query.get("add") === kind));
   referenceDateSettings(defaults, signal);
   const gold = goldSettings(signal);
-  const clickhouse = clickhouseSettings(signal, query.get("check") === "clickhouse");
+  const clickhouse = clickhouseSettings(signal, query.get("check") === "clickhouse", refreshSetup);
   void datasetSettings(signal, () => {
+    refreshSetup();
     void gold.then((refresh) => refresh());
     void clickhouse.then((refresh) => refresh());
   });
+  const section = query.get("section");
+  if (section === "dataset" || section === "clickhouse") {
+    const heading = $(`${section}-heading`);
+    heading.tabIndex = -1;
+    heading.focus();
+  }
 }

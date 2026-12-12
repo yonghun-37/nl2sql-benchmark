@@ -25,7 +25,13 @@ class DatasetRead:
     items: list[GoldenItem]
     errors: list[str]
     digest: str
-    mtime: float
+    mtime_ns: int
+    missing_id_count: int
+
+
+def dataset_revision(path: Path, fields: Mapping[str, str], mtime_ns: int, digest: str) -> str:
+    scope = json.dumps([str(path), fields], sort_keys=True).encode("utf-8", errors="surrogatepass")
+    return f"{hashlib.sha256(scope).hexdigest()}:{mtime_ns}:{digest}"
 
 
 @contextmanager
@@ -58,16 +64,18 @@ def load_dataset(
 def read_dataset(path: str | Path, field_map: Mapping[str, str] | None = None) -> DatasetRead:
     """Parse and hash the same file contents."""
     digest = hashlib.sha256()
+    fields = dataset_fields(field_map)
     with open_dataset(path) as source:
-        mtime = os.fstat(source.fileno()).st_mtime
+        mtime_ns = os.fstat(source.fileno()).st_mtime_ns
 
         def hashed_lines() -> Iterator[bytes]:
             for line in source:
                 digest.update(line)
                 yield line
 
-        records, errors = parse_dataset_lines(hashed_lines(), dataset_fields(field_map))
-    return DatasetRead([item for _, item, _ in records], errors, digest.hexdigest(), mtime)
+        records, errors = parse_dataset_lines(hashed_lines(), fields)
+    return DatasetRead([item for _, item, _ in records], errors, digest.hexdigest(), mtime_ns,
+                       sum(fields["id"] not in raw for _, _, raw in records))
 
 
 def dataset_fields(field_map: Mapping[str, str] | None) -> dict[str, str]:

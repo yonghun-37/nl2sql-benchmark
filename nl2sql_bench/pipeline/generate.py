@@ -344,9 +344,11 @@ async def _generate_pending(
             for name, count in trace.tool_calls_by_name.items():
                 counts[mask_secrets(name, redact=redact)] += count
             trace_record["tool_calls_by_name"] = dict(counts)
+            truncated = False
             for original, message in zip(trace.messages, trace_record["messages"], strict=True):
                 message["role"] = original.role
                 if original.role == "tool" and message["content"] is not None:
+                    truncated |= len(message["content"]) > trace_limit
                     message["content"] = message["content"][:trace_limit]
             result = {
                 "status": prediction.status,
@@ -356,6 +358,7 @@ async def _generate_pending(
             }
             _write_json(run_dir / trace_path, {
                 **trace_record, "id": item_id, "status": prediction.status, "error": result["error"],
+                "truncated": truncated,
             })
             record = {
                 "id": item_id, "run_id": run_dir.name, "system": system.name, **result,

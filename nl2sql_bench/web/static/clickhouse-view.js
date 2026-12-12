@@ -12,7 +12,7 @@ const fields = [
   ["use_env_proxy", "시스템 프록시 사용", booleanOptions],
 ];
 
-export async function clickhouseSettings(signal, focusCheck) {
+export async function clickhouseSettings(signal, focusCheck, afterSave) {
   const container = $("clickhouse-profiles");
   const checkAll = $("check-clickhouse");
   const output = $("clickhouse-output");
@@ -119,6 +119,7 @@ export async function clickhouseSettings(signal, focusCheck) {
         if (signal.aborted) return;
         showMessage(status, "ClickHouse 연결 프로필을 저장했습니다.");
         render(host);
+        afterSave();
         container.querySelector("details[open] summary")?.focus();
       } catch (error) {
         if (!signal.aborted) showMessage(statusLine, errorText(error, "프로필 값을 확인하세요."));

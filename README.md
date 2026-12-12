@@ -117,11 +117,15 @@ nlb report --runs runs/compare-a runs/compare-b --out reports/comparison.html
 
 ### 웹에서 평가 및 비교
 
-`nlb serve --config configs/local.yaml`을 실행하고 브라우저에서 `127.0.0.1:8765`를 연다. 설정 저장소에 골든셋 경로와 ClickHouse 프로필이 있으면 `nlb serve`로 시작할 수 있다. **설정**에서 모델 연결과 MCP 서버를 추가하고 **연결 확인**으로 모델과 도구를 조회한다. **새 평가**에서 모델, 프롬프트, 허가 도구와 문항을 선택한 뒤 **평가 시작**을 누르면 답안지에 진행 상태가 표시된다.
+`nlb serve`를 실행하고 브라우저에서 `127.0.0.1:8765`를 연다. **설정**에서 골든셋 경로와 ClickHouse 프로필을 입력하거나 `--config configs/local.yaml`로 YAML을 지정한다. 모델 연결과 MCP 서버를 추가한 뒤 **연결 확인**으로 모델과 도구를 조회한다. **새 평가**에서 모델, 프롬프트, 허가 도구와 문항을 선택한 뒤 **평가 시작**을 누르면 답안지에 진행 상태가 표시된다.
 
 실행 기록의 **이 설정으로 다시 실행**은 저장된 실행 사양을 새 평가에 채운다. 비교 화면에서는 채점 결과를 살펴보고 매트릭스에서 고른 문항으로 새 평가를 시작할 수 있다. XLSX 통합 문서나 CSV 결과와 요약을 담은 ZIP도 내려받을 수 있다.
 
+**짝 비교**는 두 실행이 모두 채점한 공통 문항의 EX 차이, 95% 구간과 McNemar p값을 표시한다. 세 실행 이상을 고르면 처음 선택한 실행이 기준이다. 답안지를 **A만 정답**이나 **B만 정답**으로 좁히고, 리더보드와 짝 비교를 Markdown으로 내려받을 수 있다.
+
 채점한 실행의 **보고서**는 오프라인 HTML을 연다. **요약 복사**는 Markdown 집계를 클립보드로 복사한다. 상단 **기록**은 최신 채점순으로 실행을 표시한다. 결과 비교와 기록에서 실행에 사용한 골든셋 해시가 현재 파일과 다르면 ‘골든셋 다름’을 표시한다.
+
+평가 후 저장된 MCP 도구 응답에 전체 골든셋의 정답 SQL이 나오는지 검사한다. 일치 내역은 실행의 `leakage.json`과 웹 답안지에서 확인할 수 있다. 이전 실행의 저장된 응답은 `nlb leak-scan`으로 검사한다.
 
 **삭제**한 실행은 `runs/.trash/`로 이동하며, 폴더를 원래 이름으로 `runs/`에 옮겨 복원하거나 해당 폴더를 지워 영구 삭제할 수 있다.
 
@@ -130,6 +134,8 @@ nlb report --runs runs/compare-a runs/compare-b --out reports/comparison.html
 ### 웹에서 골든셋 편집
 
 **골든셋** 탭에서 설정된 JSONL의 문항을 검색하고 난이도·DB 호스트로 좁힐 수 있다. `/`로 검색, ↑/↓와 Enter로 문항을 선택한다. 문항을 열면 정답 SQL, 스냅샷 결과의 앞 20행, 문항별 평가 기록을 확인할 수 있다.
+
+**설정 → 골든셋**에서 **ID 고정**을 누르거나 `nlb dataset pin-ids`를 실행하면 현재 줄 번호 기반 ID를 명시적으로 저장한다. 이후 줄을 추가하거나 삭제해도 고정한 ID를 유지한다.
 
 질문, 난이도, DB 호스트 또는 정답 SQL을 수정한 뒤 **실행해 보기**로 읽기 전용 실행 결과와 경고를 확인할 수 있다. **정렬**은 ClickHouse SQL을 포맷한다. 마지막 편집 이후 실행 확인 없이 저장하면 확인 대화상자가 열린다. 문항을 추가할 때는 고유한 ID를 입력한다.
 
@@ -245,7 +251,8 @@ nlb ch-check --config configs/local.yaml --host 192.0.2.10 --sample 1
 
 | 명령 | 주요 옵션 | 동작 |
 | --- | --- | --- |
-| `nlb dataset show` | `[--config PATH] [--settings PATH]` | 유효한 골든셋 경로와 출처, 문항 수, 난이도 분포, 호스트 수와 SHA-256을 표시한다. |
+| `nlb dataset show` | `[--config PATH] [--settings PATH]` | 유효한 골든셋 경로와 출처, 문항 수, ID가 없는 문항 수, 난이도 분포, 호스트 수와 SHA-256을 표시한다. |
+| `nlb dataset pin-ids` | `[--config PATH] [--settings PATH]` | 현재 자동 생성한 문항 ID를 JSONL에 기록한다. |
 | `nlb validate` | `--config PATH` `[--exec] [--settings PATH]` | 골든셋 스키마를 검증한다. `--exec`를 지정하면 정답 SQL도 실행한다. |
 | `nlb ch-check` | `--config PATH [--host HOST] [--sample N] [--settings PATH]` | ClickHouse의 연결, 설정 전송, 정답 SQL을 호스트별로 진단한다. |
 | `nlb mcp-tools` | `--config PATH --system NAME` 또는 `--url URL [--token-env VAR]`, `[--transport MODE] [--no-proxy]` | MCP 연결을 점검하고 도구 목록을 표시한다. |
@@ -257,9 +264,11 @@ nlb ch-check --config configs/local.yaml --host 192.0.2.10 --sample 1
 | `nlb presets` | `--config PATH` `[--settings PATH]` | 프리셋과 현재 골든셋에서 선택되는 문항 수를 표시한다. |
 | `nlb report` | `--runs DIR [DIR ...] --out PATH` | 채점된 실행을 비교하는 단일 HTML 대시보드를 만든다. |
 | `nlb report-run` | `RUN_DIR` | 기존 채점 결과로 `report.html`과 `report.md`를 재생성한다. |
+| `nlb compare` | `RUN_A RUN_B [--seed N] [--json]` | 두 실행의 짝 비교 통계와 한 실행만 맞힌 문항 ID를 출력한다. |
+| `nlb leak-scan` | `RUN_DIR [--config PATH] [--settings PATH]` | 저장된 MCP 도구 응답을 설정된 전체 골든셋과 대조한다. |
 | `nlb ledger` | `[--runs-dir DIR] [--csv PATH]` | 완료된 평가의 실행별 최신 기록을 표나 CSV로 출력한다. |
 | `nlb export` | `--runs DIR [DIR ...] --format FORMAT --out PATH` `[--include-previews]` | `xlsx`, `csv`, `jsonl` 중 지정한 형식으로 내보낸다. CSV는 `_results.csv`와 `_summary.csv`를 생성한다. |
 | `nlb gold snapshot` | `--config PATH` `[--ids ID1,ID2 또는 --preset NAME]` `[--settings PATH]` | 정답을 두 번씩 실행해 스냅샷을 만들고 활성화한다. |
 | `nlb gold status` | `[--config PATH]` | 활성 스냅샷의 문항 수와 실패·경고 문항을 표시한다. |
 | `nlb gold verify` | `--config PATH` | 활성 스냅샷을 현재 결과와 비교한다. 차이가 있으면 문항과 사유를 표시하고 종료 코드 1을 반환한다. |
-| `nlb serve` | `[--config PATH] [--settings PATH] [--runs-dir DIR] [--port PORT]` | 로컬 웹 앱을 실행한다. YAML 없이 시작하려면 골든셋과 ClickHouse 설정이 필요하다. |
+| `nlb serve` | `[--config PATH] [--settings PATH] [--runs-dir DIR] [--port PORT]` | 로컬 웹 앱을 실행한다. 초기 설정은 웹에서 입력할 수 있다. |

@@ -565,6 +565,17 @@ mark { background: var(--rule-soft); color: var(--ink); text-decoration: underli
   overflow-wrap: anywhere;
 }
 .notice .button { margin-top: 8px; }
+#setup-notices { margin: 24px clamp(22px, 3.9vw, 58px) 0; }
+#setup-notices:not([hidden]) + main { padding-top: 24px; }
+#setup-notices p + p { margin-top: 5px; }
+#run-form > .form-actions { width: fit-content; }
+#run-leakage { margin-bottom: 18px; }
+#run-leakage-list li { padding-block: 6px; }
+#run-leakage-list code { display: block; overflow-wrap: anywhere; }
+#paired-results { margin-top: 12px; }
+.paired-result + .paired-result { margin-top: 18px; }
+.paired-result p { margin-top: 5px; }
+.paired-result h3 { font-size: 15px; }
 #rerun-context { margin-bottom: 16px; }
 .run-spec-actions, .matrix-selection { margin-top: 14px; }
 .matrix-table .selection-column { width: 50px; padding-inline: 3px; text-align: center; white-space: nowrap; }

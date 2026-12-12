@@ -194,6 +194,7 @@ def _load_run(directory: Path, redaction_sources: Sequence[object]) -> Run:
         "dataset_hash": summary_meta.get("dataset_hash") or run_meta.get("dataset_hash"),
         "git_commit": summary_meta.get("git_commit") or run_meta.get("git_commit"),
         "mcp": mcp_metadata({**summary_meta, **meta}, run_meta),
+        "leakage": summary.get("leakage"),
     }
     redact = secret_pattern([summary_meta, run_meta, results, *redaction_sources])
     return Run(

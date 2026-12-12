@@ -9,10 +9,11 @@ from fastapi.responses import JSONResponse
 
 from nl2sql_bench.ch_settings import account_warnings, merge_clickhouse, public_clickhouse
 from nl2sql_bench.config import Config, ConfigError, secret_pattern
-from nl2sql_bench.dataset import DatasetUnavailable, load_dataset, read_dataset
+from nl2sql_bench.dataset import DatasetUnavailable, dataset_fields, dataset_revision, load_dataset, read_dataset
 from nl2sql_bench.dataset_settings import dataset_overrides, dataset_summary, effective_dataset, public_dataset
 from nl2sql_bench.executor.clickhouse import ClickHouseExecutor
 from nl2sql_bench.executor.diagnostics import check_clickhouse
+from nl2sql_bench.gold.editor import GoldenEditor, required_text
 from nl2sql_bench.mcp_client import MCPError
 from nl2sql_bench.mcp_registry import discover, server_config
 from nl2sql_bench.model_registry import ModelRegistry
@@ -31,7 +32,7 @@ type Reply = Callable[..., JSONResponse]
 def settings_routes(
     store: SettingsStore, config: Config, dataset_config: Callable[[], Config],
     directory: Callable[[str], Path], reply: Reply,
-    executor_factory: ExecutorFactory,
+    executor_factory: ExecutorFactory, editor: GoldenEditor,
 ) -> APIRouter:
     router = APIRouter(prefix="/api")
     models = ModelRegistry(store)
@@ -48,7 +49,17 @@ def settings_routes(
     @router.post("/settings/dataset/check")
     def check_dataset(body: Record) -> JSONResponse:
         dataset = effective_dataset(config.dataset, dataset_overrides(body))
-        return reply(dataset_summary(dataset.path, read_dataset(dataset.path, dataset.field_map)))
+        contents = read_dataset(dataset.path, dataset.field_map)
+        revision = dataset_revision(Path(dataset.path), dataset_fields(dataset.field_map), contents.mtime_ns, contents.digest)
+        return reply({**dataset_summary(dataset.path, contents), "revision": revision})
+
+    @router.post("/settings/dataset/pin-ids")
+    def pin_ids(body: Record) -> JSONResponse:
+        return reply(editor.pin_ids(
+            required_text(body.get("revision"), "revision"),
+            session=required_text(body.get("session", "settings"), "session"),
+            redaction=lambda: secret_pattern([config_values, *store.redaction_sources()]),
+        ))
 
     def host_counts() -> Counter[str]:
         try:

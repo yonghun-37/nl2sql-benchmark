@@ -16,6 +16,7 @@ class DatasetOverrides(TypedDict):
 class DatasetSummary(TypedDict):
     path: str
     item_count: int
+    missing_id_count: int
     by_difficulty: dict[str, int]
     db_host_count: int
     hash: str
@@ -79,10 +80,11 @@ def dataset_summary(path: str, dataset: DatasetRead) -> DatasetSummary:
     return {
         "path": path,
         "item_count": len(dataset.items),
+        "missing_id_count": dataset.missing_id_count,
         "by_difficulty": dict(sorted(Counter(item.difficulty for item in dataset.items).items())),
         "db_host_count": len({item.db_host for item in dataset.items}),
         "hash": dataset.digest,
-        "mtime": datetime.fromtimestamp(dataset.mtime, UTC).isoformat(),
+        "mtime": datetime.fromtimestamp(dataset.mtime_ns / 1_000_000_000, UTC).isoformat(),
         "error_count": len(dataset.errors),
         "errors": dataset.errors[:3],
     }

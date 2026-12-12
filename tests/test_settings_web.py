@@ -265,7 +265,7 @@ def test_question_selection_and_question_set_comparison(
         "all_wrong": {"run_ids": ["one", "two"]},
     })["ids"] == ["q1"]
     assert request(client, "GET", "/api/compare?runs=one,two")["question_set_mismatch"] == {
-        "mismatch": True, "common_count": 1, "per_run_counts": {"one": 2, "two": 1},
+        "mismatch": True, "common_count": 1, "changed_id_count": 0, "per_run_counts": {"one": 2, "two": 1},
     }
 
 

@@ -122,6 +122,29 @@ function showPageMessage(title, message, failed = false) {
   main.replaceChildren(header, body);
 }
 
+async function refreshSetupNotices(signal) {
+  try {
+    const {missing} = await get("/api/setup?status_only=true", signal);
+    if (signal.aborted) return;
+    const notices = $("setup-notices");
+    const messages = [
+      ["dataset_path", "골든셋 경로가 설정되지 않았습니다", "dataset"],
+      ["clickhouse", "ClickHouse 연결 정보가 없습니다", "clickhouse"],
+    ];
+    notices.replaceChildren(...messages.filter(([key]) => missing.includes(key)).map(([, text, section]) => {
+      const line = element("p", "", `${text} → `);
+      const link = element("a", "", "설정");
+      link.href = `#/settings?section=${section}`;
+      link.setAttribute("aria-label", `${section === "dataset" ? "골든셋" : "ClickHouse"} 설정`);
+      line.append(link);
+      return line;
+    }));
+    notices.hidden = !notices.childElementCount;
+  } catch {
+    // Each view reports its own loading error.
+  }
+}
+
 function progressLabel(job, progress) {
   if (job.job_status !== "running") return statusNames[job.job_status] || job.job_status;
   if (!progress?.total) return "진행 중 0%";
@@ -391,7 +414,7 @@ async function runView(id, signal) {
     }
   });
 
-  function showEvaluation({summary, reports, job, run_meta: runMeta}) {
+  function showEvaluation({summary, reports, job, run_meta: runMeta, leakage_hits: hits = []}) {
     const metrics = summary?.metrics?.overall;
     const node = $("run-metrics");
     node.hidden = !metrics;
@@ -418,6 +441,20 @@ async function runView(id, signal) {
     const reportWarning = reports?.html && reports?.markdown ? null : summary?.report_warning ?? job.report_warning;
     const ledgerWarning = summary?.ledger_warning ?? job.ledger_warning;
     showMessage($("report-warning"), [reportWarning, ledgerWarning].filter(Boolean).join(" "));
+    const leakage = summary?.leakage;
+    const affected = new Set(hits.map((hit) => hit.trace_item_id)).size;
+    const hitCount = affected ? `문항 ${count(affected)}개` : `일치 ${count(leakage?.hits)}건`;
+    showMessage($("run-leakage-warning"), leakage?.hits ?
+      `MCP 응답에서 골든셋 정답 SQL이 발견됐습니다 (${hitCount}). 점수가 부풀려졌을 수 있습니다.` : "");
+    showMessage($("run-truncated-traces"), leakage?.truncated_traces ?
+      `잘린 트레이스 ${count(leakage.truncated_traces)}개에 기록되지 않은 SQL이 있을 수 있습니다.` : "");
+    $("run-leakage-list").replaceChildren(...hits.map((hit) => {
+      const item = element("li", "", `${hit.trace_item_id} · ${hit.tool_name} → 정답 ${hit.gold_item_id}`);
+      item.append(element("code", "", hit.snippet));
+      return item;
+    }));
+    $("run-leakage-details").hidden = !hits.length;
+    $("run-leakage").hidden = !(leakage?.hits || leakage?.truncated_traces);
   }
 
   showEvaluation(payload);
@@ -795,7 +832,7 @@ function renderMismatches(data, leaders) {
   }
 }
 
-function renderMatrix(data, leaders) {
+function renderMatrix(data, leaders, pairs) {
   const grid = $("matrix");
   const difficulty = $("matrix-difficulty");
   const host = $("matrix-host");
@@ -808,6 +845,15 @@ function renderMatrix(data, leaders) {
   const questions = new Set();
   const evaluate = $("evaluate-questions");
   const cellFor = (row, run) => Object.hasOwn(row.cells, run.run_id) ? row.cells[run.run_id] : undefined;
+  const flipFilters = new Map();
+  pairs.forEach(({a, b}, index) => {
+    const suffix = pairs.length > 1 ? ` · B ${b.label}` : "";
+    for (const [side, correct, wrong] of [["A", a, b], ["B", b, a]]) {
+      const value = `flip-${index}-${side}`;
+      judgment.add(option(value, `${side}만 정답${suffix}`));
+      flipFilters.set(value, {correct, wrong});
+    }
+  });
   let page = 0;
   let filtered = data.matrix;
   let removeKeys = () => {};
@@ -897,9 +943,11 @@ function renderMatrix(data, leaders) {
 
   function filter() {
     $("matrix-run-field").hidden = judgment.value !== "one";
+    const flip = flipFilters.get(judgment.value);
     filtered = data.matrix.filter((row) => {
       if (difficulty.value && row.difficulty !== difficulty.value) return false;
       if (host.value && row.db_host !== host.value) return false;
+      if (flip) return cellFor(row, flip.correct)?.ex === true && cellFor(row, flip.wrong)?.ex === false;
       if (judgment.value === "wrong") {
         return leaders.every((run) => markFor(cellFor(row, run)) === "wrong");
       }
@@ -917,6 +965,49 @@ function renderMatrix(data, leaders) {
   previous.addEventListener("click", () => { page--; renderPage(); });
   next.addEventListener("click", () => { page++; renderPage(); });
   filter();
+}
+
+function pairedLines(result) {
+  const points = (value) => `${value >= 0 ? "+" : ""}${score.format(value * 100)}`;
+  const delta = result.delta == null ? "—" :
+    `${points(result.delta)}%p (95% 구간 ${points(result.ci_low)} ~ ${points(result.ci_high)})`;
+  const p = result.mcnemar_p;
+  return [
+    `A만 정답 ${count(result.a_only)} · B만 정답 ${count(result.b_only)} · 둘 다 정답 ${count(result.both)} · 둘 다 오답 ${count(result.neither)}`,
+    `ΔEX ${delta} · McNemar p = ${p == null ? "—" : p < 0.001 ? p.toExponential(2) : p.toFixed(3)}`,
+    `n = ${count(result.n)} · 제외 ${count(result.excluded)}문항`,
+    ...(result.n < 30 || result.a_only + result.b_only < 10 ? ["표본이 작아 차이를 단정하기 어렵습니다"] : []),
+  ];
+}
+
+function renderPaired(pairs, leaders, warnings) {
+  if (!pairs.length) return;
+  const results = pairs.map(({a, b, result}) => ({label: `A ${a.label} · B ${b.label}`, lines: pairedLines(result)}));
+  $("paired-results").replaceChildren(...results.map(({label, lines}) => {
+    const node = element("div", "paired-result");
+    node.append(element("h3", "", label), ...lines.map((line, index) =>
+      element("p", index >= 2 ? "muted" : "", line)));
+    return node;
+  }));
+  $("paired-comparison").hidden = false;
+  const exportButton = $("export-paired-markdown");
+  exportButton.hidden = false;
+  exportButton.addEventListener("click", () => {
+    const markdownText = (value) => String(value).replace(/[\r\n]+/g, " ")
+      .replace(/[\\`*_{}\[\]()<>#|]/g, "\\$&");
+    const output = [
+      "# 결과 비교", ...warnings, "## 리더보드",
+      leaders.map((run) => `- ${markdownText(run.label)} · Benchmark Index ${indexScore(run.overall.benchmark_index)} · EX ${percentage(run.overall.ex)}`).join("\n"),
+      "## 짝 비교",
+      ...results.map(({label, lines}) => `### ${markdownText(label)}\n\n${lines.map((line) => `- ${line}`).join("\n")}`),
+    ].join("\n\n") + "\n";
+    const url = URL.createObjectURL(new Blob([output], {type: "text/markdown;charset=utf-8"}));
+    const link = element("a");
+    link.href = url;
+    link.download = "comparison.md";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
 }
 
 async function download(ids, format, signal, button) {
@@ -959,6 +1050,9 @@ async function compareView(ids, signal) {
   if (data.question_set_mismatch?.mismatch) {
     warnings.push(`실행마다 문항 세트가 다릅니다. 공통 문항은 ${count(data.question_set_mismatch.common_count)}개입니다.`);
   }
+  if (data.question_set_mismatch?.changed_id_count) {
+    warnings.push(`ID는 같지만 문항이 바뀐 항목 ${count(data.question_set_mismatch.changed_id_count)}개`);
+  }
   if (data.snapshot_mismatch) warnings.push("실행마다 사용한 정답 스냅샷이 다릅니다.");
   if (data.dataset_mismatch) warnings.push("실행마다 사용한 골든셋이 다릅니다.");
   if (leaders.some((run) => run.different_gold)) warnings.push("현재 골든셋과 다른 데이터로 채점한 실행이 있습니다.");
@@ -996,8 +1090,13 @@ async function compareView(ids, signal) {
       }
     });
   }
+  const byID = new Map(leaders.map((run) => [run.run_id, run]));
+  const baseline = byID.get(comparedIDs[0]);
+  const pairs = data.paired ? [{a: baseline, b: byID.get(comparedIDs[1]), result: data.paired}] :
+    (data.paired_vs_first ?? []).map((result) => ({a: baseline, b: byID.get(result.run_id), result}));
   renderBars(data, leaders);
-  renderMatrix(data, leaders);
+  renderPaired(pairs, leaders, warnings);
+  renderMatrix(data, leaders, pairs);
   renderMismatches(data, leaders);
 }
 
@@ -1244,6 +1343,8 @@ async function showRoute() {
   routeController?.abort();
   routeController = new AbortController();
   const {signal} = routeController;
+  const refreshSetup = () => void refreshSetupNotices(signal);
+  refreshSetup();
   const [path, search] = (location.hash || "#/new").split("?", 2);
   const query = new URLSearchParams(search);
   const tabs = {"#/new": ["new-tab", "새 평가"], "#/compare": ["compare-tab", "결과 비교"],
@@ -1276,7 +1377,7 @@ async function showRoute() {
       await promptsView(signal, (guard) => { routeGuard = guard; });
     } else if (path === "#/settings") {
       showPageMessage(title, "설정을 불러오는 중입니다.");
-      await settingsView(signal, query);
+      await settingsView(signal, query, refreshSetup);
     } else if (path.startsWith("#/run/")) {
       openRunID = decodeURIComponent(path.slice("#/run/".length));
       await runView(openRunID, signal);
